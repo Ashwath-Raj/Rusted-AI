@@ -9,7 +9,7 @@ pub use inference::{
     DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_MMPROJ_FILENAME, DEFAULT_GEMMA4_MODEL_REPO,
     FinishReason, ImageFormat, ImageInput, InferenceBackendKind, InferenceMessage,
     InferenceRequest, InferenceResponse, InferenceRole, InferenceStreamChunk, ModelLoadStatus,
-    SamplingProfile, TokenUsage, ToolProposal,
+    RawToolCallProposal, SamplingProfile, TokenUsage, ToolProposal,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;

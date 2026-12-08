@@ -222,6 +222,9 @@ pub struct InferenceRequest {
     pub messages: Vec<InferenceMessage>,
     /// Named sampling profile for this request.
     pub sampling: SamplingProfile,
+    /// Optional per-request execution deadline in seconds (`NFR-007`).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 impl InferenceRequest {
@@ -237,10 +240,18 @@ impl InferenceRequest {
             task_id,
             messages,
             sampling,
+            timeout_secs: None,
         }
     }
 
-    /// Validates schema version, message non-emptiness, image size bounds, and sampling bounds.
+    /// Attaches an explicit per-request timeout in seconds.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = Some(timeout_secs);
+        self
+    }
+
+    /// Validates schema version, message non-emptiness, image size bounds, timeout, and sampling bounds.
     pub fn validate(&self, max_image_bytes: usize) -> Result<(), DomainError> {
         if self.schema_version != CONTRACT_SCHEMA_VERSION {
             return Err(DomainError::Invalid {
@@ -248,6 +259,11 @@ impl InferenceRequest {
                     "unsupported inference request schema_version {} (expected {CONTRACT_SCHEMA_VERSION})",
                     self.schema_version
                 ),
+            });
+        }
+        if matches!(self.timeout_secs, Some(0)) {
+            return Err(DomainError::Invalid {
+                message: "inference request timeout_secs must be greater than zero".to_string(),
             });
         }
         if self.messages.is_empty() {
@@ -311,6 +327,18 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// Untrusted raw tool-call proposal emitted via runtime native tool-call fields.
+///
+/// Must still be parsed and validated into [`ToolProposal`] and authorized by `rusted-policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawToolCallProposal {
+    /// Name of the tool proposed by the model.
+    pub tool_name: String,
+    /// Raw JSON argument payload emitted by the model.
+    pub arguments_json: String,
+}
+
 /// Completed inference response returned by `rusted-inference`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,6 +355,9 @@ pub struct InferenceResponse {
     pub usage: Option<TokenUsage>,
     /// Wall-clock generation latency in milliseconds.
     pub latency_ms: u64,
+    /// Untrusted native tool-call proposals emitted by the runtime (if any).
+    #[serde(default)]
+    pub raw_tool_calls: Vec<RawToolCallProposal>,
 }
 
 /// Incremental streaming token/text chunk emitted during streaming inference.
@@ -470,6 +501,7 @@ mod tests {
                 total_tokens: 12,
             }),
             latency_ms: 15,
+            raw_tool_calls: Vec::new(),
         };
         let resp_json = serde_json::to_string(&resp)?;
         let decoded_resp: InferenceResponse = serde_json::from_str(&resp_json)?;

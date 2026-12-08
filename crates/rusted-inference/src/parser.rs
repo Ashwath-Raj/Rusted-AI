@@ -1,7 +1,8 @@
 //! Strict parser for untrusted model-proposed tool calls.
 
 use crate::error::InferenceError;
-use rusted_types::{CONTRACT_SCHEMA_VERSION, ToolProposal};
+use rusted_types::{CONTRACT_SCHEMA_VERSION, RawToolCallProposal, ToolProposal};
+use std::collections::BTreeMap;
 
 /// Extracts and validates a [`ToolProposal`] from raw model output.
 ///
@@ -32,7 +33,38 @@ pub fn parse_tool_proposal(
         });
     }
 
-    let tool_name = proposal.tool_name.trim();
+    let tool_name = validate_allowed_tool_name(&proposal.tool_name, allowed_tools)?;
+    let mut proposal = proposal;
+    proposal.tool_name = tool_name;
+    Ok(proposal)
+}
+
+/// Parses and validates a native [`RawToolCallProposal`] into a typed [`ToolProposal`].
+///
+/// Ensures runtime-reported `tool_calls` undergo the same allowlist and JSON object
+/// validation as text-emitted tool proposals before reaching `rusted-policy`.
+pub fn parse_native_tool_call(
+    raw: &RawToolCallProposal,
+    allowed_tools: &[&str],
+) -> Result<ToolProposal, InferenceError> {
+    let tool_name = validate_allowed_tool_name(&raw.tool_name, allowed_tools)?;
+    let arguments: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw.arguments_json)
+        .map_err(|err| InferenceError::MalformedModelOutput {
+            message: format!("invalid native tool-call arguments JSON: {err}"),
+        })?;
+
+    Ok(ToolProposal {
+        schema_version: CONTRACT_SCHEMA_VERSION,
+        tool_name,
+        arguments,
+    })
+}
+
+fn validate_allowed_tool_name(
+    raw_name: &str,
+    allowed_tools: &[&str],
+) -> Result<String, InferenceError> {
+    let tool_name = raw_name.trim();
     if tool_name.is_empty() {
         return Err(InferenceError::MalformedModelOutput {
             message: "tool_name must not be empty".to_string(),
@@ -45,10 +77,7 @@ pub fn parse_tool_proposal(
         });
     }
 
-    let trimmed_name = tool_name.to_string();
-    let mut proposal = proposal;
-    proposal.tool_name = trimmed_name;
-    Ok(proposal)
+    Ok(tool_name.to_string())
 }
 
 fn strip_json_fence(input: &str) -> &str {
@@ -139,5 +168,63 @@ mod tests {
             ),
             Err(InferenceError::MalformedModelOutput { .. })
         ));
+    }
+
+    #[test]
+    fn parse_native_tool_call_enforces_same_validation_boundary() -> Result<(), InferenceError> {
+        let allowed = ["guest_shell", "guest_screenshot"];
+
+        // 1. Valid native tool-call parsing (with whitespace normalization)
+        let valid = RawToolCallProposal {
+            tool_name: " guest_screenshot ".to_string(),
+            arguments_json: r#"{"display":0}"#.to_string(),
+        };
+        let parsed = parse_native_tool_call(&valid, &allowed)?;
+        assert_eq!(parsed.tool_name, "guest_screenshot");
+        assert_eq!(parsed.arguments.get("display"), Some(&serde_json::json!(0)));
+
+        // 2. Invalid JSON arguments
+        let bad_json = RawToolCallProposal {
+            tool_name: "guest_shell".to_string(),
+            arguments_json: "{not valid json".to_string(),
+        };
+        assert!(matches!(
+            parse_native_tool_call(&bad_json, &allowed),
+            Err(InferenceError::MalformedModelOutput { .. })
+        ));
+
+        // 3. Unknown tool name
+        let unknown_tool = RawToolCallProposal {
+            tool_name: "host_exec".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+        assert!(matches!(
+            parse_native_tool_call(&unknown_tool, &allowed),
+            Err(InferenceError::MalformedModelOutput { .. })
+        ));
+
+        // 4. Missing / empty tool name
+        let empty_tool = RawToolCallProposal {
+            tool_name: "   ".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+        assert!(matches!(
+            parse_native_tool_call(&empty_tool, &allowed),
+            Err(InferenceError::MalformedModelOutput { .. })
+        ));
+
+        // 5. Invalid argument object structure (array or scalar instead of JSON object)
+        for non_object in ["[]", "\"hello\"", "123", "null"] {
+            let bad_structure = RawToolCallProposal {
+                tool_name: "guest_shell".to_string(),
+                arguments_json: non_object.to_string(),
+            };
+            assert!(matches!(
+                parse_native_tool_call(&bad_structure, &allowed),
+                Err(InferenceError::MalformedModelOutput { .. })
+            ));
+        }
+
+        Ok(())
     }
 }

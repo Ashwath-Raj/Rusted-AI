@@ -55,8 +55,8 @@ pub struct InferenceConfig {
     pub model_path: PathBuf,
     /// Local path to the matching BF16 vision projector file.
     pub mmproj_path: PathBuf,
-    /// Optional local directory containing `config.json` and `tokenizer.json` for offline loading.
-    pub tokenizer_dir: Option<PathBuf>,
+    /// Local directory containing `config.json` and `tokenizer.json` for offline loading.
+    pub tokenizer_dir: PathBuf,
     /// Execution backend (`cpu` by default; `cuda` requires `cuda` build feature).
     pub backend: InferenceBackendKind,
     /// Maximum model context window in tokens.
@@ -72,7 +72,7 @@ impl Default for InferenceConfig {
         Self {
             model_path: PathBuf::from("models").join(DEFAULT_GEMMA4_GGUF_FILENAME),
             mmproj_path: PathBuf::from("models").join(DEFAULT_GEMMA4_MMPROJ_FILENAME),
-            tokenizer_dir: None,
+            tokenizer_dir: PathBuf::from("models"),
             backend: InferenceBackendKind::Cpu,
             context_length: 8192,
             max_image_bytes: 16 * 1024 * 1024,
@@ -281,9 +281,24 @@ impl AppConfig {
 
         validate_non_empty_path(&self.inference.model_path, "inference.model_path")?;
         validate_non_empty_path(&self.inference.mmproj_path, "inference.mmproj_path")?;
-        if let Some(tok_dir) = &self.inference.tokenizer_dir {
-            validate_non_empty_path(tok_dir, "inference.tokenizer_dir")?;
+        let model_parent = self
+            .inference
+            .model_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mmproj_parent = self
+            .inference
+            .mmproj_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if model_parent != mmproj_parent {
+            return Err(DomainError::Invalid {
+                message: "inference.model_path and inference.mmproj_path must reside in the same directory".to_string(),
+            });
         }
+        validate_non_empty_path(&self.inference.tokenizer_dir, "inference.tokenizer_dir")?;
         if self.inference.backend == InferenceBackendKind::Cuda && !cfg!(feature = "cuda") {
             return Err(DomainError::Denied {
                 message: "inference.backend = \"cuda\" requested, but binary was built without the `cuda` feature"

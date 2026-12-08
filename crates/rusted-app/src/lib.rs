@@ -61,6 +61,7 @@ pub fn startup(config_path: Option<&Path>) -> anyhow::Result<AppRuntime> {
         backend: config.inference.backend,
         context_length: config.inference.context_length,
         max_image_bytes: config.inference.max_image_bytes,
+        default_timeout_secs: config.limits.default_tool_timeout_secs,
         default_sampling: config.inference.sampling.clone(),
     };
     let inference = Arc::new(MistralRsEngine::new(engine_config)?);

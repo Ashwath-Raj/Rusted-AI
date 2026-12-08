@@ -1,6 +1,9 @@
 //! Embedded `mistral.rs` Rust SDK adapter for Gemma 4 text and vision inference.
 
-use crate::engine::{InferenceEngine, InferenceEngineConfig, InferenceFuture};
+use crate::engine::{
+    InferenceEngine, InferenceEngineConfig, InferenceFuture, execute_with_deadline_and_cancel,
+    wait_for_cancel,
+};
 use crate::error::InferenceError;
 use mistralrs::{
     GgufModelBuilder, Model, MultimodalMessages, RequestBuilder, Response, SamplingParams,
@@ -8,12 +11,14 @@ use mistralrs::{
 };
 use rusted_types::{
     CONTRACT_SCHEMA_VERSION, FinishReason, ImageFormat, InferenceBackendKind, InferenceRequest,
-    InferenceResponse, InferenceRole, InferenceStreamChunk, ModelLoadStatus, TokenUsage,
+    InferenceResponse, InferenceRole, InferenceStreamChunk, ModelLoadStatus, RawToolCallProposal,
+    TokenUsage,
 };
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant as TokioInstant;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 const STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -101,32 +106,45 @@ impl InferenceEngine for MistralRsEngine {
                     .with_mmproj_files(vec![mmproj_file])
                     .with_max_model_len(self.config.context_length as usize);
 
-                if let Some(tok_dir) = &self.config.tokenizer_dir {
-                    if !tok_dir.is_dir() {
-                        return Err(InferenceError::AssetNotFound {
-                            path: tok_dir.clone(),
-                        });
-                    }
-                    let tok_str =
-                        tok_dir
-                            .to_str()
-                            .ok_or_else(|| InferenceError::InvalidConfig {
-                                message: "tokenizer_dir contains non-UTF-8 characters".to_string(),
-                            })?;
-                    builder = builder.with_tok_model_id(tok_str);
+                let tok_dir = &self.config.tokenizer_dir;
+                if !tok_dir.is_dir() {
+                    return Err(InferenceError::AssetNotFound {
+                        path: tok_dir.clone(),
+                    });
                 }
+                let config_json = tok_dir.join("config.json");
+                if !config_json.is_file() {
+                    return Err(InferenceError::AssetNotFound { path: config_json });
+                }
+                let tokenizer_json = tok_dir.join("tokenizer.json");
+                if !tokenizer_json.is_file() {
+                    return Err(InferenceError::AssetNotFound {
+                        path: tokenizer_json,
+                    });
+                }
+                let tok_str = tok_dir
+                    .to_str()
+                    .ok_or_else(|| InferenceError::InvalidConfig {
+                        message: "tokenizer_dir contains non-UTF-8 characters".to_string(),
+                    })?;
+                builder = builder.with_tok_model_id(tok_str);
 
                 if self.config.backend == InferenceBackendKind::Cpu {
                     builder = builder.with_force_cpu();
                 }
 
-                let model =
-                    builder
-                        .build()
-                        .await
-                        .map_err(|err| InferenceError::ModelLoadFailed {
-                            message: err.to_string(),
-                        })?;
+                let load_timeout = Duration::from_secs(self.config.default_timeout_secs);
+                let model = tokio::time::timeout(load_timeout, builder.build())
+                    .await
+                    .map_err(|_| InferenceError::Timeout {
+                        message: format!(
+                            "model load exceeded deadline of {}s",
+                            self.config.default_timeout_secs
+                        ),
+                    })?
+                    .map_err(|err| InferenceError::ModelLoadFailed {
+                        message: err.to_string(),
+                    })?;
 
                 let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -179,27 +197,58 @@ impl InferenceEngine for MistralRsEngine {
         request: InferenceRequest,
     ) -> InferenceFuture<'_, Result<InferenceResponse, InferenceError>> {
         Box::pin(async move {
+            let (tx, rx) = watch::channel(false);
+            let res = self.infer_cancellable(request, rx).await;
+            drop(tx);
+            res
+        })
+    }
+
+    fn infer_cancellable(
+        &self,
+        request: InferenceRequest,
+        mut cancel: watch::Receiver<bool>,
+    ) -> InferenceFuture<'_, Result<InferenceResponse, InferenceError>> {
+        Box::pin(async move {
+            if *cancel.borrow() {
+                return Err(InferenceError::Cancelled {
+                    message: "inference cancelled prior to execution".to_string(),
+                });
+            }
             request.validate(self.config.max_image_bytes)?;
             let model = self.loaded_model()?;
             let profile_id = request.sampling.profile_id.clone();
             let has_images = request.messages.iter().any(|m| !m.images.is_empty());
+            let timeout_secs = request
+                .timeout_secs
+                .unwrap_or(self.config.default_timeout_secs);
 
             let span = info_span!(
                 "inference.infer",
                 profile_id = %profile_id,
                 has_images = has_images,
                 message_count = request.messages.len(),
+                timeout_secs = timeout_secs,
             );
 
             async move {
                 let req_builder = build_request_async(request).await?;
                 let start = Instant::now();
+                let deadline = TokioInstant::now() + Duration::from_secs(timeout_secs);
 
-                let response = model.send_chat_request(req_builder).await.map_err(|err| {
-                    InferenceError::InferenceFailed {
-                        message: err.to_string(),
-                    }
-                })?;
+                let response = execute_with_deadline_and_cancel(
+                    async move {
+                        model.send_chat_request(req_builder).await.map_err(|err| {
+                            InferenceError::InferenceFailed {
+                                message: err.to_string(),
+                            }
+                        })
+                    },
+                    deadline,
+                    timeout_secs,
+                    &mut cancel,
+                )
+                .await?;
 
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let choice = response.choices.first().ok_or_else(|| {
@@ -215,6 +264,20 @@ impl InferenceEngine for MistralRsEngine {
                     completion_tokens: response.usage.completion_tokens,
                     total_tokens: response.usage.total_tokens,
                 });
+                let raw_tool_calls = choice
+                    .message
+                    .tool_calls
+                    .as_ref()
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .map(|call| RawToolCallProposal {
+                                tool_name: call.function.name.clone(),
+                                arguments_json: call.function.arguments.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 debug!(
                     latency_ms = latency_ms,
@@ -229,6 +292,7 @@ impl InferenceEngine for MistralRsEngine {
                     finish_reason,
                     usage,
                     latency_ms,
+                    raw_tool_calls,
                 })
             }
             .instrument(span)
@@ -244,26 +308,87 @@ impl InferenceEngine for MistralRsEngine {
         Result<mpsc::Receiver<Result<InferenceStreamChunk, InferenceError>>, InferenceError>,
     > {
         Box::pin(async move {
+            let (tx, rx) = watch::channel(false);
+            let res = self.infer_stream_cancellable(request, rx).await;
+            drop(tx);
+            res
+        })
+    }
+
+    fn infer_stream_cancellable(
+        &self,
+        request: InferenceRequest,
+        mut cancel: watch::Receiver<bool>,
+    ) -> InferenceFuture<
+        '_,
+        Result<mpsc::Receiver<Result<InferenceStreamChunk, InferenceError>>, InferenceError>,
+    > {
+        Box::pin(async move {
+            if *cancel.borrow() {
+                return Err(InferenceError::Cancelled {
+                    message: "streaming inference cancelled prior to execution".to_string(),
+                });
+            }
             request.validate(self.config.max_image_bytes)?;
             let model = self.loaded_model()?;
+            let timeout_secs = request
+                .timeout_secs
+                .unwrap_or(self.config.default_timeout_secs);
             let req_builder = build_request_async(request).await?;
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
             tokio::spawn(async move {
-                let mut stream = match model.stream_chat_request(req_builder).await {
+                let deadline = TokioInstant::now() + Duration::from_secs(timeout_secs);
+                let mut stream = match execute_with_deadline_and_cancel(
+                    async {
+                        model.stream_chat_request(req_builder).await.map_err(|err| {
+                            InferenceError::InferenceFailed {
+                                message: err.to_string(),
+                            }
+                        })
+                    },
+                    deadline,
+                    timeout_secs,
+                    &mut cancel,
+                )
+                .await
+                {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = tx
-                            .send(Err(InferenceError::InferenceFailed {
-                                message: err.to_string(),
-                            }))
-                            .await;
+                        let _ = tx.send(Err(err)).await;
                         return;
                     }
                 };
 
                 let mut sent_final = false;
-                while let Some(item) = stream.next().await {
+                loop {
+                    let item = tokio::select! {
+                        () = wait_for_cancel(&mut cancel) => {
+                            let _ = tx
+                                .send(Err(InferenceError::Cancelled {
+                                    message: "streaming inference cancelled".to_string(),
+                                }))
+                                .await;
+                            break;
+                        }
+                        next_item = tokio::time::timeout_at(deadline, stream.next()) => {
+                            match next_item {
+                                Ok(Some(item)) => item,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    let _ = tx
+                                        .send(Err(InferenceError::Timeout {
+                                            message: format!(
+                                                "streaming inference exceeded overall deadline of {timeout_secs}s"
+                                            ),
+                                        }))
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
                     match item {
                         Response::Chunk(chunk) => {
                             let Some(choice) = chunk.choices.first() else {
