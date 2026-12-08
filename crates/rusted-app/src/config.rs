@@ -1,6 +1,9 @@
 //! Explicit, validated application configuration for RUSTED AI.
 
-use rusted_types::{CONTRACT_SCHEMA_VERSION, DomainError};
+use rusted_types::{
+    CONTRACT_SCHEMA_VERSION, DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_MMPROJ_FILENAME,
+    DomainError, InferenceBackendKind, SamplingProfile,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -8,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 /// Top-level immutable runtime configuration loaded once at startup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     /// Configuration contract schema version.
@@ -45,23 +48,35 @@ impl Default for AppConfig {
 }
 
 /// Inference asset configuration for the single Gemma 4 model and projector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InferenceConfig {
     /// Local path to the Gemma 4 Q4_K_M GGUF model file.
     pub model_path: PathBuf,
     /// Local path to the matching BF16 vision projector file.
     pub mmproj_path: PathBuf,
+    /// Optional local directory containing `config.json` and `tokenizer.json` for offline loading.
+    pub tokenizer_dir: Option<PathBuf>,
+    /// Execution backend (`cpu` by default; `cuda` requires `cuda` build feature).
+    pub backend: InferenceBackendKind,
     /// Maximum model context window in tokens.
     pub context_length: u32,
+    /// Maximum image attachment size in bytes.
+    pub max_image_bytes: usize,
+    /// Versioned sampling profile for inference requests.
+    pub sampling: SamplingProfile,
 }
 
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
-            model_path: PathBuf::from("models/gemma4-12b-qat-uncensored.gguf"),
-            mmproj_path: PathBuf::from("models/gemma4-12b-mmproj-bf16.gguf"),
+            model_path: PathBuf::from("models").join(DEFAULT_GEMMA4_GGUF_FILENAME),
+            mmproj_path: PathBuf::from("models").join(DEFAULT_GEMMA4_MMPROJ_FILENAME),
+            tokenizer_dir: None,
+            backend: InferenceBackendKind::Cpu,
             context_length: 8192,
+            max_image_bytes: 16 * 1024 * 1024,
+            sampling: SamplingProfile::default(),
         }
     }
 }
@@ -266,11 +281,26 @@ impl AppConfig {
 
         validate_non_empty_path(&self.inference.model_path, "inference.model_path")?;
         validate_non_empty_path(&self.inference.mmproj_path, "inference.mmproj_path")?;
+        if let Some(tok_dir) = &self.inference.tokenizer_dir {
+            validate_non_empty_path(tok_dir, "inference.tokenizer_dir")?;
+        }
+        if self.inference.backend == InferenceBackendKind::Cuda && !cfg!(feature = "cuda") {
+            return Err(DomainError::Denied {
+                message: "inference.backend = \"cuda\" requested, but binary was built without the `cuda` feature"
+                    .to_string(),
+            });
+        }
         if self.inference.context_length == 0 {
             return Err(DomainError::Invalid {
                 message: "inference.context_length must be greater than zero".to_string(),
             });
         }
+        if self.inference.max_image_bytes < 1024 {
+            return Err(DomainError::Invalid {
+                message: "inference.max_image_bytes must be at least 1024 bytes".to_string(),
+            });
+        }
+        self.inference.sampling.validate()?;
 
         validate_non_empty_path(&self.vm.qemu_binary, "vm.qemu_binary")?;
         validate_non_empty_path(&self.vm.guest_image_path, "vm.guest_image_path")?;
@@ -432,5 +462,37 @@ format = "json"
         let missing = AppConfig::load_from_file(Path::new("/nonexistent/rusted-ai-config.toml"));
         assert!(matches!(missing, Err(DomainError::Invalid { .. })));
         Ok(())
+    }
+
+    #[test]
+    fn validates_m1_inference_settings() {
+        let cuda_raw = r#"
+[inference]
+backend = "cuda"
+"#;
+        if !cfg!(feature = "cuda") {
+            assert!(matches!(
+                AppConfig::from_toml_str(cuda_raw),
+                Err(DomainError::Denied { .. })
+            ));
+        }
+
+        let bad_image_limit = r#"
+[inference]
+max_image_bytes = 128
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(bad_image_limit),
+            Err(DomainError::Invalid { .. })
+        ));
+
+        let bad_sampling = r#"
+[inference.sampling]
+temperature = 5.0
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(bad_sampling),
+            Err(DomainError::Invalid { .. })
+        ));
     }
 }

@@ -10,6 +10,10 @@ description = "RUSTED AI application binary: configuration, tracing, dependency 
 [lints]
 workspace = true
 
+[features]
+default = []
+cuda = ["rusted-inference/cuda"]
+
 [dependencies]
 anyhow = { workspace = true }
 rusted-agent = { workspace = true }

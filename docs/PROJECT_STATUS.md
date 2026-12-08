@@ -5,20 +5,20 @@
 
 ## Overall status
 
-- **Current phase:** M0 — Rust workspace foundation (`Implemented`, awaiting commit and clean-checkout CI run before marking `Verified`)
-- **Project health:** 11-crate Rust workspace, validated configuration, structured `tracing`, typed errors, `Cargo.lock`, `.gitignore`, and CI workflow implemented locally
+- **Current phase:** M1 — Local intelligence runtime (`In Progress` / `Blocked` on `mistralrs` `0.8.1` Gemma 4 GGUF+mmproj gap and pending local model/hardware smoke tests; M0 `Verified` at `d5d300e`)
+- **Project health:** M0 workspace foundation verified; M1 contracts, `InferenceEngine` trait, `MistralRsEngine` adapter, tool-proposal parser, and `AppConfig` validation implemented locally, pending `mistralrs` version update and Gemma 4 hardware validation
 - **Current release:** None
-- **Latest verified application commit:** None recorded (working tree built on base commit `e57e173`)
+- **Latest verified application commit:** `d5d300e` (M0 — Rust workspace foundation)
 
 ## Subsystem status
 
 | Subsystem | Status | Evidence / next proof |
 |---|---|---|
 | Product scope and fixed decisions | Implemented | Charter and accepted ADRs in this documentation baseline. |
-| Rust workspace | Implemented | 11-crate workspace on `rustc 1.100.0 (0ef1bc386 2026-11-09)`; `cargo fmt --all -- --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (22 passed, 0 failed), and `cargo run -p rusted-app --locked -- --check-config` all passed locally on uncommitted working tree. Next proof: commit and pass `.github/workflows/ci.yml` on clean checkout. |
-| mistral.rs integration | Not Started | M0 scaffolding only (`rusted-inference`); load exact model and projector from local files in M1. |
-| Gemma 4 text inference | Not Started | Repeatable local text smoke test in M1. |
-| Gemma 4 vision inference | Not Started | Screenshot/image input smoke test in M1. |
+| Rust workspace | Verified | Committed at `d5d300e`; `rustc 1.100.0 (0ef1bc386 2026-11-09)`; `cargo fmt --all -- --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo run -p rusted-app --locked -- --check-config` passed. |
+| mistral.rs integration | Blocked | `rusted-types::inference`, `InferenceEngine`, `MistralRsEngine`, `parse_tool_proposal`, and `AppConfig` validation implemented against pinned `mistralrs = "0.8.1"`, and unit/mock tests pass. **Blocker:** `mistralrs 0.8.1` lacks `GGUFArchitecture::Gemma4` and `GgufModelBuilder::with_mmproj_files`; requires pinning a newer `mistralrs` release/commit that includes Gemma 4 GGUF + projector support, then running local load tests. |
+| Gemma 4 text inference | Not Started | Mock engine unit tests pass (`MockInferenceEngine`); real-model local text smoke test pending pinned `mistralrs` update and local GGUF provisioning. |
+| Gemma 4 vision inference | Not Started | Mock engine vision test passes; real-model screenshot/image smoke test pending pinned `mistralrs` update and local BF16 mmproj provisioning. |
 | Agent orchestrator | Not Started | M0 scaffolding only (`rusted-agent`); unit-tested task state machine and plan execution in M2. |
 | Deterministic policy engine | Not Started | M0 scaffolding only (`rusted-policy`); permission/denial integration tests in M2. |
 | QEMU/KVM manager | Not Started | M0 scaffolding only (`rusted-vm`); start/stop/reset disposable guest through QMP in M3. |
@@ -31,26 +31,28 @@
 
 ## Active work
 
-M0 Rust workspace foundation implemented locally on top of `e57e173` (uncommitted, awaiting owner review and clean-checkout CI execution).
+M1 (`rusted-inference`) contracts, `MistralRsEngine` adapter, `parse_tool_proposal`, and `AppConfig` validation implemented locally on top of `d5d300e` (uncommitted, awaiting owner review).
 
-**M0 local verification evidence:**
-- **Base commit SHA:** `e57e173` (plus uncommitted M0 changes)
+**M1 local verification evidence:**
+- **Base commit SHA:** `d5d300e` (plus uncommitted M1 changes)
 - **Rust toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` (`rust-toolchain.toml`)
+- **Host GPU / CUDA observation:** `NVIDIA GeForce RTX 3050 6GB Laptop GPU, 6144 MiB`; `nvcc` not installed (`cuda` Cargo feature not compiled/tested on this host).
 - **Commands executed (all exit code 0):**
   - `cargo fmt --all -- --check`
   - `cargo check --workspace --locked`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
-  - `cargo test --workspace --locked` (22 unit tests passed, 0 failed, 0 ignored)
+  - `cargo test --workspace --locked` (30 unit tests passed, 0 failed, 0 ignored)
   - `cargo run -p rusted-app --locked -- --check-config`
 - **Known limitations:**
-  - Changes are uncommitted per review workflow; GitHub Actions CI (`.github/workflows/ci.yml`) has not yet run on a clean checkout.
-  - M1–M6 subsystem crates are M0 scaffolding (`ScaffoldDescriptor` + `*Error::NotImplemented`) and do not yet implement runtime inference, policy evaluation, VM control, tool execution, SQLite persistence, or Control Room UI.
+  - `mistralrs = "0.8.1"` (latest crates.io release) does not include `GGUFArchitecture::Gemma4` or `GgufModelBuilder::with_mmproj_files`, and `RequestBuilder` does not forward `SamplingProfile::repeat_penalty` or `context_length`.
+  - No local Gemma 4 Q4_K_M GGUF or BF16 mmproj weights are provisioned; all inference tests ran against `MockInferenceEngine` and missing-asset validation only.
+  - Remote GitHub Actions CI has not yet run on M1 changes (uncommitted per review workflow).
 
 ## Blockers and risks
 
-1. The exact Gemma 4 GGUF + BF16 vision projector pair must be smoke-tested through the pinned mistral.rs Rust SDK.
-2. GPU memory use, context length, screenshot resolution, and inference latency need measurements on the target host hardware.
-3. The guest image, QMP configuration, screenshot capture method, and workspace transfer path need integration tests.
+1. **M1 Blocker (`mistralrs 0.8.1`):** Pin a newer `mistralrs` release or commit (per ADR-0003) that supports `GGUFArchitecture::Gemma4` and `with_mmproj_files`, and wire `repeat_penalty` / `context_length`.
+2. **M1 Hardware Validation:** Provision the exact HauhauCS Gemma 4 GGUF + BF16 mmproj outside Git, install CUDA toolkit if testing `--features cuda`, and record VRAM, context length, screenshot resolution, load time, TTFT, decode rate, image latency, and offline reload results in `docs/research/`.
+3. The guest image, QMP configuration, screenshot capture method, and workspace transfer path need integration tests in M3–M5.
 
 These are validation tasks, not invitations to choose a different architecture informally.
 

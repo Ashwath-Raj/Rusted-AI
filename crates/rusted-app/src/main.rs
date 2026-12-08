@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(
         subsystems = runtime.scaffold_inventory().len(),
-        "M0 runtime ready; awaiting shutdown signal (Ctrl-C)"
+        "RUSTED AI runtime ready; awaiting shutdown signal (Ctrl-C)"
     );
     tokio::signal::ctrl_c()
         .await

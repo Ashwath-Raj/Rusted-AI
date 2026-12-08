@@ -3,6 +3,14 @@
 //! `rusted-types` is the lowest-level contract crate. It must not perform OS calls,
 //! model loading, network I/O, or database access.
 
+pub mod inference;
+
+pub use inference::{
+    DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_MMPROJ_FILENAME, DEFAULT_GEMMA4_MODEL_REPO,
+    FinishReason, ImageFormat, ImageInput, InferenceBackendKind, InferenceMessage,
+    InferenceRequest, InferenceResponse, InferenceRole, InferenceStreamChunk, ModelLoadStatus,
+    SamplingProfile, TokenUsage, ToolProposal,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
