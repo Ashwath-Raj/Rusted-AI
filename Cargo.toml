@@ -58,3 +58,6 @@ all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
+
+[patch."https://github.com/EricLBuehler/mistral.rs.git"]
+mistralrs-paged-attn = { path = "patches/mistralrs-paged-attn" }

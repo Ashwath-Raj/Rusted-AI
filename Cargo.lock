@@ -3763,7 +3763,6 @@ dependencies = [
 [[package]]
 name = "mistralrs-paged-attn"
 version = "0.9.5"
-source = "git+https://github.com/EricLBuehler/mistral.rs.git?rev=465191d0b0a7e2432d327b0de06204ab3f94d3a2#465191d0b0a7e2432d327b0de06204ab3f94d3a2"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -4412,9 +4411,9 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "portable-atomic-util"
-version = "0.2.8"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+checksum = "d8a2f0d8d040d7848a709caf78912debcc3f33ee4b3cac47d73d1e1069e83507"
 dependencies = [
  "portable-atomic",
 ]
@@ -7910,7 +7909,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

@@ -1,0 +1,24 @@
+[package]
+name = "mistralrs-paged-attn"
+authors = ["Eric Buehler"]
+version = "0.9.5"
+edition = "2021"
+rust-version = "1.94"
+description = "Fast, flexible LLM inference."
+repository = "https://github.com/EricLBuehler/mistral.rs"
+license = "MIT"
+homepage = "https://github.com/EricLBuehler/mistral.rs"
+
+[dependencies]
+candle-core = { git = "https://github.com/huggingface/candle.git", version = "0.11.0", rev = "66a8cf184a5a519671454066b1b9efd446ec9f5c" }
+half = "2.7.1"
+float8 = "0.7.0"
+thiserror = "2.0.18"
+
+[build-dependencies]
+cudaforge = { version = "0.1.6", optional = true }
+anyhow = "1.0.100"
+
+[features]
+cuda = ["dep:cudaforge", "candle-core/cuda"]
+metal = []
