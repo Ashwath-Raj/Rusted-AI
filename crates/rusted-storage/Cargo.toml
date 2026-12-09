@@ -5,11 +5,20 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "M0 scaffolding for SQLite/SQLx persistence and audit log (implemented in M2/M5)."
+description = "SQLite/SQLx persistence boundary, migrations, and task/audit/approval/artifact repositories."
 
 [lints]
 workspace = true
 
+[features]
+default = ["sqlite-sqlx"]
+sqlite-sqlx = ["dep:sqlx"]
+
 [dependencies]
 rusted-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true, optional = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

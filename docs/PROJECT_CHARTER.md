@@ -1,7 +1,7 @@
 # RUSTED AI — Project Charter
 
 **Status:** Approved project direction  
-**Last reviewed:** 2026-11-24
+**Last reviewed:** 2026-12-09
 
 ## 1. Purpose
 
@@ -57,7 +57,7 @@ A user gives RUSTED AI a natural-language objective. The system should be able t
 The binding decisions are recorded in ADRs. At a glance:
 
 - First-party application code is Rust.
-- One Gemma 4 12B QAT Uncensored model plus its vision projector is the selected model target.
+- One `google/gemma-4-E2B-it` model (`gemma-4-E2B-it-Q4_K_M.gguf` plus matching `mmproj-gemma-4-E2B-it-BF16.gguf` vision projector) is the current selected model target per the ADR-0002 (2026-12-08) addendum, superseding the initial 2026-11-24 12B QAT Uncensored selection.
 - mistral.rs is the selected embedded Rust inference runtime; Ollama is excluded.
 - System One is deterministic Rust policy/state logic.
 - QEMU/KVM with an Ubuntu Desktop guest is the execution boundary.

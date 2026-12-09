@@ -2,8 +2,10 @@
 
 use rusted_types::{
     CONTRACT_SCHEMA_VERSION, DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_MMPROJ_FILENAME,
-    DomainError, InferenceBackendKind, SamplingProfile,
+    DEFAULT_MAX_DECODED_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_STREAM_CHANNEL_CAPACITY,
+    DomainError, InferenceBackendKind, MAX_INFERENCE_TIMEOUT_SECS, MAX_PLAN_STEPS, SamplingProfile,
 };
+use rusted_workspace::{GrantId, WorkspaceAccessMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -61,8 +63,14 @@ pub struct InferenceConfig {
     pub backend: InferenceBackendKind,
     /// Maximum model context window in tokens.
     pub context_length: u32,
-    /// Maximum image attachment size in bytes.
+    /// Maximum compressed image attachment size in bytes.
     pub max_image_bytes: usize,
+    /// Maximum decoded image width or height in pixels.
+    pub max_image_dimension: u32,
+    /// Maximum decoded image pixel buffer size in bytes.
+    pub max_decoded_image_bytes: u64,
+    /// Bounded streaming output channel capacity.
+    pub stream_channel_capacity: usize,
     /// Versioned sampling profile for inference requests.
     pub sampling: SamplingProfile,
 }
@@ -70,12 +78,15 @@ pub struct InferenceConfig {
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
-            model_path: PathBuf::from("models").join(DEFAULT_GEMMA4_GGUF_FILENAME),
-            mmproj_path: PathBuf::from("models").join(DEFAULT_GEMMA4_MMPROJ_FILENAME),
-            tokenizer_dir: PathBuf::from("models"),
+            model_path: PathBuf::from("models/gemma4-e2b").join(DEFAULT_GEMMA4_GGUF_FILENAME),
+            mmproj_path: PathBuf::from("models/gemma4-e2b").join(DEFAULT_GEMMA4_MMPROJ_FILENAME),
+            tokenizer_dir: PathBuf::from("models/gemma4-e2b/metadata"),
             backend: InferenceBackendKind::Cpu,
             context_length: 8192,
             max_image_bytes: 16 * 1024 * 1024,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
+            max_decoded_image_bytes: DEFAULT_MAX_DECODED_IMAGE_BYTES,
+            stream_channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             sampling: SamplingProfile::default(),
         }
     }
@@ -85,29 +96,47 @@ impl Default for InferenceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VmConfig {
+    /// Logical identifier for the supervised guest VM instance.
+    pub vm_id: String,
     /// Path or binary name for the QEMU system emulator.
     pub qemu_binary: PathBuf,
     /// Path to the Ubuntu Desktop guest disk image or overlay.
     pub guest_image_path: PathBuf,
+    /// Path to the disposable QCOW2 overlay disk image for task execution.
+    pub overlay_image_path: PathBuf,
+    /// Per-VM runtime directory for sockets and transient state.
+    pub runtime_dir: PathBuf,
     /// Path to the local Unix-domain QMP socket (never TCP).
     pub qmp_socket_path: PathBuf,
+    /// When true, QEMU runs in ephemeral snapshot mode.
+    pub snapshot_mode: bool,
     /// Outbound guest network access is disabled by default (FR-015).
     pub network_egress_enabled: bool,
     /// Guest RAM allocation in MiB.
     pub memory_mb: u32,
     /// Guest virtual CPU count.
     pub vcpus: u16,
+    /// Timeout in seconds for VM startup and QMP handshake.
+    pub startup_timeout_secs: u64,
+    /// Timeout in seconds for graceful VM shutdown.
+    pub shutdown_timeout_secs: u64,
 }
 
 impl Default for VmConfig {
     fn default() -> Self {
         Self {
+            vm_id: "rusted-guest-0".to_string(),
             qemu_binary: PathBuf::from("qemu-system-x86_64"),
             guest_image_path: PathBuf::from("vm/ubuntu-desktop-guest.qcow2"),
+            overlay_image_path: PathBuf::from("state/vm-runtime/guest-overlay.qcow2"),
+            runtime_dir: PathBuf::from("state/vm-runtime"),
             qmp_socket_path: PathBuf::from("state/qmp.sock"),
+            snapshot_mode: true,
             network_egress_enabled: false,
             memory_mb: 8192,
             vcpus: 4,
+            startup_timeout_secs: 60,
+            shutdown_timeout_secs: 15,
         }
     }
 }
@@ -120,6 +149,10 @@ pub struct ControlRoomConfig {
     pub bind_addr: IpAddr,
     /// Local TCP port for the Control Room server.
     pub port: u16,
+    /// Maximum accepted HTTP request body size in bytes.
+    pub max_body_bytes: usize,
+    /// Capacity of the broadcast channel for [`rusted_api::ControlRoomEvent`]s.
+    pub event_channel_capacity: usize,
 }
 
 impl Default for ControlRoomConfig {
@@ -127,8 +160,33 @@ impl Default for ControlRoomConfig {
         Self {
             bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 8484,
+            max_body_bytes: rusted_api::DEFAULT_MAX_BODY_BYTES,
+            event_channel_capacity: 128,
         }
     }
+}
+
+/// Declarative host workspace grant entry in [`WorkspaceConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceGrantConfig {
+    /// Stable grant identifier referenced by Control Room task requests.
+    pub grant_id: String,
+    /// Host directory path to validate and canonicalize before staging.
+    pub host_path: PathBuf,
+    /// Access mode (`read_only` by default; `read_write_staged` allows approved copy-back).
+    #[serde(default = "default_workspace_access_mode")]
+    pub mode: WorkspaceAccessMode,
+    /// Optional include glob patterns.
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    /// Optional exclude glob patterns.
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+}
+
+const fn default_workspace_access_mode() -> WorkspaceAccessMode {
+    WorkspaceAccessMode::ReadOnly
 }
 
 /// Host workspace broker configuration.
@@ -137,18 +195,24 @@ impl Default for ControlRoomConfig {
 pub struct WorkspaceConfig {
     /// Directory used for task-scoped staged snapshots.
     pub staging_dir: PathBuf,
+    /// Directory used for pre-overwrite backups during approved copy-back.
+    pub backup_dir: PathBuf,
     /// Maximum allowed snapshot size in bytes.
     pub max_snapshot_bytes: u64,
     /// Explicitly granted host workspace root paths (empty by default).
     pub granted_paths: Vec<PathBuf>,
+    /// Named workspace grant definitions (empty by default).
+    pub grants: Vec<WorkspaceGrantConfig>,
 }
 
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
             staging_dir: PathBuf::from("state/workspace-staging"),
+            backup_dir: PathBuf::from("state/workspace-backups"),
             max_snapshot_bytes: 256 * 1024 * 1024,
             granted_paths: Vec::new(),
+            grants: Vec::new(),
         }
     }
 }
@@ -161,6 +225,8 @@ pub struct StorageConfig {
     pub database_path: PathBuf,
     /// Directory for large observation artifacts such as screenshots.
     pub artifact_dir: PathBuf,
+    /// Maximum SQLite connection pool size.
+    pub max_connections: u32,
 }
 
 impl Default for StorageConfig {
@@ -168,6 +234,7 @@ impl Default for StorageConfig {
         Self {
             database_path: PathBuf::from("data/rusted-ai.sqlite3"),
             artifact_dir: PathBuf::from("artifacts"),
+            max_connections: 4,
         }
     }
 }
@@ -180,6 +247,10 @@ pub struct ResourceLimitsConfig {
     pub max_concurrent_tasks: usize,
     /// Default deadline in seconds for tool invocations (NFR-007).
     pub default_tool_timeout_secs: u64,
+    /// Overall task deadline in seconds.
+    pub task_deadline_secs: u64,
+    /// Maximum number of plan steps permitted per task.
+    pub max_task_steps: usize,
     /// Maximum screenshot payload size in bytes.
     pub max_screenshot_bytes: usize,
 }
@@ -189,6 +260,8 @@ impl Default for ResourceLimitsConfig {
         Self {
             max_concurrent_tasks: 1,
             default_tool_timeout_secs: 60,
+            task_deadline_secs: 1800,
+            max_task_steps: 16,
             max_screenshot_bytes: 16 * 1024 * 1024,
         }
     }
@@ -278,6 +351,16 @@ impl AppConfig {
                 message: "control_room.port must be non-zero".to_string(),
             });
         }
+        if self.control_room.max_body_bytes < 1024 {
+            return Err(DomainError::Invalid {
+                message: "control_room.max_body_bytes must be at least 1024 bytes".to_string(),
+            });
+        }
+        if self.control_room.event_channel_capacity == 0 {
+            return Err(DomainError::Invalid {
+                message: "control_room.event_channel_capacity must be at least 1".to_string(),
+            });
+        }
 
         validate_non_empty_path(&self.inference.model_path, "inference.model_path")?;
         validate_non_empty_path(&self.inference.mmproj_path, "inference.mmproj_path")?;
@@ -315,10 +398,33 @@ impl AppConfig {
                 message: "inference.max_image_bytes must be at least 1024 bytes".to_string(),
             });
         }
+        if self.inference.max_image_dimension == 0 {
+            return Err(DomainError::Invalid {
+                message: "inference.max_image_dimension must be greater than zero".to_string(),
+            });
+        }
+        if self.inference.max_decoded_image_bytes < 4096 {
+            return Err(DomainError::Invalid {
+                message: "inference.max_decoded_image_bytes must be at least 4096 bytes"
+                    .to_string(),
+            });
+        }
+        if self.inference.stream_channel_capacity == 0 {
+            return Err(DomainError::Invalid {
+                message: "inference.stream_channel_capacity must be at least 1".to_string(),
+            });
+        }
         self.inference.sampling.validate()?;
 
+        if self.vm.vm_id.trim().is_empty() {
+            return Err(DomainError::Invalid {
+                message: "vm.vm_id must not be empty".to_string(),
+            });
+        }
         validate_non_empty_path(&self.vm.qemu_binary, "vm.qemu_binary")?;
         validate_non_empty_path(&self.vm.guest_image_path, "vm.guest_image_path")?;
+        validate_non_empty_path(&self.vm.overlay_image_path, "vm.overlay_image_path")?;
+        validate_non_empty_path(&self.vm.runtime_dir, "vm.runtime_dir")?;
         validate_non_empty_path(&self.vm.qmp_socket_path, "vm.qmp_socket_path")?;
 
         let qmp_lower = self
@@ -346,25 +452,66 @@ impl AppConfig {
                 message: "vm.vcpus must be at least 1".to_string(),
             });
         }
+        if self.vm.startup_timeout_secs == 0 || self.vm.shutdown_timeout_secs == 0 {
+            return Err(DomainError::Invalid {
+                message: "vm.startup_timeout_secs and vm.shutdown_timeout_secs must be at least 1"
+                    .to_string(),
+            });
+        }
 
         validate_non_empty_path(&self.workspace.staging_dir, "workspace.staging_dir")?;
+        validate_non_empty_path(&self.workspace.backup_dir, "workspace.backup_dir")?;
         if self.workspace.max_snapshot_bytes == 0 {
             return Err(DomainError::Invalid {
                 message: "workspace.max_snapshot_bytes must be greater than zero".to_string(),
             });
         }
+        for grant in &self.workspace.grants {
+            GrantId::new(&grant.grant_id).map_err(|err| DomainError::Invalid {
+                message: format!("invalid workspace grant_id '{}': {err}", grant.grant_id),
+            })?;
+            validate_non_empty_path(&grant.host_path, "workspace.grants[].host_path")?;
+        }
 
         validate_non_empty_path(&self.storage.database_path, "storage.database_path")?;
         validate_non_empty_path(&self.storage.artifact_dir, "storage.artifact_dir")?;
+        if self.storage.max_connections == 0 {
+            return Err(DomainError::Invalid {
+                message: "storage.max_connections must be at least 1".to_string(),
+            });
+        }
 
         if self.limits.max_concurrent_tasks == 0 {
             return Err(DomainError::Invalid {
                 message: "limits.max_concurrent_tasks must be at least 1".to_string(),
             });
         }
-        if self.limits.default_tool_timeout_secs == 0 {
+        if self.limits.default_tool_timeout_secs == 0
+            || self.limits.default_tool_timeout_secs > MAX_INFERENCE_TIMEOUT_SECS
+        {
             return Err(DomainError::Invalid {
-                message: "limits.default_tool_timeout_secs must be greater than zero".to_string(),
+                message: format!(
+                    "limits.default_tool_timeout_secs {} must be within 1..={MAX_INFERENCE_TIMEOUT_SECS}",
+                    self.limits.default_tool_timeout_secs
+                ),
+            });
+        }
+        if self.limits.task_deadline_secs == 0
+            || self.limits.task_deadline_secs > MAX_INFERENCE_TIMEOUT_SECS
+        {
+            return Err(DomainError::Invalid {
+                message: format!(
+                    "limits.task_deadline_secs {} must be within 1..={MAX_INFERENCE_TIMEOUT_SECS}",
+                    self.limits.task_deadline_secs
+                ),
+            });
+        }
+        if self.limits.max_task_steps == 0 || self.limits.max_task_steps > MAX_PLAN_STEPS {
+            return Err(DomainError::Invalid {
+                message: format!(
+                    "limits.max_task_steps {} must be within 1..={MAX_PLAN_STEPS}",
+                    self.limits.max_task_steps
+                ),
             });
         }
         if self.limits.max_screenshot_bytes < 1024 {
@@ -450,7 +597,11 @@ filter = "invalid[directive"
             "[vm]\nvcpus = 0\n",
             "[limits]\nmax_concurrent_tasks = 0\n",
             "[limits]\ndefault_tool_timeout_secs = 0\n",
+            "[limits]\ndefault_tool_timeout_secs = 999999\n",
             "[limits]\nmax_screenshot_bytes = 512\n",
+            "[inference]\nmax_image_dimension = 0\n",
+            "[inference]\nmax_decoded_image_bytes = 1024\n",
+            "[inference]\nstream_channel_capacity = 0\n",
         ];
 
         for raw in cases {

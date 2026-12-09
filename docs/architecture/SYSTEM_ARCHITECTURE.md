@@ -1,7 +1,7 @@
 # RUSTED AI — System Architecture
 
 **Status:** Accepted target architecture  
-**Last reviewed:** 2026-11-24
+**Last reviewed:** 2026-12-09
 
 ## 1. Architecture summary
 
@@ -35,7 +35,7 @@ flowchart TB
 | Local Control Room API | Axum, bound to loopback only |
 | UI | Leptos, written in Rust and compiled for the browser |
 | Inference | Embedded mistral.rs Rust SDK |
-| Model | Gemma 4 12B QAT Uncensored + matching vision projector |
+| Model | `google/gemma-4-E2B-it` (`gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-BF16.gguf`, per ADR-0002 2026-12-08 addendum; supersedes initial 12B selection) |
 | Serialization | Serde |
 | Persistence | SQLite via SQLx |
 | Diagnostics | tracing |
@@ -67,24 +67,24 @@ The initial workspace uses these crates. Names may gain internal submodules, but
 |---|---|---|
 | `rusted-types` | Versioned IDs, plans, tool schemas, results, shared domain types. | OS calls, model loading, database access. |
 | `rusted-inference` | mistral.rs adapter, model loading, prompt assembly, image input, generation configuration. | Tool authorization or direct tool execution. |
-| `rusted-policy` | Capability checks, risk tiers, approvals, deterministic authorization. | Model inference, shell execution. |
-| `rusted-agent` | Task lifecycle, planning loop, state machine, recovery coordination. | Raw QMP/SSH details or UI rendering. |
-| `rusted-tools` | Typed tool registry and adapters for guest shell/filesystem/GUI/browser actions. | Host unrestricted filesystem or host shell. |
-| `rusted-vm` | QEMU process configuration, QMP client, guest health and communication. | Model prompts, task planning. |
-| `rusted-workspace` | Host workspace grants, snapshot staging, manifests, diff and approved copy-back. | Arbitrary host path access. |
+| `rusted-policy` | Capability checks, risk tiers, approvals, deterministic authorization. | Model inference, shell execution, direct tool dispatch. |
+| `rusted-agent` | Task lifecycle, planning loop, state machine, recovery coordination. | Raw QMP/SSH details, direct host workspace I/O, or UI rendering. |
+| `rusted-tools` | Typed tool registry and adapters for guest shell/filesystem/GUI/browser actions. | Host unrestricted filesystem, host shell, or policy bypass (executes only policy-authorized calls). |
+| `rusted-vm` | QEMU process configuration, QMP client, guest health and communication. | Model prompts, task planning, or raw QMP exposure to model/tools. |
+| `rusted-workspace` | Host workspace grants, snapshot staging, manifests, diff and approved copy-back. | Arbitrary host path access or unapproved copy-back. |
 | `rusted-storage` | SQLite schema, migrations, repositories, audit persistence. | Agent policy decisions. |
-| `rusted-api` | Axum routes, request validation, loopback server, UI/API boundary. | Direct privileged OS execution. |
-| `rusted-ui` | Leptos components and user interactions. | Inference/model loading, direct QMP/SSH. |
+| `rusted-api` | Axum routes, request validation, loopback server, UI/API boundary. | Direct privileged OS execution, raw QMP/SSH, or inference. |
+| `rusted-ui` | Leptos components and user interactions. | Inference/model loading, direct QMP/SSH, or direct filesystem/database access. |
 | `rusted-app` | Configuration, dependency wiring, startup/shutdown. | Domain logic that belongs in another crate. |
 
 ### Dependency direction
 
-- `rusted-types` is the lowest-level shared contract crate.
-- `rusted-policy` depends on shared types, not on tool implementations.
+- `rusted-types` is the lowest-level shared contract crate (no OS, network, database, or model dependencies).
+- `rusted-policy`, `rusted-inference`, `rusted-vm`, `rusted-workspace`, `rusted-storage`, and `rusted-ui` depend on `rusted-types` and must not depend on each other directly.
 - `rusted-inference` returns typed model outputs; it cannot dispatch tools.
-- `rusted-agent` coordinates inference, policy, tools, storage interfaces, and lifecycle.
-- `rusted-tools` depends on guest/workspace interfaces and shared types.
-- `rusted-api` and `rusted-ui` call application-facing interfaces only.
+- `rusted-tools` depends on `rusted-types`, `rusted-vm`, and `rusted-workspace` interfaces; it executes only `AuthorizedToolCall` values minted by `rusted-policy`.
+- `rusted-agent` coordinates `rusted-inference`, `rusted-policy`, `rusted-tools`, `rusted-storage`, and `rusted-types` (never `rusted-vm`, `rusted-workspace`, `rusted-api`, or `rusted-ui` directly).
+- `rusted-api` depends on `rusted-agent` and `rusted-types` only, exposing application-facing interfaces to `rusted-ui`.
 - `rusted-app` wires implementations together.
 
 Avoid circular crate dependencies. Where an interface is needed across layers, define a narrow Rust trait in the owning domain crate.
@@ -99,8 +99,8 @@ Free-form model text is never passed directly to `Command::new`, a shell, QMP, S
 
 The host owns VM lifecycle and the workspace broker. The guest performs task actions. There is no live mount of the host home directory.
 
-- QMP is accessible only through a local Unix socket owned by the host application.
-- Guest management traffic uses a private network and authenticated keys.
+- QMP is accessible only through a local Unix-domain socket owned by `rusted-vm` with host-user-only permissions (`0600`) in a private directory; TCP/HTTP/WS QMP listeners are forbidden.
+- Guest management traffic uses a private, host-isolated management network (not routed to external internet or host LAN) and per-install or ephemeral authenticated SSH keys with pinned host keys.
 - Guest user is unprivileged for ordinary tasks; elevation is denied by default.
 - The host workspace broker stages only explicitly granted paths into a per-task guest workspace.
 - Guest modifications return as a manifest/diff. Copy-back to the original host workspace requires the policy-defined approval path.

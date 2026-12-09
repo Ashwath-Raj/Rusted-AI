@@ -1,0 +1,834 @@
+//! Typed, bounded guest tool request schemas and argument validation.
+//!
+//! All untrusted model proposals must first be authorized by `rusted-policy` into
+//! an [`AuthorizedToolCall`] before [`GuestToolRequest::from_authorized_call`]
+//! parses and validates them.
+
+use crate::error::ToolError;
+use rusted_policy::AuthorizedToolCall;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::time::Duration;
+
+/// Default maximum screenshot payload size in bytes (8 MiB).
+pub const DEFAULT_MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Hard ceiling for screenshot payload size in bytes (16 MiB).
+pub const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum guest file read size in bytes (256 KiB).
+pub const DEFAULT_MAX_FS_READ_BYTES: usize = 256 * 1024;
+/// Hard ceiling for guest file read size in bytes (4 MiB).
+pub const MAX_FS_READ_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard ceiling for guest file write payload size in bytes (4 MiB).
+pub const MAX_FS_WRITE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum length of a guest shell executable name in bytes.
+pub const MAX_SHELL_COMMAND_LEN: usize = 4_096;
+/// Maximum length of a single guest shell argument in bytes.
+pub const MAX_SHELL_ARG_LEN: usize = 512;
+/// Maximum number of discrete arguments accepted by `guest_shell`.
+pub const MAX_SHELL_ARGS: usize = 64;
+/// Maximum combined stdout/stderr bytes retained per stream from `guest_shell` (256 KiB).
+pub const MAX_SHELL_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum text length for `GuiAction::TypeText` in bytes.
+pub const MAX_GUI_TEXT_LEN: usize = 2_048;
+/// Maximum key name length for `GuiAction::KeyPress` in bytes.
+pub const MAX_GUI_KEY_LEN: usize = 64;
+/// Maximum permitted GUI coordinate or scroll delta magnitude.
+pub const MAX_GUI_COORD: i32 = 32_767;
+
+/// Default maximum response size for `guest_network_request` (512 KiB).
+pub const DEFAULT_MAX_NETWORK_RESPONSE_BYTES: usize = 512 * 1024;
+/// Hard ceiling for `guest_network_request` response size (2 MiB).
+pub const MAX_NETWORK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default tool execution deadline in seconds.
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
+/// Hard ceiling for tool execution deadline in seconds.
+pub const MAX_TOOL_TIMEOUT_SECS: u64 = 300;
+
+/// Maximum length of a relative path in bytes.
+pub const MAX_PATH_LEN: usize = 1_024;
+/// Maximum length of an HTTPS URL in bytes.
+pub const MAX_URL_LEN: usize = 2_048;
+
+/// Shell interpreters and privilege-escalation binaries disallowed as `guest_shell` executables.
+const DISALLOWED_SHELL_BINARIES: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "cmd", "eval", "exec", "su",
+    "sudo", "doas", "pkexec",
+];
+
+/// Shell metacharacters forbidden in `guest_shell` executable names.
+const SHELL_META_CHARS: &[char] = &[
+    ';', '|', '&', '$', '`', '>', '<', '(', ')', '{', '}', '\n', '\r', '\'', '"', '*', '?', '~',
+];
+
+/// UTF-8 string bounded to at most `MAX` bytes and free of NUL bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BoundedString<const MAX: usize>(String);
+
+impl<const MAX: usize> BoundedString<MAX> {
+    /// Creates a new [`BoundedString`] if `value` is within `MAX` bytes and contains no NUL bytes.
+    pub fn new(value: impl Into<String>) -> Result<Self, ToolError> {
+        let raw = value.into();
+        if raw.contains('\0') {
+            return Err(ToolError::Validation {
+                field: "bounded_string".to_string(),
+                reason: "string must not contain NUL bytes".to_string(),
+            });
+        }
+        if raw.len() > MAX {
+            return Err(ToolError::Validation {
+                field: "bounded_string".to_string(),
+                reason: format!("string length {} exceeds maximum of {MAX} bytes", raw.len()),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the underlying string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<const MAX: usize> TryFrom<String> for BoundedString<MAX> {
+    type Error = ToolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl<const MAX: usize> From<BoundedString<MAX>> for String {
+    fn from(value: BoundedString<MAX>) -> Self {
+        value.0
+    }
+}
+
+impl<const MAX: usize> fmt::Display for BoundedString<MAX> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validates a relative path, rejecting empty strings, NUL bytes, leading `/`, backslashes, and `..`.
+fn validate_relative_path(raw: &str, field: &str) -> Result<String, ToolError> {
+    if raw.trim().is_empty() {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: "path must not be empty".to_string(),
+        });
+    }
+    if raw.len() > MAX_PATH_LEN {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: format!(
+                "path length {} exceeds limit of {MAX_PATH_LEN} bytes",
+                raw.len()
+            ),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: "path must not contain NUL bytes".to_string(),
+        });
+    }
+    if raw.starts_with('/') {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: "absolute paths are forbidden; path must be relative".to_string(),
+        });
+    }
+    if raw.contains('\\') {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: "backslashes are forbidden in relative paths".to_string(),
+        });
+    }
+
+    let mut normalized_parts = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(ToolError::Validation {
+                field: field.to_string(),
+                reason: "path traversal ('..') is forbidden".to_string(),
+            });
+        }
+        normalized_parts.push(segment);
+    }
+
+    if normalized_parts.is_empty() {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: "path must name at least one relative segment".to_string(),
+        });
+    }
+
+    Ok(normalized_parts.join("/"))
+}
+
+/// Normalized relative path inside the guest task workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GuestRelativePath(String);
+
+impl GuestRelativePath {
+    /// Parses and validates a guest-relative path.
+    pub fn new(raw: impl Into<String>) -> Result<Self, ToolError> {
+        let raw = raw.into();
+        let normalized = validate_relative_path(&raw, "guest_path")?;
+        Ok(Self(normalized))
+    }
+
+    /// Returns the normalized relative path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GuestRelativePath {
+    type Error = ToolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<GuestRelativePath> for String {
+    fn from(value: GuestRelativePath) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for GuestRelativePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Normalized relative path inside an explicitly granted host workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WorkspaceRelativePath(String);
+
+impl WorkspaceRelativePath {
+    /// Parses and validates a workspace-relative path.
+    pub fn new(raw: impl Into<String>) -> Result<Self, ToolError> {
+        let raw = raw.into();
+        let normalized = validate_relative_path(&raw, "workspace_path")?;
+        Ok(Self(normalized))
+    }
+
+    /// Returns the normalized relative path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for WorkspaceRelativePath {
+    type Error = ToolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<WorkspaceRelativePath> for String {
+    fn from(value: WorkspaceRelativePath) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for WorkspaceRelativePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Bounded file contents for `guest_fs_write`, accepting either UTF-8 text or raw byte arrays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GuestFileContents {
+    /// UTF-8 text content.
+    Text(String),
+    /// Raw byte array content.
+    Bytes(Vec<u8>),
+}
+
+impl GuestFileContents {
+    /// Returns the payload as a byte slice.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Bytes(bytes) => bytes.as_slice(),
+        }
+    }
+
+    /// Validates that the payload does not exceed [`MAX_FS_WRITE_BYTES`].
+    pub fn validate(&self) -> Result<(), ToolError> {
+        let len = self.as_bytes().len();
+        if len > MAX_FS_WRITE_BYTES {
+            return Err(ToolError::Validation {
+                field: "contents".to_string(),
+                reason: format!(
+                    "file write size {len} bytes exceeds limit of {MAX_FS_WRITE_BYTES} bytes"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validated HTTPS URL for policy-gated `guest_network_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ValidatedHttpsUrl(String);
+
+impl ValidatedHttpsUrl {
+    /// Parses and validates an HTTPS URL.
+    pub fn new(raw: impl Into<String>) -> Result<Self, ToolError> {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError::Validation {
+                field: "url".to_string(),
+                reason: "url must not be empty".to_string(),
+            });
+        }
+        if trimmed.len() > MAX_URL_LEN {
+            return Err(ToolError::Validation {
+                field: "url".to_string(),
+                reason: format!(
+                    "url length {} exceeds limit of {MAX_URL_LEN} bytes",
+                    trimmed.len()
+                ),
+            });
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ToolError::Validation {
+                field: "url".to_string(),
+                reason: "url must not contain whitespace or control characters".to_string(),
+            });
+        }
+        let Some(rest) = trimmed.strip_prefix("https://") else {
+            return Err(ToolError::Validation {
+                field: "url".to_string(),
+                reason: "url must use the https:// scheme".to_string(),
+            });
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() || host.contains('@') {
+            return Err(ToolError::Validation {
+                field: "url".to_string(),
+                reason: "url must specify a valid host without embedded credentials".to_string(),
+            });
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    /// Returns the validated URL string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ValidatedHttpsUrl {
+    type Error = ToolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ValidatedHttpsUrl> for String {
+    fn from(value: ValidatedHttpsUrl) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for ValidatedHttpsUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Mouse button for GUI click actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    /// Primary left mouse button.
+    Left,
+    /// Secondary right mouse button.
+    Right,
+    /// Middle mouse button.
+    Middle,
+}
+
+/// Typed GUI input actions dispatched to the guest display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuiAction {
+    /// Moves the pointer to `(x, y)` in guest display coordinates.
+    Move {
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Clicks `button` at `(x, y)` in guest display coordinates.
+    Click {
+        /// Mouse button to press.
+        button: MouseButton,
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Types bounded UTF-8 text into the focused guest window.
+    TypeText {
+        /// Text to type.
+        text: BoundedString<MAX_GUI_TEXT_LEN>,
+    },
+    /// Presses a single named key (e.g. `"Return"`, `"Tab"`).
+    KeyPress {
+        /// Key identifier.
+        key: BoundedString<MAX_GUI_KEY_LEN>,
+    },
+    /// Scrolls by `(dx, dy)` ticks.
+    Scroll {
+        /// Horizontal scroll delta.
+        dx: i32,
+        /// Vertical scroll delta.
+        dy: i32,
+    },
+}
+
+impl GuiAction {
+    /// Validates coordinate bounds and non-empty text/key constraints.
+    pub fn validate(&self) -> Result<(), ToolError> {
+        match self {
+            Self::Move { x, y } | Self::Click { x, y, .. } => {
+                if !(0..=MAX_GUI_COORD).contains(x) || !(0..=MAX_GUI_COORD).contains(y) {
+                    return Err(ToolError::Validation {
+                        field: "coordinates".to_string(),
+                        reason: format!(
+                            "coordinates ({x}, {y}) must be within 0..={MAX_GUI_COORD}"
+                        ),
+                    });
+                }
+            }
+            Self::TypeText { text } => {
+                if text.as_str().is_empty() {
+                    return Err(ToolError::Validation {
+                        field: "text".to_string(),
+                        reason: "type_text text must not be empty".to_string(),
+                    });
+                }
+            }
+            Self::KeyPress { key } => {
+                let trimmed = key.as_str().trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                    return Err(ToolError::Validation {
+                        field: "key".to_string(),
+                        reason: "key_press key must be a non-empty single key token".to_string(),
+                    });
+                }
+            }
+            Self::Scroll { dx, dy } => {
+                if dx.abs() > MAX_GUI_COORD || dy.abs() > MAX_GUI_COORD {
+                    return Err(ToolError::Validation {
+                        field: "scroll".to_string(),
+                        reason: format!("scroll delta ({dx}, {dy}) exceeds +/-{MAX_GUI_COORD}"),
+                    });
+                }
+                if *dx == 0 && *dy == 0 {
+                    return Err(ToolError::Validation {
+                        field: "scroll".to_string(),
+                        reason: "scroll delta (0, 0) has no effect".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Allowed HTTP methods for `guest_network_request`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    /// HTTP GET.
+    #[default]
+    Get,
+    /// HTTP HEAD.
+    Head,
+    /// HTTP POST.
+    Post,
+    /// HTTP PUT.
+    Put,
+    /// HTTP DELETE.
+    Delete,
+}
+
+/// Validates that a `guest_shell` command is a bounded, bare executable name without shell syntax.
+pub fn validate_shell_executable(command: &str) -> Result<(), ToolError> {
+    if command.trim().is_empty() {
+        return Err(ToolError::Validation {
+            field: "command".to_string(),
+            reason: "command must not be empty".to_string(),
+        });
+    }
+    if command.chars().any(char::is_whitespace) {
+        return Err(ToolError::Validation {
+            field: "command".to_string(),
+            reason: "command must be a single executable name without whitespace; pass arguments via 'args'".to_string(),
+        });
+    }
+    if command.contains('/') || command.contains('\\') || command.contains("..") {
+        return Err(ToolError::Validation {
+            field: "command".to_string(),
+            reason: "command must be a bare executable name without path separators or '..'"
+                .to_string(),
+        });
+    }
+    if command
+        .chars()
+        .any(|ch| ch.is_control() || SHELL_META_CHARS.contains(&ch))
+    {
+        return Err(ToolError::Validation {
+            field: "command".to_string(),
+            reason: "command contains forbidden control or shell metacharacters".to_string(),
+        });
+    }
+    let lower = command.to_ascii_lowercase();
+    if DISALLOWED_SHELL_BINARIES.contains(&lower.as_str()) {
+        return Err(ToolError::Validation {
+            field: "command".to_string(),
+            reason: format!(
+                "shell interpreter or privilege-escalation binary '{command}' is forbidden"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Typed, policy-validated guest tool request parsed from [`AuthorizedToolCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestToolRequest {
+    /// Capture a guest display screenshot.
+    GuestScreenshot {
+        /// Maximum permitted screenshot size in bytes.
+        max_bytes: usize,
+    },
+    /// Read a bounded file from the guest task workspace.
+    GuestFsRead {
+        /// Guest-relative file path.
+        path: GuestRelativePath,
+        /// Maximum permitted bytes to read.
+        max_bytes: usize,
+    },
+    /// Write bounded contents to a file in the guest task workspace.
+    GuestFsWrite {
+        /// Guest-relative file path.
+        path: GuestRelativePath,
+        /// Bounded file contents.
+        contents: GuestFileContents,
+        /// Whether missing parent directories may be created inside the guest workspace.
+        create_parents: bool,
+    },
+    /// Execute a discrete executable with bounded arguments in the unprivileged guest.
+    GuestShell {
+        /// Bare executable name (no shell interpolation).
+        command: BoundedString<MAX_SHELL_COMMAND_LEN>,
+        /// Discrete argument list.
+        args: Vec<BoundedString<MAX_SHELL_ARG_LEN>>,
+        /// Optional guest-relative working directory.
+        working_dir: Option<GuestRelativePath>,
+        /// Execution deadline in seconds.
+        timeout_secs: u64,
+    },
+    /// Perform a typed GUI input action on the guest display.
+    GuestGuiAct {
+        /// Typed GUI action payload.
+        action: GuiAction,
+    },
+    /// Perform a policy-gated outbound HTTPS request from inside the guest.
+    GuestNetworkRequest {
+        /// HTTP method.
+        method: HttpMethod,
+        /// Validated HTTPS URL.
+        url: ValidatedHttpsUrl,
+        /// Maximum permitted response size in bytes.
+        max_response_bytes: usize,
+        /// Request deadline in seconds.
+        timeout_secs: u64,
+    },
+    /// Stage a granted host workspace relative path into the guest workspace.
+    WorkspaceStage {
+        /// Workspace-relative path to stage.
+        path: WorkspaceRelativePath,
+    },
+    /// Copy back an approved guest-modified path via the workspace broker.
+    WorkspaceCopyBack {
+        /// Workspace-relative path to copy back.
+        path: WorkspaceRelativePath,
+    },
+}
+
+const fn default_max_screenshot_bytes() -> usize {
+    DEFAULT_MAX_SCREENSHOT_BYTES
+}
+
+const fn default_max_fs_read_bytes() -> usize {
+    DEFAULT_MAX_FS_READ_BYTES
+}
+
+const fn default_max_network_response_bytes() -> usize {
+    DEFAULT_MAX_NETWORK_RESPONSE_BYTES
+}
+
+const fn default_tool_timeout_secs() -> u64 {
+    DEFAULT_TOOL_TIMEOUT_SECS
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestScreenshot {
+    #[serde(default = "default_max_screenshot_bytes")]
+    max_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestFsRead {
+    path: GuestRelativePath,
+    #[serde(default = "default_max_fs_read_bytes")]
+    max_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestFsWrite {
+    path: GuestRelativePath,
+    contents: GuestFileContents,
+    #[serde(default)]
+    create_parents: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestShell {
+    command: BoundedString<MAX_SHELL_COMMAND_LEN>,
+    #[serde(default)]
+    args: Vec<BoundedString<MAX_SHELL_ARG_LEN>>,
+    #[serde(default)]
+    working_dir: Option<GuestRelativePath>,
+    #[serde(default = "default_tool_timeout_secs")]
+    timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestNetworkRequest {
+    #[serde(default)]
+    method: HttpMethod,
+    url: ValidatedHttpsUrl,
+    #[serde(default = "default_max_network_response_bytes")]
+    max_response_bytes: usize,
+    #[serde(default = "default_tool_timeout_secs")]
+    timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspacePath {
+    path: WorkspaceRelativePath,
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(
+    tool_name: &str,
+    call: &AuthorizedToolCall,
+) -> Result<T, ToolError> {
+    let map: serde_json::Map<String, serde_json::Value> = call
+        .proposal()
+        .arguments
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| ToolError::InvalidSchema {
+        tool_name: tool_name.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+fn validate_bound(field: &str, value: usize, min: usize, max: usize) -> Result<(), ToolError> {
+    if value < min || value > max {
+        return Err(ToolError::Validation {
+            field: field.to_string(),
+            reason: format!("{field} value {value} must be within {min}..={max}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_timeout(timeout_secs: u64) -> Result<(), ToolError> {
+    if timeout_secs == 0 || timeout_secs > MAX_TOOL_TIMEOUT_SECS {
+        return Err(ToolError::Validation {
+            field: "timeout_secs".to_string(),
+            reason: format!(
+                "timeout_secs {timeout_secs} must be within 1..={MAX_TOOL_TIMEOUT_SECS}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl GuestToolRequest {
+    /// Parses and validates a [`GuestToolRequest`] exclusively from a policy-minted [`AuthorizedToolCall`].
+    pub fn from_authorized_call(call: &AuthorizedToolCall) -> Result<Self, ToolError> {
+        let proposal_name = call.proposal().tool_name.as_str();
+        let classified_name = call.classification().tool_name.as_str();
+        if proposal_name != classified_name {
+            return Err(ToolError::PolicyMismatch {
+                expected: classified_name.to_string(),
+                actual: proposal_name.to_string(),
+            });
+        }
+
+        let request = match proposal_name {
+            "guest_screenshot" => {
+                let raw: RawGuestScreenshot = parse_args(proposal_name, call)?;
+                validate_bound("max_bytes", raw.max_bytes, 1, MAX_SCREENSHOT_BYTES)?;
+                Self::GuestScreenshot {
+                    max_bytes: raw.max_bytes,
+                }
+            }
+            "guest_fs_read" => {
+                let raw: RawGuestFsRead = parse_args(proposal_name, call)?;
+                validate_bound("max_bytes", raw.max_bytes, 1, MAX_FS_READ_BYTES)?;
+                Self::GuestFsRead {
+                    path: raw.path,
+                    max_bytes: raw.max_bytes,
+                }
+            }
+            "guest_fs_write" => {
+                let raw: RawGuestFsWrite = parse_args(proposal_name, call)?;
+                raw.contents.validate()?;
+                Self::GuestFsWrite {
+                    path: raw.path,
+                    contents: raw.contents,
+                    create_parents: raw.create_parents,
+                }
+            }
+            "guest_shell" => {
+                let raw: RawGuestShell = parse_args(proposal_name, call)?;
+                validate_shell_executable(raw.command.as_str())?;
+                if raw.args.len() > MAX_SHELL_ARGS {
+                    return Err(ToolError::Validation {
+                        field: "args".to_string(),
+                        reason: format!(
+                            "args count {} exceeds limit of {MAX_SHELL_ARGS}",
+                            raw.args.len()
+                        ),
+                    });
+                }
+                validate_timeout(raw.timeout_secs)?;
+                Self::GuestShell {
+                    command: raw.command,
+                    args: raw.args,
+                    working_dir: raw.working_dir,
+                    timeout_secs: raw.timeout_secs,
+                }
+            }
+            "guest_gui_act" => {
+                let action: GuiAction = parse_args(proposal_name, call)?;
+                action.validate()?;
+                Self::GuestGuiAct { action }
+            }
+            "guest_network_request" => {
+                let raw: RawGuestNetworkRequest = parse_args(proposal_name, call)?;
+                validate_bound(
+                    "max_response_bytes",
+                    raw.max_response_bytes,
+                    1,
+                    MAX_NETWORK_RESPONSE_BYTES,
+                )?;
+                validate_timeout(raw.timeout_secs)?;
+                Self::GuestNetworkRequest {
+                    method: raw.method,
+                    url: raw.url,
+                    max_response_bytes: raw.max_response_bytes,
+                    timeout_secs: raw.timeout_secs,
+                }
+            }
+            "workspace_stage" => {
+                let raw: RawWorkspacePath = parse_args(proposal_name, call)?;
+                Self::WorkspaceStage { path: raw.path }
+            }
+            "workspace_copy_back" => {
+                let raw: RawWorkspacePath = parse_args(proposal_name, call)?;
+                Self::WorkspaceCopyBack { path: raw.path }
+            }
+            other => {
+                return Err(ToolError::InvalidSchema {
+                    tool_name: other.to_string(),
+                    reason: format!("unsupported tool '{other}'"),
+                });
+            }
+        };
+
+        Ok(request)
+    }
+
+    /// Returns the canonical tool name for this request.
+    #[must_use]
+    pub const fn tool_name(&self) -> &'static str {
+        match self {
+            Self::GuestScreenshot { .. } => "guest_screenshot",
+            Self::GuestFsRead { .. } => "guest_fs_read",
+            Self::GuestFsWrite { .. } => "guest_fs_write",
+            Self::GuestShell { .. } => "guest_shell",
+            Self::GuestGuiAct { .. } => "guest_gui_act",
+            Self::GuestNetworkRequest { .. } => "guest_network_request",
+            Self::WorkspaceStage { .. } => "workspace_stage",
+            Self::WorkspaceCopyBack { .. } => "workspace_copy_back",
+        }
+    }
+
+    /// Returns `true` if this request performs a consequential side effect requiring post-action observation.
+    #[must_use]
+    pub const fn requires_post_action_observation(&self) -> bool {
+        matches!(
+            self,
+            Self::GuestGuiAct { .. } | Self::GuestShell { .. } | Self::GuestFsWrite { .. }
+        )
+    }
+
+    /// Returns the effective execution deadline for this request.
+    #[must_use]
+    pub const fn deadline(&self) -> Duration {
+        match self {
+            Self::GuestShell { timeout_secs, .. }
+            | Self::GuestNetworkRequest { timeout_secs, .. } => Duration::from_secs(*timeout_secs),
+            Self::GuestScreenshot { .. }
+            | Self::GuestFsRead { .. }
+            | Self::GuestFsWrite { .. }
+            | Self::GuestGuiAct { .. }
+            | Self::WorkspaceStage { .. }
+            | Self::WorkspaceCopyBack { .. } => Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+        }
+    }
+}

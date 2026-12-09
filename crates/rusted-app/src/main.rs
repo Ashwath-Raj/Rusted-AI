@@ -39,21 +39,26 @@ fn parse_cli_args() -> anyhow::Result<CliOptions> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let options = parse_cli_args()?;
-    let runtime = rusted_app::startup(options.config_path.as_deref())?;
 
     if options.check_config {
+        let _runtime = rusted_app::startup(options.config_path.as_deref())?;
         info!("configuration check passed; exiting cleanly");
         return Ok(());
     }
 
+    let runtime = rusted_app::ApplicationRuntime::start(options.config_path.as_deref()).await?;
+
     info!(
         subsystems = runtime.scaffold_inventory().len(),
+        bind_addr = %runtime.api_handler().bind_config().socket_addr(),
         "RUSTED AI runtime ready; awaiting shutdown signal (Ctrl-C)"
     );
     tokio::signal::ctrl_c()
         .await
         .context("failed waiting for shutdown signal")?;
-    info!("shutdown signal received; exiting cleanly");
+    info!("shutdown signal received; draining active tasks");
+    runtime.shutdown().await?;
+    info!("shutdown complete; exiting cleanly");
 
     Ok(())
 }

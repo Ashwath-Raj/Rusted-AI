@@ -1,0 +1,151 @@
+//! Typed guest runtime interface consumed by `rusted-tools`.
+//!
+//! Exposes high-level, bounded guest operations without leaking raw QMP commands,
+//! Unix socket paths, or SSH/management credentials.
+
+use crate::error::VmError;
+use rusted_types::ImageInput;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::time::Duration;
+
+/// Boxed `Send` future returned by [`GuestRuntimeClient`] methods.
+pub type VmFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Mouse button identifier for [`GuiAction::Click`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    /// Primary left mouse button.
+    Left,
+    /// Secondary right mouse button.
+    Right,
+    /// Middle mouse button.
+    Middle,
+}
+
+/// Typed GUI input action executed inside the Ubuntu guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuiAction {
+    /// Move pointer to absolute screen coordinates.
+    Move {
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Click a mouse button at absolute screen coordinates.
+    Click {
+        /// Mouse button to click.
+        button: MouseButton,
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Type UTF-8 text into the currently focused guest window.
+    TypeText {
+        /// Text payload to type.
+        text: String,
+    },
+    /// Press a named key or key combination (for example `"Return"` or `"ctrl+c"`).
+    KeyPress {
+        /// Key identifier.
+        key: String,
+    },
+    /// Scroll the mouse wheel at the current pointer location.
+    Scroll {
+        /// Horizontal scroll delta.
+        dx: i32,
+        /// Vertical scroll delta.
+        dy: i32,
+    },
+}
+
+/// Typed request to execute a command inside the unprivileged guest environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestExecRequest {
+    /// Executable path or command name inside the guest.
+    pub program: String,
+    /// Explicit argument vector (no shell interpolation).
+    pub args: Vec<String>,
+    /// Optional working directory inside the guest.
+    pub working_dir: Option<String>,
+    /// Maximum combined stdout/stderr bytes to capture.
+    pub max_output_bytes: usize,
+}
+
+/// Structured result of executing a command inside the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestExecResponse {
+    /// Process exit code returned by the guest command.
+    pub exit_code: i32,
+    /// Captured standard output (bounded by `max_output_bytes`).
+    pub stdout: String,
+    /// Captured standard error (bounded by `max_output_bytes`).
+    pub stderr: String,
+    /// Whether stdout or stderr was truncated at `max_output_bytes`.
+    pub truncated: bool,
+}
+
+/// Current external network egress state of the guest VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum NetworkEgressState {
+    /// External egress is disabled (baseline default).
+    #[default]
+    Disabled,
+    /// External egress is enabled under an explicitly approved capability profile.
+    Enabled {
+        /// Approved network profile identifier.
+        profile_id: String,
+    },
+}
+
+/// Narrow typed interface consumed by `rusted-tools` to operate the guest VM.
+///
+/// Implementations own QMP and private guest-channel transport details internally.
+pub trait GuestRuntimeClient: Send + Sync {
+    /// Captures a bounded guest screenshot as a typed [`ImageInput`].
+    fn capture_screenshot(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<ImageInput, VmError>>;
+
+    /// Dispatches a typed GUI input action to the guest.
+    fn send_gui_action(
+        &self,
+        action: &GuiAction,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>>;
+
+    /// Executes a typed, bounded command inside the unprivileged guest.
+    fn exec_guest_command(
+        &self,
+        req: &GuestExecRequest,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<GuestExecResponse, VmError>>;
+
+    /// Transfers staged task files from a host staging directory into the guest workspace.
+    fn transfer_to_guest(
+        &self,
+        staging_dir: &Path,
+        guest_dest: &str,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>>;
+
+    /// Transfers guest-modified files from the guest workspace to a host return directory.
+    fn transfer_from_guest(
+        &self,
+        guest_src: &str,
+        return_dir: &Path,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>>;
+
+    /// Returns the guest's current external network egress state.
+    fn egress_state(&self) -> NetworkEgressState;
+}

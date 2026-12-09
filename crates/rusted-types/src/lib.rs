@@ -4,15 +4,23 @@
 //! model loading, network I/O, or database access.
 
 pub mod inference;
+pub mod task;
 
 pub use inference::{
-    DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_MMPROJ_FILENAME, DEFAULT_GEMMA4_MODEL_REPO,
-    FinishReason, ImageFormat, ImageInput, InferenceBackendKind, InferenceMessage,
-    InferenceRequest, InferenceResponse, InferenceRole, InferenceStreamChunk, ModelLoadStatus,
-    RawToolCallProposal, SamplingProfile, TokenUsage, ToolProposal,
+    DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_GGUF_REPO, DEFAULT_GEMMA4_MMPROJ_FILENAME,
+    DEFAULT_GEMMA4_MODEL_REPO, DEFAULT_MAX_DECODED_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, FinishReason, ImageFormat, ImageInput, InferenceBackendKind,
+    InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole, InferenceStreamChunk,
+    MAX_INFERENCE_TIMEOUT_SECS, MAX_TOOL_NAME_LEN, ModelLoadStatus, RawToolCallProposal,
+    SamplingProfile, TokenUsage, ToolCallDelta, ToolChoiceMode, ToolDefinition, ToolProposal,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+pub use task::{
+    ApprovalDecision, ApprovalRecord, ApprovalRequest, Capability, MAX_PLAN_STEPS, MAX_STEP_ID_LEN,
+    MAX_STEP_RETRIES, PlanStep, PlanStepId, RiskTier, TaskAuditEvent, TaskAuditEventKind, TaskPlan,
+    TaskState, ToolExecutionResult, ToolExecutionStatus,
+};
 use thiserror::Error;
 
 /// Current schema version for serialized RUSTED AI domain contracts.
@@ -92,6 +100,22 @@ pub enum DomainError {
 }
 
 impl DomainError {
+    /// Constructs an [`ErrorCategory::Invalid`] validation error.
+    #[must_use]
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::Invalid {
+            message: message.into(),
+        }
+    }
+
+    /// Constructs an [`ErrorCategory::Denied`] permission-denied error.
+    #[must_use]
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::Denied {
+            message: message.into(),
+        }
+    }
+
     /// Returns the deterministic [`ErrorCategory`] for this error.
     #[must_use]
     pub const fn category(&self) -> ErrorCategory {

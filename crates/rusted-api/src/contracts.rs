@@ -1,0 +1,336 @@
+//! Typed, versioned Control Room API request, response, and event contracts.
+//!
+//! These contracts intentionally omit QMP socket paths, SSH configuration, and
+//! raw host filesystem paths (ADR-0005, ADR-0006, `THREAT_MODEL.md`).
+
+use crate::error::ApiError;
+use rusted_storage::{
+    ArtifactId, ArtifactKind, ArtifactMetadata, PersistedApproval, PersistedTask, Sha256Hex,
+    contains_potential_secret, redact_secrets,
+};
+use rusted_types::{
+    ApprovalDecision, ApprovalRecord, ApprovalRequest, CONTRACT_SCHEMA_VERSION, PlanStepId,
+    TaskAuditEvent, TaskId, TaskPlan, TaskState, ToolExecutionResult,
+};
+use rusted_workspace::{GrantId, WorkspaceAccessMode};
+use serde::{Deserialize, Serialize};
+
+/// Maximum permitted length of a task objective string.
+pub const MAX_OBJECTIVE_LEN: usize = 16_384;
+
+/// Maximum permitted length of a reviewer note on an approval decision.
+pub const MAX_REVIEWER_NOTE_LEN: usize = 2_048;
+
+/// Maximum number of tasks returned by a single list query.
+pub const MAX_TASK_LIST_LIMIT: usize = 200;
+
+/// Request payload to submit a new task from the Control Room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitTaskRequest {
+    /// Human-authored task objective.
+    pub objective: String,
+    /// Optional pre-registered workspace grant ID (never a raw host filesystem path).
+    #[serde(default)]
+    pub workspace_grant_id: Option<GrantId>,
+    /// Optional requested workspace access mode for the referenced grant.
+    #[serde(default)]
+    pub workspace_mode: Option<WorkspaceAccessMode>,
+}
+
+impl SubmitTaskRequest {
+    /// Validates request bounds and secret hygiene.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let trimmed = self.objective.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidRequest {
+                message: "task objective must not be empty".to_string(),
+            });
+        }
+        if trimmed.len() > MAX_OBJECTIVE_LEN {
+            return Err(ApiError::InvalidRequest {
+                message: format!(
+                    "task objective exceeds maximum length of {MAX_OBJECTIVE_LEN} bytes"
+                ),
+            });
+        }
+        if contains_potential_secret(trimmed) {
+            return Err(ApiError::InvalidRequest {
+                message: "task objective must not contain embedded secrets or tokens".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Query parameters for listing Control Room tasks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskListQuery {
+    /// Optional filter by lifecycle states.
+    #[serde(default)]
+    pub states: Option<Vec<TaskState>>,
+    /// Optional maximum number of tasks to return (capped at [`MAX_TASK_LIST_LIMIT`]).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional pagination offset.
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+impl TaskListQuery {
+    /// Validates query bounds.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if let Some(limit) = self.limit
+            && (limit == 0 || limit > MAX_TASK_LIST_LIMIT)
+        {
+            return Err(ApiError::InvalidRequest {
+                message: format!("limit must be within 1..={MAX_TASK_LIST_LIMIT}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Safe summary representation of a task for list views and state updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSummary {
+    /// Unique task identifier.
+    pub task_id: TaskId,
+    /// Task objective (redacted if any secret pattern was present).
+    pub objective: String,
+    /// Current authoritative lifecycle state.
+    pub state: TaskState,
+    /// Optional workspace grant identifier associated with the task.
+    pub workspace_grant_id: Option<String>,
+    /// UTC epoch seconds when the task was created.
+    pub created_at_epoch_secs: u64,
+    /// UTC epoch seconds when the task was last updated.
+    pub updated_at_epoch_secs: u64,
+    /// Optional concise terminal summary.
+    pub terminal_summary: Option<String>,
+    /// Number of pending approval requests currently awaiting operator action.
+    pub pending_approval_count: usize,
+}
+
+impl TaskSummary {
+    /// Builds a [`TaskSummary`] from a [`PersistedTask`] and pending approval count.
+    #[must_use]
+    pub fn from_persisted(task: &PersistedTask, pending_approval_count: usize) -> Self {
+        Self {
+            task_id: task.task_id.clone(),
+            objective: redact_secrets(&task.objective),
+            state: task.state,
+            workspace_grant_id: task.workspace_grant_id.clone(),
+            created_at_epoch_secs: task.created_at_epoch_secs,
+            updated_at_epoch_secs: task.updated_at_epoch_secs,
+            terminal_summary: task.terminal_summary.as_deref().map(redact_secrets),
+            pending_approval_count,
+        }
+    }
+}
+
+/// Safe artifact metadata exposed to the Control Room (omits host/internal storage paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactSummary {
+    /// Unique artifact identifier.
+    pub artifact_id: ArtifactId,
+    /// Owning task identifier.
+    pub task_id: TaskId,
+    /// Optional plan step that produced the artifact.
+    pub step_id: Option<PlanStepId>,
+    /// Logical artifact kind.
+    pub kind: ArtifactKind,
+    /// MIME media type (for example `image/png` or `text/plain`).
+    pub media_type: String,
+    /// Lowercase SHA-256 hex digest of the artifact bytes.
+    pub sha256_hex: Sha256Hex,
+    /// Exact byte length of the artifact.
+    pub byte_len: u64,
+    /// UTC epoch seconds when the artifact was registered.
+    pub created_at_epoch_secs: u64,
+}
+
+impl From<&ArtifactMetadata> for ArtifactSummary {
+    fn from(meta: &ArtifactMetadata) -> Self {
+        Self {
+            artifact_id: meta.artifact_id.clone(),
+            task_id: meta.task_id.clone(),
+            step_id: meta.step_id.clone(),
+            kind: meta.kind,
+            media_type: meta.media_type.clone(),
+            sha256_hex: meta.sha256_hex.clone(),
+            byte_len: meta.byte_len,
+            created_at_epoch_secs: meta.created_at_epoch_secs,
+        }
+    }
+}
+
+/// Bounded artifact bytes and summary returned by `get_artifact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPayload {
+    /// Safe artifact metadata summary.
+    pub summary: ArtifactSummary,
+    /// Raw artifact bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Detailed view of a single task for the Control Room inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDetailView {
+    /// Task summary.
+    pub summary: TaskSummary,
+    /// Optional validated execution plan attached to the task.
+    pub plan: Option<TaskPlan>,
+    /// Approval requests and resolutions recorded for the task.
+    pub approvals: Vec<PersistedApproval>,
+    /// Ordered audit trail events for the task.
+    pub audit_events: Vec<TaskAuditEvent>,
+    /// Registered artifacts for the task (without raw host paths).
+    pub artifacts: Vec<ArtifactSummary>,
+}
+
+/// Operator approval decision submitted through the Control Room API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitApprovalRequest {
+    /// Task awaiting approval.
+    pub task_id: TaskId,
+    /// Plan step identifier requiring approval.
+    pub step_id: PlanStepId,
+    /// Operator decision (`Approved`, `Rejected`, or `Cancelled`).
+    pub decision: ApprovalDecision,
+    /// Optional non-secret reviewer note.
+    #[serde(default)]
+    pub reviewer_note: Option<String>,
+}
+
+impl SubmitApprovalRequest {
+    /// Validates approval decision bounds and secret hygiene.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if let Some(note) = &self.reviewer_note {
+            if note.len() > MAX_REVIEWER_NOTE_LEN {
+                return Err(ApiError::InvalidRequest {
+                    message: format!(
+                        "reviewer_note exceeds maximum length of {MAX_REVIEWER_NOTE_LEN} bytes"
+                    ),
+                });
+            }
+            if contains_potential_secret(note) {
+                return Err(ApiError::InvalidRequest {
+                    message: "reviewer_note must not contain secrets or tokens".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Overall health status of the local Control Room service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// All required subsystems are operational.
+    Healthy,
+    /// Service is reachable but one or more optional/guest subsystems are degraded.
+    Degraded,
+    /// Service cannot accept new tasks.
+    Unavailable,
+}
+
+/// Safe health report exposed by `/api/v1/health` (omits QMP, SSH, and host FS details).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthReport {
+    /// Overall service health status.
+    pub status: HealthStatus,
+    /// Service identifier.
+    pub service_name: String,
+    /// Contract schema version.
+    pub schema_version: u32,
+    /// Count of non-terminal tasks.
+    pub active_tasks: usize,
+    /// Count of pending approvals awaiting operator action.
+    pub pending_approvals: usize,
+    /// Whether the isolated guest VM runtime is ready.
+    pub vm_ready: bool,
+    /// Whether the embedded mistral.rs inference runtime is ready.
+    pub inference_ready: bool,
+}
+
+impl HealthReport {
+    /// Constructs a [`HealthReport`] with [`CONTRACT_SCHEMA_VERSION`].
+    #[must_use]
+    pub fn new(
+        status: HealthStatus,
+        active_tasks: usize,
+        pending_approvals: usize,
+        vm_ready: bool,
+        inference_ready: bool,
+    ) -> Self {
+        Self {
+            status,
+            service_name: "rusted-control-room".to_string(),
+            schema_version: CONTRACT_SCHEMA_VERSION,
+            active_tasks,
+            pending_approvals,
+            vm_ready,
+            inference_ready,
+        }
+    }
+}
+
+/// Live events broadcast from the Control Room API to subscribed UI clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum ControlRoomEvent {
+    /// A new task was created and queued.
+    TaskCreated(TaskSummary),
+    /// A task transitioned between lifecycle states.
+    TaskStateChanged {
+        /// Task identifier.
+        task_id: TaskId,
+        /// Previous lifecycle state.
+        previous: TaskState,
+        /// New lifecycle state.
+        current: TaskState,
+    },
+    /// A validated execution plan was attached to a task.
+    PlanAttached {
+        /// Task identifier.
+        task_id: TaskId,
+        /// Attached execution plan.
+        plan: TaskPlan,
+    },
+    /// Policy requires human approval before continuing.
+    ApprovalRequested(ApprovalRequest),
+    /// An approval request was resolved by operator decision or timeout.
+    ApprovalResolved(ApprovalRecord),
+    /// An authorized tool step completed execution.
+    ToolStepCompleted {
+        /// Task identifier.
+        task_id: TaskId,
+        /// Structured tool execution result.
+        result: ToolExecutionResult,
+    },
+    /// A new artifact is available for inspection.
+    ArtifactAvailable {
+        /// Task identifier.
+        task_id: TaskId,
+        /// Safe artifact metadata summary.
+        artifact: ArtifactSummary,
+    },
+    /// A new audit event was appended to the task log.
+    AuditEventAppended(TaskAuditEvent),
+    /// Event stream connection/lag status notification.
+    ConnectionStatus {
+        /// Whether the event stream is connected.
+        connected: bool,
+        /// Number of lagged/dropped events if the receiver fell behind.
+        lagged_count: u64,
+    },
+}

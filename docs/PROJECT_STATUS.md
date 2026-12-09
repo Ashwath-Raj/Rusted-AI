@@ -1,61 +1,75 @@
 # RUSTED AI — Project Status
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-09
 **Status source:** Repository inspection and local build/test verification
 
 ## Overall status
 
-- **Current phase:** M1 — Local intelligence runtime (`In Progress`, awaiting local `config.json`/`tokenizer.json` provisioning and real-model smoke tests; M0 `Verified` at `d5d300e`)
-- **Project health:** M0 workspace foundation verified; M1 contracts, `InferenceEngine` (with deadlines & cancellation), `MistralRsEngine` (`mistralrs v0.9.5`, rev `465191d`), `parse_tool_proposal` / `parse_native_tool_call`, and `AppConfig` validation implemented locally
+- **Current phase:** M1 (`In Progress`, blocked on hardware/storage for vision/tool-call/CUDA validation) + M2–M6 source implementation (`Implemented` locally on `main`; `rusted-ui` gated on owner UX intake; compilation & runtime execution deferred pending storage headroom)
+- **Project health:** M0 workspace foundation verified; M1 live CPU Gemma 4 E2B-it text-generation smoke passed (`"OK"`, `31.42s`); M2–M6 source implementations, security acceptance suite, E2E workflows, benchmark instrumentation, and operator docs written locally on top of `147823c`, pending `Cargo.lock` sync (`sqlx`, `axum`) and workspace compilation/tests once host disk >= `5 GiB`
 - **Current release:** None
-- **Latest verified application commit:** `d5d300e` (M0 — Rust workspace foundation)
+- **Latest verified application commit:** `d5d300e` (M0 — Rust workspace foundation; current baseline `147823c9ee4357b3423172a3db09e983ae3e3f40` plus uncommitted M1–M6 work on `main`)
 
 ## Subsystem status
 
 | Subsystem | Status | Evidence / next proof |
 |---|---|---|
-| Product scope and fixed decisions | Implemented | Charter and accepted ADRs in this documentation baseline. |
-| Rust workspace | Verified | Committed at `d5d300e`; `rustc 1.100.0 (0ef1bc386 2026-11-09)`; `cargo fmt --all -- --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo run -p rusted-app --locked -- --check-config` passed. |
-| mistral.rs integration | In Progress | Pinned `mistralrs v0.9.5` (`rev = "465191d0b0a7e2432d327b0de06204ab3f94d3a2"`) with `GgufModelBuilder::with_mmproj_files`, `with_max_model_len`, `SamplingParams::repetition_penalty`, offline `config.json`/`tokenizer.json` validation, deadlines, and cancellation. Next proof: run `gemma4_smoke.rs` (`--ignored`) against local Gemma 4 GGUF + BF16 mmproj + offline metadata. |
-| Gemma 4 text inference | Not Started | Mock engine unit tests pass (`MockInferenceEngine`); real-model local text smoke test pending offline metadata provisioning and `gemma4_smoke_text_generation`. |
-| Gemma 4 vision inference | Not Started | Mock engine vision test passes; real-model synthetic image (`gemma4_smoke_synthetic_image_input`) and guest desktop screenshot tests pending offline metadata provisioning. |
-| Agent orchestrator | Not Started | M0 scaffolding only (`rusted-agent`); unit-tested task state machine and plan execution in M2. |
-| Deterministic policy engine | Not Started | M0 scaffolding only (`rusted-policy`); permission/denial integration tests in M2. |
-| QEMU/KVM manager | Not Started | M0 scaffolding only (`rusted-vm`); start/stop/reset disposable guest through QMP in M3. |
-| Guest shell and filesystem tools | Not Started | M0 scaffolding only (`rusted-tools`); guest-only command/file tests in M4. |
-| Screenshot/keyboard/mouse tools | Not Started | M0 scaffolding only (`rusted-tools`); observe-act-observe GUI integration test in M4. |
-| Workspace broker | Not Started | M0 scaffolding only (`rusted-workspace`); staging, diff, approval, and copy-back tests in M5. |
-| Leptos + Axum Control Room | Not Started | M0 scaffolding only (`rusted-api`, `rusted-ui`); owner UX intake and loopback task submission/monitoring test in M5. |
-| SQLite persistence and audit log | Not Started | M0 scaffolding only (`rusted-storage`); restart-safe task history tests in M2/M5. |
-| Security hardening | Not Started | Threat-model acceptance test suite in M6. |
+| Product scope and fixed decisions | Implemented | Charter and accepted ADRs in this documentation baseline (ADR-0002 updated with 2026-12-08 Gemma 4 E2B-it addendum). |
+| Rust workspace | Verified | Committed at `d5d300e`; `rustc 1.100.0 (0ef1bc386 2026-11-09)`; `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked -j1`, `cargo clippy --workspace --all-targets --locked -j1 -- -D warnings`, and `cargo test --workspace --locked -j1` (`53 passed; 0 failed; 4 ignored`) passed on M1 working tree prior to M2 edits. |
+| mistral.rs integration | In Progress | Pinned `mistralrs v0.9.5` (`rev = "465191d0b0a7e2432d327b0de06204ab3f94d3a2"`) with `GgufModelBuilder::with_mmproj_files`, `with_max_model_len`, `SamplingParams::repetition_penalty`, single-flight `load()`, unified monotonic deadlines, bounded `image::Limits`, backpressure-safe streaming, and native `ToolDefinition`/`ToolCallDelta` propagation (without callbacks/auto-execution). Verified offline E2B `per_layer` tensor binding support in `mistralrs-core` and real CPU model load (`22.51s`). |
+| Gemma 4 text inference | In Progress | Mock and adapter unit tests pass (`MockInferenceEngine` + `FakeBackendModel`). Live CPU `gemma4_smoke_text_generation` (`gemma-4-E2B-it-Q4_K_M.gguf`, `context_length=2048`, `max_tokens=4`, `timeout=60s`, `.with_enable_thinking(false)`) **PASSED**: loaded in `23.87s`, first visible content at `28.77s`, completed with `FinishReason::Stop` in `31.42s` (`2` completion tokens, exact `"OK"`). Realistic-workload performance, non-streaming text, and CUDA profiles remain unverified. |
+| Gemma 4 vision inference | In Progress | Mock vision and `image::Limits` decoder-bound tests pass. `gemma4_smoke_synthetic_image_input` updated with `.with_enable_thinking(false)`, `"red"` assertion, and privacy-safe logging, **but remains unverified** (live run blocked by host resource gates). |
+| Agent orchestrator | Implemented | M2 vertical slice in `crates/rusted-types/src/task.rs` and `crates/rusted-agent/src/lib.rs` (15-state `TaskState` lifecycle, `TaskPlan` DAG validation, `TaskRecord` bounded retries <= 2 for transient idempotent ops, `UnknownOutcome` observe-first gating, approval scope/expiry/replay & capability re-check, `ToolDispatcher` consuming single-use `AuthorizedToolCall`, `TaskAuditEvent` trail). **Unit tests written but uncompiled/unverified** due to `< 5 GiB` disk gate (`3.2 GiB` free). |
+| Deterministic policy engine | Implemented | M2 slice in `crates/rusted-policy/src/lib.rs` (Rust-owned capability/risk derivation ignoring model labels, minimal R0 `PolicyContext::default()`, `network_egress_enabled=false` & `workspace_copy_back_granted=false` defaults, single-use `AuthorizedToolCall`, `ApprovalExpired`/`ApprovalScopeMismatch`/`ApprovalReplayed`). **Unit tests written but uncompiled/unverified** due to `< 5 GiB` disk gate (`3.2 GiB` free). |
+| QEMU/KVM manager | Implemented | M3 supervisor, private Unix-domain `QmpClient`, authenticated SSH-over-private-net transport (`SshGuestTransport` with `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`, `Tunnel=no`), and deployable guest binary `rusted-guest-agent` (`crates/rusted-vm/src/bin/rusted_guest_agent.rs`). **Fake-QMP/fake-child/fake-SSH tests written but uncompiled/unverified**; real KVM guest execution not yet run. |
+| Guest shell and filesystem tools | Implemented | M4 typed tool adapters + `VmGuestRuntimeBackend` + `SshGuestManagementChannel` in `crates/rusted-tools` (`schema.rs`, `backend.rs`, `vm_backend.rs`, `executor.rs`, `error.rs`; `AuthorizedToolCall`-only gate, `#[serde(deny_unknown_fields)]`, path traversal & bare-executable shell boundary, output bounds, deadlines/cancellation, observe->act->observe). **Unit tests written but uncompiled/unverified** under `< 5 GiB` disk gate (`3.1 GiB` free). |
+| Screenshot/keyboard/mouse tools | Implemented | M4 `guest_screenshot` & `guest_gui_act` typed schemas + `VmGuestRuntimeBackend` (`GuestRuntimeClient::capture_screenshot`, `send_gui_action`) + observe->act->observe post-action screenshot capture in `crates/rusted-tools`. **Unit tests written but uncompiled/unverified**; live guest display capture pending disposable VM test. |
+| Workspace broker | Implemented | M5 broker in `crates/rusted-workspace` (`digest.rs`, `types.rs`, `broker.rs`, `error.rs`; pure-Rust SHA-256 `ContentHash`, `CanonicalHostDir`, component-wise `open_dir_nofollow`/`O_NOFOLLOW`, `nlink > 1` hard-link rejection, sanitized `0o755`/`0o644` permissions, `ReadOnly` grant checks, `AuthorizedToolCall`-gated `apply_copy_back` with TOCTOU manifest re-check, backup & rollback). **Adversarial tests written but uncompiled/unverified** under `< 5 GiB` disk gate. |
+| Leptos + Axum Control Room | Implemented | `rusted-api` (`crates/rusted-api`: `LoopbackBindConfig`, `ApiSecurityGuard`, all REST routes + SSE `/api/v1/events`, UI shell `/`, `axum-server` default feature) + `rusted-ui` (`crates/rusted-ui`: Leptos 0.7 `ControlRoomApp`, `OverviewPanel`, `TaskQueuePanel`, `TaskSubmitForm`, `TaskDetailPanel`, `RuntimeHealthPanel`, `SettingsPanel`, dark-default/light themes, priority sorting, escaped diffs, in-memory-only `SessionCredentials`, bounded SSE buffer). **Written/uncompiled** (awaiting `Cargo.lock` sync for `axum` and `leptos` once disk >= `5 GiB`). |
+| SQLite persistence and audit log | Implemented | M5 storage in `crates/rusted-storage` (`migrations/0001_initial.sql` with `PRAGMA foreign_keys = ON;`, `traits.rs` zero-SQLx repos, secret-redacting `models.rs`, `InMemoryTaskStore` [test/dev only], and `sqlite_sqlx.rs` `SqliteTaskStore` enabled by default via `sqlite-sqlx` feature with `SqlitePool`, WAL, migrations & transactional updates). **Unit/integration tests written but uncompiled/unverified** (awaiting `Cargo.lock` sync for `sqlx` once disk >= `5 GiB`). |
+| Application composition root | Implemented | M5/M6 `rusted-app` (`config.rs`, `orchestrator.rs`, `benchmark.rs`, `lib.rs`, `main.rs`; `ApplicationRuntime` connecting `SqliteTaskStore` + `ComposedTaskService` + `serve_control_room`, bounded `Semaphore` concurrency, cancellation, startup recovery, graceful shutdown, health reporting, `BenchmarkSuite` instrumentation, plus `tests/security_acceptance.rs` and `tests/e2e_workflows.rs`). **Written/uncompiled** under `< 5 GiB` disk gate. |
+| Security hardening | Implemented | Independent 12-finding audit (`docs/security/SECURITY_AUDIT_2026-12-09.md`), M2/M3/M5 mitigations, `docs/operations/OPERATOR_GUIDE_AND_RELEASE_CHECKLIST.md`, and traceable M6 `crates/rusted-app/tests/security_acceptance.rs` + `tests/e2e_workflows.rs` **written/uncompiled**; full verification pending workspace build & live QEMU/model gates. |
 
 ## Active work
 
-M1 (`rusted-inference`) critical review fixes implemented locally on top of `d5d300e` (uncommitted, awaiting owner review):
-- Fixed `watch`-channel closure cancellation bug in default `infer()` / `infer_stream()` via explicit `wait_for_cancel` + `execute_with_deadline_and_cancel` shared across `MistralRsEngine` and `MockInferenceEngine`.
-- Converted `infer_stream_cancellable()` from per-chunk inactivity timeout to an absolute `tokio::time::Instant` request deadline (`timeout_at`) with mid-stream cancellation.
-- Required `tokenizer_dir` (`config.json` + `tokenizer.json`) across `AppConfig`, `InferenceEngineConfig`, and `MistralRsEngine::load()`.
-- Added regression tests for cancellation, `false` signal, channel closure, streaming deadline/cancellation, and `parse_native_tool_call` edge cases.
+M1 (`rusted-inference`, `rusted-types`, `rusted-app`) reliability, tool-calling, thinking-control, and Gemma 4 E2B-it substitution implemented locally on top of baseline commit `147823c9ee4357b3423172a3db09e983ae3e3f40` on `main` (uncommitted, awaiting owner review):
+- **Model substitution (ADR-0002 addendum 2026-12-08):** Switched default model identity from 12B QAT to `google/gemma-4-E2B-it` (`lmstudio-community/gemma-4-E2B-it-GGUF`: `gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-BF16.gguf`) with default paths `models/gemma4-e2b/...` and `models/gemma4-e2b/metadata`.
+- **Thinking control (`InferenceRequest::enable_thinking`):** Added backward-compatible `pub enable_thinking: Option<bool>` and `.with_enable_thinking(bool)` to `InferenceRequest` (`None` preserves `mistral.rs` runtime defaults; `Some(false)`/`Some(true)` wire through `RequestBuilder::enable_thinking` for both streaming and non-streaming requests).
+- **Unified absolute deadlines & cancellation:** Single checked monotonic `tokio::time::Instant` deadline covering validation, `RequestPreparation`, `ModelSubmission`, `ModelExecution`, `AwaitingFirstToken`, `StreamingDecode`, and `StreamChannelDelivery`, rejecting `0` and `> 3600s` timeouts.
+- **Image decoding bounds:** Enforced `image::Limits` (`max_image_width`, `max_image_height`, `max_alloc`) via `image::ImageReader::with_format` prior to pixel buffer allocation.
+- **Streaming backpressure & single-flight load:** Bounded channel delivery (`send_stream_chunk_bounded`), bounded terminal error delivery, immediate stream drop on cancel/timeout/receiver drop, and `tokio::sync::Mutex<()>` single-flight `load()`.
+- **End-to-end native tool calls:** `ToolDefinition`, `ToolChoiceMode`, `ToolCallDelta`, and `ToolCallStreamAccumulator` wired via `RequestBuilder::set_tools()` / `set_tool_choice()` without callbacks/shell/code execution/agentic loops.
 
 **M1 local verification evidence:**
-- **Base commit SHA:** `d5d300e` (plus uncommitted M1 changes)
+- **Base commit SHA:** `147823c9ee4357b3423172a3db09e983ae3e3f40` on `main` (plus uncommitted local changes)
 - **Rust toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` (`rust-toolchain.toml`)
 - **Pinned `mistral.rs` revision:** `mistralrs v0.9.5` (`https://github.com/EricLBuehler/mistral.rs.git`, `rev = "465191d0b0a7e2432d327b0de06204ab3f94d3a2"`)
+- **Workspace quality gates (all exited `0`, zero warnings):**
+  - `cargo fmt --all -- --check`
+  - `cargo check --workspace --all-targets --locked -j1`
+  - `cargo clippy --workspace --all-targets --locked -j1 -- -D warnings`
+  - `cargo test --workspace --locked -j1`: **53 passed, 0 failed, 4 ignored** (`rusted-agent` 1, `rusted-api` 1, `rusted-app` 10, `rusted-inference` lib 23, `rusted-inference` `gemma4_smoke` 2 passed / 4 `#[ignore]`, `rusted-policy` 1, `rusted-storage` 1, `rusted-tools` 1, `rusted-types` 10, `rusted-ui` 1, `rusted-vm` 1, `rusted-workspace` 1).
 - **Host GPU / CUDA toolchain:** `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`sm_86`, 6144 MiB VRAM, driver `595.99.02`), `cuda-toolkit-13-3` (`nvcc 13.3.73`) at `/usr/local/cuda-13.3`.
-- **Local Gemma 4 weights on disk (`/home/ashwathraj/models/gemma4`):**
-  - `Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf` (`6.9G`, SHA-256 `59656d7494d6376ca97e9e20b64ea2e16cd97f12ec6d47bfccba91cb785b5134`)
-  - `mmproj-Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf` (`168M`, SHA-256 `b59e815479b7e5f0665bd29e6784c104a368092bcbc63120148c606f9276ab8e`)
-- **Known limitations:**
-  - Multimodal GGUF `"gemma4"` in `mistralrs v0.9.5` requires `config.json` (and `tokenizer.json` for offline use) via `tokenizer_dir`; `/home/ashwathraj/models/gemma4` currently contains only the two `.gguf` files.
-  - All automated unit tests run against `MockInferenceEngine` and validation paths; live Gemma 4 hardware smoke tests (`crates/rusted-inference/tests/gemma4_smoke.rs`) are `#[ignore]` pending offline metadata provisioning.
-  - CUDA `--features cuda` compilation (`mistralrs-paged-attn`) has not yet completed on this host.
-  - Remote GitHub Actions CI has not yet run on M1 changes (uncommitted per review workflow).
+- **Provisioned Gemma 4 E2B-it assets on disk (outside Git):**
+  - `$HOME/models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf` (`3.2G`, SHA-256 `71e6e8cb64a76da1a734fb8f6ba389d2784950d9902f5e87244fca0a15190c94`, from `lmstudio-community/gemma-4-E2B-it-GGUF`)
+  - `$HOME/models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf` (`942M`, SHA-256 `04125f8e2a1135824e48064c32157356704e6681a9f3af669af321a3c70c39d7`, from `lmstudio-community/gemma-4-E2B-it-GGUF`)
+  - `$HOME/models/gemma4-e2b/metadata/` (from `google/gemma-4-E2B-it`): `config.json` (`4.9K`), `tokenizer.json` (`31M`), `tokenizer_config.json` (`3.1K`), `processor_config.json` (`1.7K`), `chat_template.jinja` (`19K`), `generation_config.json` (`208`).
+- **Live CPU text-generation smoke-test result (`gemma4_smoke_text_generation`, `Cpu`, `context_length=2048`, `max_tokens=4`, `timeout_secs=60`, `.with_enable_thinking(false)`):**
+  - **Exit status:** `PASSED` (`1 passed; 0 failed; 0 ignored; 5 filtered out; finished in 55.31s`)
+  - **Timings & output:** `model_load` `23,871 ms`; `request_prep` `1 ms`; chunk 1 (`delta_bytes=2`, `is_final=false`) at `28,770 ms`; chunk 2 (`delta_bytes=0`, `is_final=true`, `finish_reason=Some(Stop)`) at `31,416 ms`; `total_generation_ms=31,417 ms`; `usage=Some(TokenUsage { prompt_tokens: 13, completion_tokens: 2, total_tokens: 15 })`; `decode_tok_per_sec=0.38`; accumulated response equaled `"OK"` (`content_bytes=2`).
+- **Known runtime & verification limitations:**
+  - `mistral.rs` (`465191d`) observes `response.is_closed()` at `Engine::add_request` checkpoints and between scheduler ticks (`StopReason::Canceled`), but cannot preemptively interrupt an already-executing synchronous tensor forward pass mid-kernel.
+  - `tokio::task::spawn_blocking` cannot preempt an in-flight synchronous single-image decode mid-frame; cancellation and deadlines are checked between images and bounded via `image::Limits`.
+  - Adapter forwards visible `choice.delta.content` / `choice.message.content` and does not expose `reasoning_content`; callers needing immediate visible output under tight token budgets must pass `.with_enable_thinking(false)`.
+  - **Resource-gated / blocked validations (Stage 0–2):** Free swap (`2.1 GiB < 3 GiB` gate) and disk free space (`2.0 GiB < 5 GiB` gate on `/`) blocked executing `gemma4_smoke_structured_tool_output`, `gemma4_smoke_synthetic_image_input`, and a fresh full-workspace build during the M1 validation campaign.
+  - **CUDA feasibility (Stage 3, read-only):** RTX 3050 6GB Laptop GPU (`sm_86`, `6144 MiB` VRAM, driver `595.99.02` reporting CUDA `13.2`) + `nvcc 13.3.73` (`mistralrs-quant` accepts `13.3`, though driver-reported `13.2 < 13.3` toolkit is a runtime compatibility risk). E2B GGUF (`3.2 GiB`) + BF16 `mmproj` (`942 MiB`) = `~4.12 GiB` weights alone, leaving tight `~1.7–1.8 GiB` VRAM headroom for KV cache/activations (`Auto` device mapping supports partial CPU offload).
 
 ## Blockers and risks
 
-1. **M1 Offline Metadata:** Provision `config.json` and `tokenizer.json` for the selected Gemma 4 model in a local directory (`RUSTED_TOKENIZER_DIR`) so `gemma4_smoke.rs` can execute offline without Hugging Face Hub access.
-2. **M1 Hardware Validation:** Run `gemma4_smoke.rs` (`--ignored`) with `--features cuda` on the RTX 3050 (`sm_86`) and record VRAM, context length, load time, TTFT, decode rate, and synthetic-image latency in `docs/research/`.
-3. The guest image, QMP configuration, screenshot capture method (for actual desktop screenshot testing in M4), and workspace transfer path need integration tests in M3–M5.
+1. **Host Swap & Disk Headroom:** Free swap (`2.1 GiB < 3 GiB`) and free `/` disk space (`2.0 GiB < 5 GiB`, with `target/` `23 GiB`, `~/models/gemma4` `7.1 GiB`, `~/models/gemma4-e2b` `4.2 GiB`) block live tool-call/vision smoke runs and `--features cuda` compilation on this host.
+2. **M1 Live Tool-Call & Vision Validation (Unverified):** `gemma4_smoke_structured_tool_output` (streaming `ToolCallStreamAccumulator`, `lookup_weather(city)`, `.with_enable_thinking(false)`, native-only, privacy-safe logs) and `gemma4_smoke_synthetic_image_input` (`.with_enable_thinking(false)`, `"red"` assertion, privacy-safe logs) have been corrected in source, **but both remain unverified** until host swap/disk headroom permits live execution.
+3. **M1 CUDA Validation:** Validate `--features cuda` build and runtime compatibility on capable NVIDIA hardware with sufficient disk space and matching driver/toolkit versions.
+4. The guest image, QMP configuration, screenshot capture method (for actual desktop screenshot testing in M4), and workspace transfer path need integration tests in M3–M5.
 
 These are validation tasks, not invitations to choose a different architecture informally.
 

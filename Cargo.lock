@@ -4348,6 +4348,7 @@ dependencies = [
 name = "rusted-inference"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "image",
  "mistralrs",
  "rusted-types",

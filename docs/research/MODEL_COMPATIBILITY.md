@@ -1,21 +1,22 @@
 # RUSTED AI — Model and Inference Compatibility
 
-**Decision:** Gemma 4 12B QAT Uncensored through embedded mistral.rs  
-**Last reviewed:** 2026-11-24  
-**Evidence status:** Upstream family/projector support documented; exact fine-tune artifact must pass project smoke tests
+**Decision:** Gemma 4 E2B-it (`Q4_K_M` GGUF + `BF16` projector) through embedded mistral.rs
+**Last reviewed:** 2026-12-09
+**Evidence status:** Upstream family/projector/per-layer-embedding support verified in pinned `mistral.rs` (`465191d`); `gemma4_smoke.rs` audited; live CPU/CUDA hardware smoke runs pending resource-gate clearance
 
 ## 1. Selected model artifact
 
-Use this model repository and these two files for the initial target:
+Use these repositories and files for the initial target (superseding the earlier `HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced` 12B target per ADR-0002 addendum):
 
-- Model repository: [`HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced`](https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced)
-- Main weights: `Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf`
-- Vision projector: `mmproj-Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf`
-- Optional MTP drafter: `mtp-gemma-4-12B-it.gguf` — **not used in the initial release**.
+- Original model & metadata repository: [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it)
+- GGUF repository: [`lmstudio-community/gemma-4-E2B-it-GGUF`](https://huggingface.co/lmstudio-community/gemma-4-E2B-it-GGUF)
+- Main weights: `gemma-4-E2B-it-Q4_K_M.gguf`
+- Vision projector: `mmproj-gemma-4-E2B-it-BF16.gguf`
+- Offline metadata (`google/gemma-4-E2B-it`): `config.json`, `tokenizer.json`, `tokenizer_config.json`, `processor_config.json`, `chat_template.jinja`, `generation_config.json`
 
-The model card lists the main Q4_K_M artifact at approximately 6.9 GiB / 7.38 GB and the BF16 projector at approximately 168 MiB / 175 MB. It documents image input through the separate projector. The repository currently identifies the Gemma license; review and accept the applicable license before downloading or redistributing artifacts.
+The model uses the `gemma4` architecture with per-layer input embeddings (`vocab_size_per_layer_input = 262144`, `hidden_size_per_layer_input = 256`) and a separate BF16 vision projector. Review and accept the applicable Gemma license before downloading or redistributing artifacts.
 
-Do not commit model weights, tokenizer assets, caches, or local model paths to Git. Store them under a configurable local model directory ignored by Git.
+Do not commit model weights, tokenizer assets, caches, or local model paths to Git. Store them under a configurable local model directory ignored by Git (`models/gemma4-e2b/` and `models/gemma4-e2b/metadata/`).
 
 ## 2. Selected inference runtime
 
@@ -45,13 +46,13 @@ This upstream documentation establishes model-family support, not proof that thi
 
 | Capability | Upstream evidence | Project verification required | Current project status |
 |---|---|---|---|
-| Gemma 4 GGUF architecture | mistral.rs lists `gemma4` for dense and MoE. | Load the exact HauhauCS GGUF. | Not Started |
-| Vision projector | Gemma 4 GGUF requires a projector; multimodal loader supports projector files. | Load the exact BF16 mmproj with the exact main model. | Not Started |
-| Text generation | Supported model family and GGUF load path are documented. | Local text prompt on target hardware. | Not Started |
-| Screenshot/image input | Gemma 4 image support documented. | Send a captured Ubuntu guest screenshot and inspect output. | Not Started |
-| Structured tool-call output | Runtime supports tool calling when the model/chat template supports it. | Verify actual model template/output; malformed requests must be rejected. | Not Started |
-| CUDA acceleration | mistral.rs documents CUDA for supported NVIDIA hardware. | Build and run on the target GPU/driver/toolkit combination. | Not Started |
-| Offline loading | mistral.rs documents local/offline loading when all required assets are present. | Disconnect network after provisioning and rerun text + image smoke tests. | Not Started |
+| Gemma 4 GGUF architecture | mistral.rs lists `gemma4` for dense, E2B (per-layer embeddings), and MoE. | Load the exact Gemma 4 E2B-it Q4_K_M GGUF. | Smoke Test Audited (Live Run Pending) |
+| Vision projector | Gemma 4 GGUF requires a projector; multimodal loader supports projector files. | Load the exact BF16 mmproj with the exact main model. | Smoke Test Audited (Live Run Pending) |
+| Text generation | Supported model family and GGUF load path are documented. | Local text prompt on target hardware. | Smoke Test Audited (Live Run Pending) |
+| Screenshot/image input | Gemma 4 image support documented. | Synthetic 64x64 red PNG in M1; captured Ubuntu guest screenshot in M4. | Synthetic Smoke Audited (Live Run Pending) |
+| Structured tool-call output | Runtime supports tool calling when the model/chat template supports it. | Native `tool_call_deltas` + `ToolCallStreamAccumulator` (no plain-text JSON fallback). | Smoke Test Audited (Live Run Pending) |
+| CUDA acceleration | mistral.rs documents CUDA for supported NVIDIA hardware. | Build with CUDA 13.3 (`PATH=/usr/local/cuda-13.3/bin:$PATH`) and run on RTX 3050 `sm_86`. | Feasibility Audited (Build/Run Pending) |
+| Offline loading | mistral.rs documents local/offline loading when all required assets are present. | Disconnect network after provisioning and rerun text + image smoke tests. | Pending |
 | MTP speculative decoding | Model card provides an optional MTP file. | Not in initial release; no test gate for M1. | Deferred |
 
 ## 5. Mandatory M1 smoke-test protocol
@@ -67,6 +68,19 @@ Do not mark the runtime verified until all of these pass on the same pinned runt
 7. **Regression:** Run the same test set after changing the runtime, model files, chat template, sampling parameters, or CUDA build.
 
 Store results in a versioned benchmark report under `docs/research/` or a dedicated results directory. Never report an unrun test as passing.
+
+### 5.1 Pending M1 Validation Checklist
+
+Execution of live `cargo` builds and `#[ignore]` smoke tests in `crates/rusted-inference/tests/gemma4_smoke.rs` is currently gated on host resource headroom (free disk < 5 GiB, available RAM < 8 GiB). Once disk/RAM headroom and local E2B artifacts (`RUSTED_MODEL_PATH`, `RUSTED_MMPROJ_PATH`, `RUSTED_TOKENIZER_DIR`) are available, execute in order:
+
+- [ ] **Workspace quality gates (CPU):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p rusted-inference` (runs unit tests including `smoke_config_reports_actionable_diagnostic_when_env_vars_missing` and `gemma4_smoke_failure_handling_missing_assets`).
+- [ ] **Artifact identity:** Record SHA-256 hashes and exact byte sizes for `gemma-4-E2B-it-Q4_K_M.gguf`, `mmproj-gemma-4-E2B-it-BF16.gguf`, and `models/gemma4-e2b/metadata/{config.json,tokenizer.json}`.
+- [ ] **Live CPU load & offline metadata:** `cargo test -p rusted-inference --test gemma4_smoke gemma4_smoke_load_and_offline_metadata -- --ignored --nocapture`.
+- [ ] **Live CPU text generation:** `cargo test -p rusted-inference --test gemma4_smoke gemma4_smoke_text_generation -- --ignored --nocapture` (verifies `enable_thinking=false` and exact `"OK"` output).
+- [ ] **Live CPU synthetic vision input:** `cargo test -p rusted-inference --test gemma4_smoke gemma4_smoke_synthetic_image_input -- --ignored --nocapture` (verifies 64x64 red PNG recognition with BF16 mmproj).
+- [ ] **Live CPU native tool-call streaming:** `cargo test -p rusted-inference --test gemma4_smoke gemma4_smoke_structured_tool_output -- --ignored --nocapture` (verifies native `tool_call_deltas` + `ToolCallStreamAccumulator` for `lookup_weather(city="Tokyo")` with no plain-text JSON fallback).
+- [ ] **CUDA build & smoke run:** Compile with `PATH=/usr/local/cuda-13.3/bin:$PATH` and `--features cuda`, verify driver compatibility (`595.99.02` / CUDA `13.2` max) and 6 GiB VRAM headroom, and rerun the four `#[ignore]` tests.
+- [ ] **Offline verification:** Disable network access and rerun load, text, vision, and tool-call smoke tests.
 
 ## 6. Sampling and reproducibility
 
@@ -93,6 +107,15 @@ Record:
 - Load time, peak memory, prompt processing time, time-to-first-token, and decode tokens/sec.
 
 Do not infer that a model fits because its GGUF file fits on disk. Runtime memory also includes projector, weights, KV cache, activations, and allocator overhead.
+
+### 7.1 Local Host CUDA Feasibility Audit (RTX 3050 6GB)
+
+Read-only inspection of the target host and pinned `mistral.rs` (`465191d0b0a7e2432d327b0de06204ab3f94d3a2`) identified the following constraints:
+
+- **Target GPU & Driver:** `NVIDIA GeForce RTX 3050 6GB Laptop GPU`, compute capability `8.6` (`sm_86`), `6144 MiB` total VRAM (~`26 MiB` used by desktop compositor at idle, ~`6118 MiB` free). NVIDIA driver `595.99.02` reports maximum supported CUDA version `13.2`.
+- **CUDA Toolkit / `nvcc` Mismatch:** Default `/usr/local/cuda/bin/nvcc` on `PATH` is CUDA `13.5` (`V13.5.37`), while `/usr/local/cuda-13.3/bin/nvcc` (`V13.3.73`) is also installed. In pinned `mistral.rs`, `mistralrs-quant/src/build_support/cuda_toolkit.rs` (`SUPPORTED_CUDA_TOOLKIT_VERSIONS`) accepts CUDA `11.4` through `13.4` only, and `mistralrs-quant/build.rs` panics on unsupported `nvcc` versions. CUDA builds **must** prepend `/usr/local/cuda-13.3/bin` to `PATH` (rather than using the default `13.5` symlink) and verify runtime compatibility against the `13.2`-capped driver.
+- **CUDA Feature Graph & `sm_86`:** `crates/rusted-inference/Cargo.toml` defines `cuda = ["mistralrs/cuda"]`, which enables `mistralrs-core/cuda`, `mistralrs-quant/cuda`, `mistralrs-paged-attn/cuda`, `candle-core/cuda`, and `candle-nn/cuda`. `mistralrs-quant/build.rs` uses `cudaforge::KernelBuilder::get_compute_cap().unwrap_or(80)` (`cc_over_80 = compute_cap >= 80`), which supports `sm_86`. `cutile` and `sm_121`-only `nvfp4_cutlass` paths are not active.
+- **VRAM Budget & CPU/GPU Offload:** Static weights for `gemma-4-E2B-it-Q4_K_M.gguf` (~`3.2 GiB`) plus `mmproj-gemma-4-E2B-it-BF16.gguf` (~`942 MiB`) total ~`4.14 GiB`, leaving ~`1.98 GiB` on a 6 GiB GPU for KV cache (`context_length = 2048` in `gemma4_smoke.rs`), vision activation buffers, CUDA context/cuBLAS workspace, and allocator overhead. `GgufMistralLoader` in `crates/rusted-inference/src/adapter.rs` currently toggles `with_force_cpu()` only and does not wire `GgufModelBuilder::with_device_mapping(DeviceMapMetadata)`; if CUDA OOMs occur at higher context lengths or image resolutions, adding partial CPU/GPU layer offload via `with_device_mapping` is the primary mitigation.
 
 ## 8. Re-evaluation rule
 

@@ -1,28 +1,44 @@
-//! M0 scaffolding for `rusted-vm`.
+//! QEMU/KVM guest lifecycle supervisor and private Unix-domain QMP client for `rusted-vm`.
 //!
 //! **Target milestone:** M3 — VM and isolation.
-//! **Owns:** QEMU process configuration, Unix-domain QMP client, guest health and communication.
-//! **Must not own:** Model prompts or task planning.
+//! **Owns:** QEMU process configuration, private Unix-domain QMP client, guest health and lifecycle.
+//! **Must not own:** Model prompts, task planning, or raw QMP exposure to tools/models.
 
-use rusted_types::ScaffoldDescriptor;
-use thiserror::Error;
+pub mod config;
+pub mod error;
+pub mod guest;
+mod qmp;
+pub mod ssh_transport;
+pub mod supervisor;
 
-/// M0 scaffolding metadata for `rusted-vm`.
+pub use config::{
+    DEFAULT_MAX_QMP_FRAME_BYTES, DEFAULT_QMP_EVENT_QUEUE_CAPACITY, DEFAULT_QMP_PENDING_LIMIT,
+    DiskInterface, GuestEgressPolicy, MAX_MEMORY_MIB, MAX_QMP_FRAME_BYTES, MAX_VCPUS,
+    MIN_MEMORY_MIB, MIN_QMP_FRAME_BYTES, MIN_VCPUS, PrivateManagementNetwork, QmpSocketConfig,
+    VmConfig, VmDiskConfig, VmDisplayConfig, VmNetworkConfig, VmResourceLimits, VmTimeouts,
+    verify_no_tcp_qmp_in_argv,
+};
+pub use error::{VmError, VmLifecycleState};
+pub use guest::{
+    GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction, MouseButton,
+    NetworkEgressState, VmFuture,
+};
+pub use qmp::{QmpEvent, QmpTimestamp};
+pub use rusted_types::ScaffoldDescriptor;
+pub use ssh_transport::{
+    GuestChannelEnvelope, GuestChannelResponse, GuestChannelResult, GuestManagementOp,
+    MAX_ENVELOPE_BYTES, QemuGuestRuntimeClient, SshGuestTransport, SshManagementConfig,
+};
+pub use supervisor::{QemuGuestStatus, ShutdownOutcome, VmRuntimeInfo, VmStatus, VmSupervisor};
+
+/// M0 scaffolding metadata for `rusted-vm` (preserved for workspace compatibility).
 pub const SCAFFOLD: ScaffoldDescriptor = ScaffoldDescriptor {
     crate_name: "rusted-vm",
     target_milestone: "M3",
     responsibility: "QEMU/KVM lifecycle, Unix-domain QMP client, and guest communication",
 };
 
-/// Errors produced by the VM subsystem.
-#[derive(Debug, Error)]
-pub enum VmError {
-    /// VM management is not yet implemented in M0.
-    #[error("rusted-vm is M0 scaffolding; full implementation begins in M3")]
-    NotImplemented,
-}
-
-/// Returns the M0 scaffolding descriptor for `rusted-vm`.
+/// Returns the scaffolding descriptor for `rusted-vm`.
 #[must_use]
 pub const fn scaffold_info() -> ScaffoldDescriptor {
     SCAFFOLD

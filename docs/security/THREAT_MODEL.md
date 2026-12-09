@@ -1,7 +1,7 @@
 # RUSTED AI — Threat Model and Security Policy
 
 **Status:** Baseline security policy  
-**Last reviewed:** 2026-11-24
+**Last reviewed:** 2026-12-09
 
 ## 1. Security objective
 
@@ -24,13 +24,13 @@ A VM reduces risk but is not a perfect security guarantee. QEMU configuration, g
 
 | Boundary | Trusted side | Untrusted side / input | Required control |
 |---|---|---|---|
-| Model → orchestrator | Typed Rust application | Model-generated text/tool proposal | Strict parse, schema validation, size limits. |
-| Orchestrator → policy | Rust application state | Proposed operation and arguments | Re-derive capability/risk in Rust; never trust model-supplied risk. |
-| Policy → tool adapter | Authorized request | Tool execution environment | Capability-scoped dispatch and deadlines. |
-| Host → guest | Host VM manager and broker | Guest OS and guest processes | QEMU/KVM boundary, no host home mount, authenticated private channel. |
-| Guest → host workspace | Workspace broker | Guest-generated files and manifest | Path allowlist, content/hash checks, diff review, approved copy-back. |
-| Control Room → local API | Local user session | Browser-originated requests | Loopback bind, Host/Origin validation, CSRF protection, unguessable session token. |
-| Guest → internet | Explicitly approved network capability | Remote sites and downloaded content | Egress denied by default; enable only for approved task. |
+| Model → orchestrator | Typed Rust application (`rusted-agent`) | Model-generated text/tool proposal (`rusted-inference`) | Strict parse, allowlist check, JSON schema validation, size limits. |
+| Orchestrator → policy | Rust application state (`rusted-agent`) | Proposed operation and arguments | Re-derive capability/risk in `rusted-policy`; never trust model-supplied risk. |
+| Policy → tool adapter | `AuthorizedToolCall` minted by `rusted-policy` | Tool execution environment (`rusted-tools`) | Capability-scoped dispatch, deadlines, and non-bypassable token. |
+| Host → guest | Host VM manager (`rusted-vm`) and broker (`rusted-workspace`) | Guest OS and guest processes | QEMU/KVM boundary, no host home mount, `0600` Unix QMP, isolated private management channel. |
+| Guest → host workspace | Workspace broker (`rusted-workspace`) | Guest-generated files and manifest | Canonical path allowlist, `O_NOFOLLOW`/regular-file checks, hash manifest, diff review, approved copy-back. |
+| Control Room → local API | Local user session (`rusted-ui`) | Browser-originated requests (`rusted-api`) | Loopback bind, strict `Host`/`Origin` validation, CSRF protection, unguessable session token. |
+| Guest → internet | Explicitly approved `GuestNetworkEgress` capability | Remote sites and downloaded content | Egress denied at VM/network layer by default; enable only for approved task. |
 
 ## 4. Threats and mitigations
 
@@ -67,8 +67,8 @@ Approval grants are narrow: task ID, capability, target scope, action, and expir
 The initial VM profile is:
 
 - QEMU/KVM Ubuntu Desktop guest.
-- QMP exposed only through a host-owned Unix-domain socket with restricted filesystem permissions.
-- SSH/guest management available only over a private host/guest management network using per-install or ephemeral keys.
+- QMP exposed only through a host-owned Unix-domain socket (`rusted-vm`) with host-user-only permissions (`0600`) in a private directory; TCP/HTTP/WS listeners are forbidden.
+- SSH/guest management available only over a private host/guest management network (isolated from external internet and host LAN) using per-install or ephemeral keys and pinned guest host keys.
 - No host home directory, SSH agent, browser profile, credential store, or unrestricted clipboard passed through.
 - No live shared-folder mount.
 - Guest egress disabled by default. Internet access is a separately approved task capability.

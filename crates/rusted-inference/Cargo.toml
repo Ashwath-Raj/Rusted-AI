@@ -15,6 +15,7 @@ default = []
 cuda = ["mistralrs/cuda"]
 
 [dependencies]
+futures = { workspace = true }
 image = { workspace = true }
 mistralrs = { workspace = true }
 rusted-types = { workspace = true }

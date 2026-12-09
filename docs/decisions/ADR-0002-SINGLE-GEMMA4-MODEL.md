@@ -30,3 +30,10 @@ The Rust policy engine performs fast deterministic decisions. It is not a second
 ## Change rule
 
 A second model or model replacement requires a superseding ADR with comparative accuracy, latency, memory, licensing, and integration evidence. A model must never be changed merely because a coding agent prefers another model.
+
+## Addendum (2026-12-08): Substitution to Gemma 4 E2B-it Q4_K_M
+
+- **Status:** Accepted addendum (supersedes the 12B artifact selection above; single-model architecture remains unchanged).
+- **Updated selection:** `google/gemma-4-E2B-it` (`lmstudio-community/gemma-4-E2B-it-GGUF`: `gemma-4-E2B-it-Q4_K_M.gguf` with matching `mmproj-gemma-4-E2B-it-BF16.gguf` and original `google/gemma-4-E2B-it` metadata).
+- **Rationale:** On the Acer Nitro V laptop target (`NVIDIA GeForce RTX 3050 6GB Laptop GPU` + CPU fallback), the 6.9 GiB 12B Q4_K_M model exceeded 60s CPU generation deadlines and left insufficient VRAM headroom for KV cache and vision activations. Switching to Gemma 4 E2B-it preserves the single-model reasoning + vision architecture, embedded `mistral.rs` runtime, and `gemma4` GGUF + BF16 projector path while reducing memory footprint and prefill/decode latency.
+- **Preserved historical context:** The 2026-11-24 decision for `HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced` remains recorded above for traceability.

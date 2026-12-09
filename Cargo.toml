@@ -23,13 +23,18 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0.95"
+axum = { version = "0.8.1", features = ["json"] }
+futures = "0.3"
 image = { version = "0.25.5", default-features = false, features = ["png", "jpeg", "webp"] }
+leptos = { version = "0.7.8", default-features = false }
 mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs.git", rev = "465191d0b0a7e2432d327b0de06204ab3f94d3a2", default-features = false }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.135"
+sqlx = { version = "0.8.3", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror = "2.0.11"
 tokio = { version = "1.43.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8.19"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }
 

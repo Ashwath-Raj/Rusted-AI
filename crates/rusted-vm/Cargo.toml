@@ -5,11 +5,19 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "M0 scaffolding for QEMU/KVM guest lifecycle and QMP control (implemented in M3)."
+description = "QEMU/KVM guest lifecycle supervisor and private Unix-domain QMP client for RUSTED AI."
 
 [lints]
 workspace = true
 
+[[bin]]
+name = "rusted-guest-agent"
+path = "src/bin/rusted_guest_agent.rs"
+
 [dependencies]
 rusted-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+tracing = { workspace = true }

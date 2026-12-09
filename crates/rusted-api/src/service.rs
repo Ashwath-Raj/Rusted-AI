@@ -1,0 +1,339 @@
+//! Control Room application service trait and framework-agnostic HTTP router/handler.
+
+use crate::contracts::{
+    ArtifactPayload, ControlRoomEvent, HealthReport, SubmitApprovalRequest, SubmitTaskRequest,
+    TaskDetailView, TaskListQuery, TaskSummary,
+};
+use crate::error::ApiError;
+use crate::security::{ApiRequest, ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
+use rusted_storage::ArtifactId;
+use rusted_types::{TaskId, VersionedContract};
+use serde::Serialize;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// Dyn-compatible boxed future returned by [`ControlRoomService`] methods.
+pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Application-layer boundary consumed by the Control Room HTTP/Axum transport.
+///
+/// Implemented by `rusted-app` / `rusted-agent`; `rusted-api` never invokes QMP,
+/// SSH, SQLite, or host filesystem operations directly.
+pub trait ControlRoomService: Send + Sync {
+    /// Validates and submits a new task for execution.
+    fn submit_task<'a>(
+        &'a self,
+        req: SubmitTaskRequest,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>>;
+
+    /// Lists tasks matching `query`.
+    fn list_tasks<'a>(
+        &'a self,
+        query: TaskListQuery,
+    ) -> ApiFuture<'a, Result<Vec<TaskSummary>, ApiError>>;
+
+    /// Fetches full task details, approvals, audit events, and artifact summaries.
+    fn get_task_detail<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> ApiFuture<'a, Result<TaskDetailView, ApiError>>;
+
+    /// Submits a human operator approval decision for a pending step.
+    fn submit_approval<'a>(
+        &'a self,
+        req: SubmitApprovalRequest,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>>;
+
+    /// Requests cancellation of an active task.
+    fn cancel_task<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>>;
+
+    /// Fetches bounded artifact bytes and metadata for a task artifact.
+    fn get_artifact<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+        artifact_id: &'a ArtifactId,
+    ) -> ApiFuture<'a, Result<ArtifactPayload, ApiError>>;
+
+    /// Returns a safe Control Room health report.
+    fn health<'a>(&'a self) -> ApiFuture<'a, Result<HealthReport, ApiError>>;
+
+    /// Subscribes to live [`ControlRoomEvent`] updates, optionally scoped to `task_id`.
+    fn subscribe_events(
+        &self,
+        task_id: Option<TaskId>,
+    ) -> Result<broadcast::Receiver<ControlRoomEvent>, ApiError>;
+}
+
+/// Framework-agnostic HTTP response produced by [`ControlRoomApiHandler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiResponse {
+    /// HTTP status code.
+    pub status_code: u16,
+    /// Response `Content-Type` header value.
+    pub content_type: &'static str,
+    /// Serialized response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl ApiResponse {
+    fn json_ok<T: Serialize>(status_code: u16, payload: &T) -> Self {
+        match serde_json::to_vec(payload) {
+            Ok(body) => Self {
+                status_code,
+                content_type: "application/json",
+                body,
+            },
+            Err(_) => Self::from_error(&ApiError::Internal),
+        }
+    }
+
+    fn from_error(err: &ApiError) -> Self {
+        let redacted = err.into_redacted_response();
+        let body = serde_json::to_vec(&redacted).unwrap_or_else(|_| {
+            br#"{"schema_version":1,"status_code":500,"category":"permanent","code":"internal_error","message":"internal control room error"}"#.to_vec()
+        });
+        Self {
+            status_code: redacted.status_code,
+            content_type: "application/json",
+            body,
+        }
+    }
+}
+
+/// Security-enforcing Control Room API handler ready to be wired into an Axum router.
+pub struct ControlRoomApiHandler {
+    bind_config: LoopbackBindConfig,
+    guard: ApiSecurityGuard,
+    service: Arc<dyn ControlRoomService>,
+}
+
+impl ControlRoomApiHandler {
+    /// Creates a new [`ControlRoomApiHandler`] with validated loopback bind and security guard.
+    #[must_use]
+    pub fn new(
+        bind_config: LoopbackBindConfig,
+        guard: ApiSecurityGuard,
+        service: Arc<dyn ControlRoomService>,
+    ) -> Self {
+        Self {
+            bind_config,
+            guard,
+            service,
+        }
+    }
+
+    /// Returns the validated [`LoopbackBindConfig`].
+    #[must_use]
+    pub const fn bind_config(&self) -> &LoopbackBindConfig {
+        &self.bind_config
+    }
+
+    /// Returns the [`ApiSecurityGuard`] protecting this handler.
+    #[must_use]
+    pub const fn guard(&self) -> &ApiSecurityGuard {
+        &self.guard
+    }
+
+    /// Returns the underlying [`ControlRoomService`].
+    #[must_use]
+    pub fn service(&self) -> &Arc<dyn ControlRoomService> {
+        &self.service
+    }
+
+    /// Subscribes to live [`ControlRoomEvent`] updates via the underlying [`ControlRoomService`].
+    pub fn subscribe_events(
+        &self,
+        task_id: Option<TaskId>,
+    ) -> Result<broadcast::Receiver<ControlRoomEvent>, ApiError> {
+        self.service.subscribe_events(task_id)
+    }
+
+    /// Validates security invariants and dispatches an [`ApiRequest`] to [`ControlRoomService`].
+    pub async fn handle_request(&self, req: ApiRequest) -> ApiResponse {
+        if let Err(err) = self.guard.validate_request(&req) {
+            tracing::warn!(
+                method = ?req.method,
+                path = %req.path,
+                code = err.code(),
+                "control room API request rejected by security guard"
+            );
+            return ApiResponse::from_error(&err);
+        }
+
+        match self.route_request(req).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(code = err.code(), "control room API request failed");
+                ApiResponse::from_error(&err)
+            }
+        }
+    }
+
+    async fn route_request(&self, req: ApiRequest) -> Result<ApiResponse, ApiError> {
+        let path_only = req.path.split('?').next().unwrap_or(req.path.as_str());
+        let segments: Vec<&str> = path_only
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        match (req.method, segments.as_slice()) {
+            (HttpMethod::Get, ["api", "v1", "health"]) => {
+                let report = self.service.health().await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(report)))
+            }
+            (HttpMethod::Post, ["api", "v1", "tasks"]) => {
+                let payload: SubmitTaskRequest =
+                    serde_json::from_slice(&req.body).map_err(|_| ApiError::InvalidRequest {
+                        message: "invalid JSON body for task submission".to_string(),
+                    })?;
+                payload.validate()?;
+                let summary = self.service.submit_task(payload).await?;
+                Ok(ApiResponse::json_ok(201, &VersionedContract::new(summary)))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks"]) => {
+                let query = if req.body.is_empty() {
+                    TaskListQuery::default()
+                } else {
+                    serde_json::from_slice(&req.body).map_err(|_| ApiError::InvalidRequest {
+                        message: "invalid JSON body for task list query".to_string(),
+                    })?
+                };
+                query.validate()?;
+                let tasks = self.service.list_tasks(query).await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(tasks)))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(detail)))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "plan"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(detail.plan),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "events"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(detail.audit_events),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "approvals"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(detail.approvals),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "observations"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                let observations: Vec<_> = detail
+                    .audit_events
+                    .into_iter()
+                    .filter(|e| {
+                        matches!(
+                            e.kind,
+                            rusted_types::TaskAuditEventKind::ToolExecuted
+                                | rusted_types::TaskAuditEventKind::VerificationRecorded
+                        )
+                    })
+                    .collect();
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(observations),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "results"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(detail.summary),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "tasks", raw_task_id, "artifacts"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let detail = self.service.get_task_detail(&task_id).await?;
+                Ok(ApiResponse::json_ok(
+                    200,
+                    &VersionedContract::new(detail.artifacts),
+                ))
+            }
+            (HttpMethod::Get, ["api", "v1", "approvals"]) => {
+                let pending_tasks = self
+                    .service
+                    .list_tasks(TaskListQuery {
+                        states: Some(vec![rusted_types::TaskState::AwaitingApproval]),
+                        limit: Some(200),
+                        offset: None,
+                    })
+                    .await?;
+                let mut pending = Vec::new();
+                for task in pending_tasks {
+                    let detail = self.service.get_task_detail(&task.task_id).await?;
+                    for approval in detail.approvals {
+                        if approval.decision.is_none() {
+                            pending.push(approval);
+                        }
+                    }
+                }
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(pending)))
+            }
+            (HttpMethod::Post, ["api", "v1", "tasks", raw_task_id, "approvals"]) => {
+                let path_task_id = TaskId::new(*raw_task_id)?;
+                let payload: SubmitApprovalRequest =
+                    serde_json::from_slice(&req.body).map_err(|_| ApiError::InvalidRequest {
+                        message: "invalid JSON body for approval submission".to_string(),
+                    })?;
+                payload.validate()?;
+                if payload.task_id != path_task_id {
+                    return Err(ApiError::InvalidRequest {
+                        message: "approval task_id does not match URL path task_id".to_string(),
+                    });
+                }
+                let summary = self.service.submit_approval(payload).await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(summary)))
+            }
+            (HttpMethod::Post, ["api", "v1", "tasks", raw_task_id, "cancel"]) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let summary = self.service.cancel_task(&task_id).await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(summary)))
+            }
+            (
+                HttpMethod::Get,
+                [
+                    "api",
+                    "v1",
+                    "tasks",
+                    raw_task_id,
+                    "artifacts",
+                    raw_artifact_id,
+                ],
+            ) => {
+                let task_id = TaskId::new(*raw_task_id)?;
+                let artifact_id =
+                    ArtifactId::new(*raw_artifact_id).map_err(|_| ApiError::InvalidRequest {
+                        message: "invalid artifact_id in URL path".to_string(),
+                    })?;
+                let artifact = self.service.get_artifact(&task_id, &artifact_id).await?;
+                Ok(ApiResponse::json_ok(200, &VersionedContract::new(artifact)))
+            }
+            _ => Err(ApiError::NotFound {
+                resource: "control room endpoint",
+            }),
+        }
+    }
+}

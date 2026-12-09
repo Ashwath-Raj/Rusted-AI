@@ -1,0 +1,804 @@
+//! Policy-gated guest tool executor with bounded outputs, deadlines, cancellation,
+//! and observe -> act -> observe post-action verification.
+
+use crate::backend::{
+    GuestExecRequest, GuestNetworkExecRequest, GuestRuntimeBackend, NetworkEgressState,
+};
+use crate::error::ToolError;
+use crate::schema::{DEFAULT_MAX_SCREENSHOT_BYTES, GuestToolRequest, MAX_SHELL_OUTPUT_BYTES};
+use rusted_policy::AuthorizedToolCall;
+use rusted_types::{
+    ErrorCategory, ImageInput, PlanStepId, ToolExecutionResult, ToolExecutionStatus,
+};
+use rusted_vm::VmError;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// Default deadline for post-action observation screenshots.
+pub const DEFAULT_OBSERVATION_TIMEOUT_SECS: u64 = 10;
+
+/// Cooperative cancellation token backed by a Tokio watch channel.
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    /// Creates an uncancelled [`CancellationToken`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    /// Signals cancellation to all clones of this token.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Waits until cancellation is requested.
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow_and_update() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Combined structured tool result and optional captured screenshot observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionOutcome {
+    /// Structured result contract returned to `rusted-agent`.
+    pub result: ToolExecutionResult,
+    /// Optional screenshot captured by `guest_screenshot` or post-action observation.
+    pub screenshot: Option<ImageInput>,
+}
+
+/// Policy-gated executor for typed [`GuestToolRequest`]s.
+///
+/// Accepts only [`AuthorizedToolCall`] tokens minted by `rusted-policy` and
+/// delegates guest operations to a narrow [`GuestRuntimeBackend`].
+pub struct GuestToolExecutor {
+    backend: Arc<dyn GuestRuntimeBackend>,
+    observation_timeout: Duration,
+    observation_max_bytes: usize,
+}
+
+impl GuestToolExecutor {
+    /// Creates a new [`GuestToolExecutor`] backed by `backend`.
+    #[must_use]
+    pub fn new(backend: Arc<dyn GuestRuntimeBackend>) -> Self {
+        Self {
+            backend,
+            observation_timeout: Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
+            observation_max_bytes: DEFAULT_MAX_SCREENSHOT_BYTES,
+        }
+    }
+
+    /// Overrides the timeout and byte ceiling used for post-action observation screenshots.
+    #[must_use]
+    pub fn with_observation_config(mut self, timeout: Duration, max_bytes: usize) -> Self {
+        self.observation_timeout = timeout;
+        self.observation_max_bytes = max_bytes;
+        self
+    }
+
+    /// Executes a single-use [`AuthorizedToolCall`] without external cancellation.
+    pub async fn execute(
+        &self,
+        step_id: &PlanStepId,
+        call: AuthorizedToolCall,
+    ) -> ToolExecutionResult {
+        let cancel = CancellationToken::new();
+        self.execute_with_cancel(step_id, call, &cancel)
+            .await
+            .result
+    }
+
+    /// Executes a single-use [`AuthorizedToolCall`] with cooperative cancellation and returns
+    /// both the [`ToolExecutionResult`] and any captured [`ImageInput`] observation.
+    pub async fn execute_with_cancel(
+        &self,
+        step_id: &PlanStepId,
+        call: AuthorizedToolCall,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = call.proposal().tool_name.clone();
+
+        if cancel.is_cancelled() {
+            return cancelled_outcome(step_id, &tool_name, "cancelled before tool dispatch");
+        }
+
+        let request = match GuestToolRequest::from_authorized_call(&call) {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::warn!(
+                    step_id = %step_id,
+                    tool_name = %tool_name,
+                    error = %err,
+                    "authorized tool call failed typed schema validation"
+                );
+                return failed_outcome(step_id, &tool_name, err.category(), err.to_string(), None);
+            }
+        };
+
+        let deadline = request.deadline();
+        tracing::debug!(
+            step_id = %step_id,
+            tool_name = request.tool_name(),
+            deadline_secs = deadline.as_secs(),
+            "dispatching authorized guest tool"
+        );
+
+        match request {
+            GuestToolRequest::GuestScreenshot { max_bytes } => {
+                self.run_screenshot(step_id, max_bytes, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestFsRead { path, max_bytes } => {
+                self.run_fs_read(step_id, &path, max_bytes, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestFsWrite {
+                path,
+                contents,
+                create_parents,
+            } => {
+                self.run_fs_write(
+                    step_id,
+                    &path,
+                    contents.as_bytes(),
+                    create_parents,
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            GuestToolRequest::GuestShell {
+                command,
+                args,
+                working_dir,
+                ..
+            } => {
+                let req = GuestExecRequest {
+                    command: command.as_str().to_string(),
+                    args: args.into_iter().map(String::from).collect(),
+                    working_dir,
+                    max_output_bytes: MAX_SHELL_OUTPUT_BYTES,
+                };
+                self.run_shell(step_id, &req, deadline, cancel).await
+            }
+            GuestToolRequest::GuestGuiAct { action } => {
+                self.run_gui_act(step_id, &action, deadline, cancel).await
+            }
+            GuestToolRequest::GuestNetworkRequest {
+                method,
+                url,
+                max_response_bytes,
+                ..
+            } => {
+                let req = GuestNetworkExecRequest {
+                    method,
+                    url,
+                    max_response_bytes,
+                };
+                self.run_network_request(step_id, &req, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::WorkspaceStage { path } => {
+                self.run_workspace_stage(step_id, &path, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::WorkspaceCopyBack { path } => {
+                self.run_workspace_copy_back(step_id, &path, deadline, cancel)
+                    .await
+            }
+        }
+    }
+
+    async fn run_screenshot(
+        &self,
+        step_id: &PlanStepId,
+        max_bytes: usize,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_screenshot";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.capture_screenshot(max_bytes, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(img)) => {
+                if img.bytes.len() > max_bytes {
+                    let err = ToolError::OutputTooLarge {
+                        tool_name: tool_name.to_string(),
+                        actual_bytes: img.bytes.len(),
+                        max_bytes,
+                    };
+                    return failed_outcome(
+                        step_id,
+                        tool_name,
+                        err.category(),
+                        err.to_string(),
+                        None,
+                    );
+                }
+                let observed = format!(
+                    "captured {:?} screenshot ({} bytes)",
+                    img.format,
+                    img.bytes.len()
+                );
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary: observed.clone(),
+                        observed_state: Some(observed),
+                    },
+                    screenshot: Some(img),
+                }
+            }
+        }
+    }
+
+    async fn run_fs_read(
+        &self,
+        step_id: &PlanStepId,
+        path: &crate::schema::GuestRelativePath,
+        max_bytes: usize,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_fs_read";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.read_guest_file(path, max_bytes, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(bytes)) => {
+                if bytes.len() > max_bytes {
+                    let err = ToolError::OutputTooLarge {
+                        tool_name: tool_name.to_string(),
+                        actual_bytes: bytes.len(),
+                        max_bytes,
+                    };
+                    return failed_outcome(
+                        step_id,
+                        tool_name,
+                        err.category(),
+                        err.to_string(),
+                        None,
+                    );
+                }
+                let preview = String::from_utf8_lossy(&bytes);
+                let summary = format!("read {} bytes from '{}'", bytes.len(), path);
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary,
+                        observed_state: Some(preview.into_owned()),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    async fn run_fs_write(
+        &self,
+        step_id: &PlanStepId,
+        path: &crate::schema::GuestRelativePath,
+        contents: &[u8],
+        create_parents: bool,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_fs_write";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend
+                .write_guest_file(path, contents, create_parents, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(receipt)) => {
+                let summary = format!(
+                    "wrote {} bytes to '{}' (created_parents={})",
+                    receipt.bytes_written, path, receipt.created_parents
+                );
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    ToolExecutionStatus::Succeeded,
+                    None,
+                    summary,
+                    cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_shell(
+        &self,
+        step_id: &PlanStepId,
+        req: &GuestExecRequest,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_shell";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.exec_guest_command(req, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(resp)) => {
+                let (stdout, stdout_trunc) = truncate_utf8(&resp.stdout, MAX_SHELL_OUTPUT_BYTES);
+                let (stderr, stderr_trunc) = truncate_utf8(&resp.stderr, MAX_SHELL_OUTPUT_BYTES);
+                let truncated = resp.truncated || stdout_trunc || stderr_trunc;
+
+                let (status, error_category) = if resp.exit_code == 0 {
+                    (ToolExecutionStatus::Succeeded, None)
+                } else {
+                    (ToolExecutionStatus::Failed, Some(ErrorCategory::Permanent))
+                };
+
+                let summary = format!(
+                    "command '{}' exited with code {} (truncated={}): stdout={:?}, stderr={:?}",
+                    req.command, resp.exit_code, truncated, stdout, stderr
+                );
+
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    status,
+                    error_category,
+                    summary,
+                    cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_gui_act(
+        &self,
+        step_id: &PlanStepId,
+        action: &crate::schema::GuiAction,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_gui_act";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.send_gui_action(action, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(())) => {
+                let summary = format!("dispatched GUI action: {action:?}");
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    ToolExecutionStatus::Succeeded,
+                    None,
+                    summary,
+                    cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_network_request(
+        &self,
+        step_id: &PlanStepId,
+        req: &GuestNetworkExecRequest,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_network_request";
+        if matches!(self.backend.egress_state(), NetworkEgressState::Disabled) {
+            let err = ToolError::PolicyDenied {
+                reason: "guest network egress is disabled in VM runtime".to_string(),
+            };
+            return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
+        }
+
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.network_request(req, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(resp)) => {
+                if resp.body.len() > req.max_response_bytes {
+                    let err = ToolError::OutputTooLarge {
+                        tool_name: tool_name.to_string(),
+                        actual_bytes: resp.body.len(),
+                        max_bytes: req.max_response_bytes,
+                    };
+                    return failed_outcome(
+                        step_id,
+                        tool_name,
+                        err.category(),
+                        err.to_string(),
+                        None,
+                    );
+                }
+                let summary = format!(
+                    "{:?} {} -> HTTP {} ({} bytes)",
+                    req.method,
+                    req.url,
+                    resp.status_code,
+                    resp.body.len()
+                );
+                let body_preview = String::from_utf8_lossy(&resp.body).into_owned();
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary,
+                        observed_state: Some(body_preview),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    async fn run_workspace_stage(
+        &self,
+        step_id: &PlanStepId,
+        path: &crate::schema::WorkspaceRelativePath,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "workspace_stage";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.stage_workspace_path(path, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(receipt)) => {
+                let summary = format!(
+                    "staged '{}' ({} files, {} bytes, {})",
+                    receipt.rel_path,
+                    receipt.files_transferred,
+                    receipt.bytes_transferred,
+                    receipt.manifest_hash
+                );
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary: summary.clone(),
+                        observed_state: Some(summary),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    async fn run_workspace_copy_back(
+        &self,
+        step_id: &PlanStepId,
+        path: &crate::schema::WorkspaceRelativePath,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "workspace_copy_back";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.copy_back_workspace_path(path, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(receipt)) => {
+                let summary = format!(
+                    "copied back '{}' ({} files, {} bytes, {})",
+                    receipt.rel_path,
+                    receipt.files_transferred,
+                    receipt.bytes_transferred,
+                    receipt.manifest_hash
+                );
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary: summary.clone(),
+                        observed_state: Some(summary),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    /// Implements the observe -> act -> observe post-action verification step for
+    /// consequential GUI, shell, and filesystem write actions.
+    async fn observe_after_consequential_action(
+        &self,
+        step_id: &PlanStepId,
+        tool_name: &str,
+        action_status: ToolExecutionStatus,
+        action_error_category: Option<ErrorCategory>,
+        action_summary: String,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let obs_res = run_with_deadline_and_cancel(
+            self.observation_timeout,
+            cancel,
+            self.backend
+                .capture_screenshot(self.observation_max_bytes, self.observation_timeout),
+        )
+        .await;
+
+        match obs_res {
+            RunControl::Completed(Ok(img)) if img.bytes.len() <= self.observation_max_bytes => {
+                let observed = format!(
+                    "post-action {:?} screenshot captured ({} bytes)",
+                    img.format,
+                    img.bytes.len()
+                );
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: action_status,
+                        error_category: action_error_category,
+                        summary: action_summary,
+                        observed_state: Some(observed),
+                    },
+                    screenshot: Some(img),
+                }
+            }
+            RunControl::Completed(Ok(img)) => {
+                let err = ToolError::ObservationFailed {
+                    tool_name: tool_name.to_string(),
+                    reason: format!(
+                        "post-action screenshot {} bytes exceeds observation limit {}",
+                        img.bytes.len(),
+                        self.observation_max_bytes
+                    ),
+                };
+                unknown_outcome(step_id, tool_name, action_summary, err.to_string())
+            }
+            RunControl::Completed(Err(vm_err)) => {
+                let err = ToolError::ObservationFailed {
+                    tool_name: tool_name.to_string(),
+                    reason: vm_err.to_string(),
+                };
+                unknown_outcome(step_id, tool_name, action_summary, err.to_string())
+            }
+            RunControl::TimedOut => {
+                let err = ToolError::ObservationFailed {
+                    tool_name: tool_name.to_string(),
+                    reason: format!(
+                        "post-action observation timed out after {:?}",
+                        self.observation_timeout
+                    ),
+                };
+                unknown_outcome(step_id, tool_name, action_summary, err.to_string())
+            }
+            RunControl::Cancelled => {
+                let err = ToolError::ObservationFailed {
+                    tool_name: tool_name.to_string(),
+                    reason: "post-action observation cancelled".to_string(),
+                };
+                unknown_outcome(step_id, tool_name, action_summary, err.to_string())
+            }
+        }
+    }
+}
+
+enum RunControl<T> {
+    Completed(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run_with_deadline_and_cancel<F, T>(
+    deadline: Duration,
+    cancel: &CancellationToken,
+    fut: F,
+) -> RunControl<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => RunControl::Cancelled,
+        res = tokio::time::timeout(deadline, fut) => match res {
+            Ok(val) => RunControl::Completed(val),
+            Err(_) => RunControl::TimedOut,
+        },
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = input[..end].to_string();
+    out.push_str("\n...[truncated]");
+    (out, true)
+}
+
+fn cancelled_outcome(step_id: &PlanStepId, tool_name: &str, reason: &str) -> ToolExecutionOutcome {
+    ToolExecutionOutcome {
+        result: ToolExecutionResult {
+            step_id: step_id.clone(),
+            tool_name: tool_name.to_string(),
+            status: ToolExecutionStatus::Cancelled,
+            error_category: Some(ErrorCategory::Cancelled),
+            summary: format!("tool '{tool_name}' {reason}"),
+            observed_state: None,
+        },
+        screenshot: None,
+    }
+}
+
+fn timed_out_outcome(
+    step_id: &PlanStepId,
+    tool_name: &str,
+    deadline: Duration,
+) -> ToolExecutionOutcome {
+    ToolExecutionOutcome {
+        result: ToolExecutionResult {
+            step_id: step_id.clone(),
+            tool_name: tool_name.to_string(),
+            status: ToolExecutionStatus::TimedOut,
+            error_category: Some(ErrorCategory::Timeout),
+            summary: format!("tool '{tool_name}' timed out after {deadline:?}"),
+            observed_state: None,
+        },
+        screenshot: None,
+    }
+}
+
+fn vm_error_outcome(step_id: &PlanStepId, tool_name: &str, err: VmError) -> ToolExecutionOutcome {
+    let category = err.category();
+    let status = match category {
+        ErrorCategory::Timeout => ToolExecutionStatus::TimedOut,
+        ErrorCategory::Cancelled => ToolExecutionStatus::Cancelled,
+        ErrorCategory::UnknownOutcome => ToolExecutionStatus::UnknownOutcome,
+        ErrorCategory::Denied
+        | ErrorCategory::Invalid
+        | ErrorCategory::Transient
+        | ErrorCategory::Permanent => ToolExecutionStatus::Failed,
+    };
+    ToolExecutionOutcome {
+        result: ToolExecutionResult {
+            step_id: step_id.clone(),
+            tool_name: tool_name.to_string(),
+            status,
+            error_category: Some(category),
+            summary: err.to_string(),
+            observed_state: None,
+        },
+        screenshot: None,
+    }
+}
+
+fn failed_outcome(
+    step_id: &PlanStepId,
+    tool_name: &str,
+    category: ErrorCategory,
+    summary: String,
+    observed_state: Option<String>,
+) -> ToolExecutionOutcome {
+    ToolExecutionOutcome {
+        result: ToolExecutionResult {
+            step_id: step_id.clone(),
+            tool_name: tool_name.to_string(),
+            status: ToolExecutionStatus::Failed,
+            error_category: Some(category),
+            summary,
+            observed_state,
+        },
+        screenshot: None,
+    }
+}
+
+fn unknown_outcome(
+    step_id: &PlanStepId,
+    tool_name: &str,
+    action_summary: String,
+    observation_error: String,
+) -> ToolExecutionOutcome {
+    ToolExecutionOutcome {
+        result: ToolExecutionResult {
+            step_id: step_id.clone(),
+            tool_name: tool_name.to_string(),
+            status: ToolExecutionStatus::UnknownOutcome,
+            error_category: Some(ErrorCategory::UnknownOutcome),
+            summary: action_summary,
+            observed_state: Some(observation_error),
+        },
+        screenshot: None,
+    }
+}

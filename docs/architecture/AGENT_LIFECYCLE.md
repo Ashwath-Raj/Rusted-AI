@@ -17,17 +17,24 @@ stateDiagram-v2
     Validating --> Executing: authorized
     Validating --> Blocked: denied or missing capability
     AwaitingApproval --> Executing: approved
+    AwaitingApproval --> Blocked: policy or grant invalidated
     AwaitingApproval --> Cancelled: rejected/cancelled
     AwaitingApproval --> TimedOut: approval deadline reached
     Executing --> Observing
     Executing --> Recovering: retryable failure
     Executing --> Failed: terminal failure
     Observing --> Verifying
+    Observing --> Recovering: retryable observation failure
+    Observing --> Failed: terminal failure
     Verifying --> Planning: objective not complete; more steps
+    Verifying --> Recovering: bounded recovery needed
     Verifying --> Completed: all acceptance conditions met
     Verifying --> PartiallyCompleted: some conditions met; cannot continue
+    Verifying --> Blocked: missing capability or policy denial
     Verifying --> Failed: objective failed
+    Recovering --> Validating: bounded retry revalidation
     Recovering --> Planning: bounded recovery succeeded
+    Recovering --> Blocked: recovery blocked by policy
     Recovering --> Failed: retries exhausted
     Queued --> Cancelled
     Understanding --> Cancelled
@@ -44,15 +51,15 @@ stateDiagram-v2
 
 | State | Meaning | Allowed next states |
 |---|---|---|
-| `Queued` | Task accepted and waiting for an execution slot. | Understanding, Cancelled |
-| `Understanding` | Interpret goal, constraints, and completion conditions. | Planning, Failed, Cancelled |
-| `Planning` | Produce or revise a bounded plan. | Validating, Failed, Cancelled |
-| `Validating` | Validate step schema, capabilities, policy, and resource limits. | Executing, AwaitingApproval, Blocked, Failed, Cancelled |
-| `AwaitingApproval` | A human decision is required before the protected action. | Executing, Cancelled, TimedOut |
-| `Executing` | One authorized tool action is running. | Observing, Recovering, Failed, Cancelled |
-| `Observing` | Collect tool result and current guest state. | Verifying, Failed |
-| `Verifying` | Compare observed state with the step/task completion conditions. | Planning, Completed, PartiallyCompleted, Failed |
-| `Recovering` | Perform a bounded, policy-approved recovery action. | Planning, Failed |
+| `Queued` | Task accepted and waiting for an execution slot. | Understanding, Cancelled, TimedOut |
+| `Understanding` | Interpret goal, constraints, and completion conditions. | Planning, Blocked, Failed, Cancelled, TimedOut |
+| `Planning` | Produce or revise a bounded plan. | Validating, Completed, PartiallyCompleted, Blocked, Failed, Cancelled, TimedOut |
+| `Validating` | Validate step schema, capabilities, policy, and resource limits. | Executing, AwaitingApproval, Blocked, Failed, Cancelled, TimedOut |
+| `AwaitingApproval` | A human decision is required before the protected action. | Executing, Blocked, Cancelled, TimedOut |
+| `Executing` | One authorized tool action is running. | Observing, Recovering, Failed, Cancelled, TimedOut |
+| `Observing` | Collect tool result and current guest state. | Verifying, Recovering, Failed, Cancelled, TimedOut |
+| `Verifying` | Compare observed state with the step/task completion conditions. | Planning, Completed, PartiallyCompleted, Recovering, Blocked, Failed, Cancelled, TimedOut |
+| `Recovering` | Perform a bounded, policy-approved recovery action. | Validating, Planning, Blocked, Failed, Cancelled, TimedOut |
 | `Completed` | All task acceptance conditions are evidenced. | Terminal |
 | `PartiallyCompleted` | Some work succeeded; remaining work is impossible, denied, or abandoned. | Terminal |
 | `Blocked` | Policy or missing capability prevents safe continuation. | Terminal; resubmission creates a new task |
