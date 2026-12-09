@@ -101,8 +101,12 @@ pub fn startup(config_path: Option<&Path>) -> anyhow::Result<AppRuntime> {
 pub struct ApplicationRuntime {
     config: AppConfig,
     inference: Arc<dyn InferenceEngine>,
+    guest_client: Arc<dyn GuestRuntimeClient>,
     service: Arc<ComposedTaskService>,
     api_handler: Arc<ControlRoomApiHandler>,
+    session_token: String,
+    csrf_token: String,
+    vm_supervisor: Option<Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>>,
 }
 
 impl ApplicationRuntime {
@@ -112,8 +116,7 @@ impl ApplicationRuntime {
         let base = startup(config_path)?;
         let config = base.config().clone();
         let inference = base.inference();
-        let (guest_client, vm_ready): (Arc<dyn GuestRuntimeClient>, bool) =
-            Self::build_guest_client(&config)?;
+        let (guest_client, vm_supervisor, vm_ready) = Self::build_guest_client(&config).await?;
         #[cfg(feature = "sqlite-sqlx")]
         let storage = {
             if let Some(parent) = config.storage.database_path.parent()
@@ -134,32 +137,48 @@ impl ApplicationRuntime {
         };
         #[cfg(not(feature = "sqlite-sqlx"))]
         let storage = StorageBundle::in_memory();
-        Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await
+        let mut runtime =
+            Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await?;
+        runtime.vm_supervisor = vm_supervisor;
+        Ok(runtime)
     }
 
-    fn build_guest_client(
+    async fn build_guest_client(
         config: &AppConfig,
-    ) -> anyhow::Result<(Arc<dyn GuestRuntimeClient>, bool)> {
-        let ssh_key = config.vm.runtime_dir.join("id_ed25519");
-        let known_hosts = config.vm.runtime_dir.join("known_hosts");
-        if config.vm.guest_image_path.exists() && ssh_key.exists() && known_hosts.exists() {
+    ) -> anyhow::Result<(
+        Arc<dyn GuestRuntimeClient>,
+        Option<Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>>,
+        bool,
+    )> {
+        let cwd = std::env::current_dir()?;
+        let abs = |p: &Path| -> std::path::PathBuf {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            }
+        };
+        let runtime_dir = abs(&config.vm.runtime_dir);
+        let base_image = abs(&config.vm.guest_image_path);
+        let overlay_image = abs(&config.vm.overlay_image_path);
+        let qmp_path = abs(&config.vm.qmp_socket_path);
+        let ssh_key = runtime_dir.join("id_ed25519");
+        let known_hosts = runtime_dir.join("known_hosts");
+
+        if base_image.exists() && overlay_image.exists() && ssh_key.exists() && known_hosts.exists()
+        {
             let ssh_cfg = rusted_vm::SshManagementConfig {
                 ssh_binary: std::path::PathBuf::from("/usr/bin/ssh"),
-                management_host: "127.0.0.1".to_string(),
-                management_port: 2222,
+                management_host: "169.254.42.2".to_string(),
+                management_port: 22,
                 guest_user: "rusted".to_string(),
                 private_key_path: ssh_key,
                 known_hosts_path: known_hosts,
-                guest_agent_command: "rusted-guest-agent".to_string(),
+                guest_agent_command: "/usr/local/bin/rusted-guest-agent".to_string(),
                 connect_timeout_secs: 10,
             };
             let transport = rusted_vm::SshGuestTransport::new(ssh_cfg)
                 .map_err(|err| anyhow::anyhow!("invalid SSH guest transport config: {err}"))?;
-            let qmp_path = if config.vm.qmp_socket_path.is_absolute() {
-                config.vm.qmp_socket_path.clone()
-            } else {
-                std::env::current_dir()?.join(&config.vm.qmp_socket_path)
-            };
             let vm_cfg = rusted_vm::VmConfig {
                 vm_id: config.vm.vm_id.clone(),
                 qemu_binary: config.vm.qemu_binary.clone(),
@@ -171,8 +190,8 @@ impl ApplicationRuntime {
                     vcpus: config.vm.vcpus,
                 },
                 disk: rusted_vm::VmDiskConfig {
-                    base_image: config.vm.guest_image_path.clone(),
-                    overlay_image: config.vm.overlay_image_path.clone(),
+                    base_image,
+                    overlay_image,
                     interface: rusted_vm::DiskInterface::default(),
                     snapshot_mode: config.vm.snapshot_mode,
                 },
@@ -183,10 +202,14 @@ impl ApplicationRuntime {
                     } else {
                         rusted_vm::GuestEgressPolicy::Denied
                     },
+                    management_net: rusted_vm::PrivateManagementNetwork::PrivateTap {
+                        netdev_id: "mgmt0".to_string(),
+                        interface_name: "rustedtap0".to_string(),
+                    },
                     ..rusted_vm::VmNetworkConfig::default()
                 },
-                runtime_dir: config.vm.runtime_dir.clone(),
-                display: rusted_vm::VmDisplayConfig::default(),
+                runtime_dir: runtime_dir.join("ephemeral"),
+                display: rusted_vm::VmDisplayConfig::VncLoopback { display_offset: 0 },
                 timeouts: rusted_vm::VmTimeouts {
                     startup_timeout: Duration::from_secs(config.vm.startup_timeout_secs),
                     qmp_command_timeout: Duration::from_secs(10),
@@ -198,16 +221,77 @@ impl ApplicationRuntime {
                 rusted_vm::VmSupervisor::new(vm_cfg)
                     .map_err(|err| anyhow::anyhow!("invalid VM supervisor config: {err}"))?,
             ));
-            let client = rusted_vm::QemuGuestRuntimeClient::new(
-                supervisor,
-                Arc::new(transport),
-                config.vm.runtime_dir.join("screendumps"),
+            let runtime_info = {
+                let mut guard = supervisor.lock().await;
+                guard
+                    .start()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("failed starting supervised QEMU VM: {err}"))?
+            };
+            info!(
+                vm_id = %runtime_info.vm_id,
+                pid = ?runtime_info.pid,
+                qmp_socket = %runtime_info.qmp_socket_path.display(),
+                "QEMU supervisor started and QMP handshake succeeded"
             );
-            return Ok((Arc::new(client), true));
+
+            let client = Arc::new(rusted_vm::QemuGuestRuntimeClient::new(
+                Arc::clone(&supervisor),
+                Arc::new(transport),
+                runtime_dir.join("screendumps"),
+            ));
+
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(config.vm.startup_timeout_secs.max(30));
+            let mut ssh_ready = false;
+            let mut last_err = String::new();
+            let probe = rusted_vm::GuestExecRequest {
+                program: "uname".to_string(),
+                args: vec!["-a".to_string()],
+                working_dir: None,
+                max_output_bytes: 1024,
+            };
+            while tokio::time::Instant::now() < deadline {
+                let qmp_ok = {
+                    let mut guard = supervisor.lock().await;
+                    guard.health_check().await.is_ok()
+                };
+                if qmp_ok {
+                    match client
+                        .exec_guest_command(&probe, Duration::from_secs(5))
+                        .await
+                    {
+                        Ok(resp) if resp.exit_code == 0 => {
+                            ssh_ready = true;
+                            break;
+                        }
+                        Ok(resp) => {
+                            last_err = format!("exit={} stderr={}", resp.exit_code, resp.stderr);
+                        }
+                        Err(err) => {
+                            last_err = err.to_string();
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if !ssh_ready {
+                let mut guard = supervisor.lock().await;
+                let _ = guard.shutdown().await;
+                anyhow::bail!(
+                    "supervised QEMU VM started but authenticated SSH rusted-guest-agent readiness check timed out (last_err: {last_err})"
+                );
+            }
+
+            info!(
+                "QMP + authenticated SSH rusted-guest-agent readiness verified (vm_ready = true)"
+            );
+            return Ok((client, Some(supervisor), true));
         }
 
         warn!(
-            guest_image = %config.vm.guest_image_path.display(),
+            guest_image = %base_image.display(),
+            overlay_image = %overlay_image.display(),
             ssh_key = %ssh_key.display(),
             known_hosts = %known_hosts.display(),
             "QEMU/SSH guest runtime assets not provisioned; starting with UnavailableGuestRuntimeClient (vm_ready = false)"
@@ -216,6 +300,7 @@ impl ApplicationRuntime {
             Arc::new(UnavailableGuestRuntimeClient::new(
                 config.vm.network_egress_enabled,
             )),
+            None,
             false,
         ))
     }
@@ -224,7 +309,8 @@ impl ApplicationRuntime {
     #[cfg(feature = "axum-server")]
     pub async fn serve_control_room(&self) -> anyhow::Result<()> {
         let state = rusted_api::AppState::new(Arc::clone(&self.api_handler))
-            .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS);
+            .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
+            .with_browser_credentials(self.session_token.clone(), self.csrf_token.clone());
         rusted_api::serve_control_room(state)
             .await
             .map_err(|err| anyhow::anyhow!("control room server failed: {err}"))
@@ -242,7 +328,7 @@ impl ApplicationRuntime {
             ComposedTaskService::new(
                 config.clone(),
                 Arc::clone(&inference),
-                guest_client,
+                Arc::clone(&guest_client),
                 storage,
                 vm_ready,
             )
@@ -258,9 +344,11 @@ impl ApplicationRuntime {
             .map_err(|err| anyhow::anyhow!("invalid loopback bind config: {err}"))?;
         let session_hex = generate_csprng_hex(24)?;
         let csrf_hex = generate_csprng_hex(24)?;
-        let session_token = SessionToken::new(format!("rusted-sess-{session_hex}"))
+        let session_token_value = format!("rusted-sess-{session_hex}");
+        let csrf_token_value = format!("rusted-csrf-{csrf_hex}");
+        let session_token = SessionToken::new(session_token_value.clone())
             .map_err(|err| anyhow::anyhow!("failed creating session token: {err}"))?;
-        let csrf_token = CsrfToken::new(format!("rusted-csrf-{csrf_hex}"))
+        let csrf_token = CsrfToken::new(csrf_token_value.clone())
             .map_err(|err| anyhow::anyhow!("failed creating csrf token: {err}"))?;
         let guard = ApiSecurityGuard::new(
             &bind_config,
@@ -286,8 +374,12 @@ impl ApplicationRuntime {
         Ok(Self {
             config,
             inference,
+            guest_client,
             service,
             api_handler,
+            session_token: session_token_value,
+            csrf_token: csrf_token_value,
+            vm_supervisor: None,
         })
     }
 
@@ -301,6 +393,12 @@ impl ApplicationRuntime {
     #[must_use]
     pub fn inference(&self) -> Arc<dyn InferenceEngine> {
         Arc::clone(&self.inference)
+    }
+
+    /// Returns the wired guest runtime client (QEMU/SSH or unavailable stub).
+    #[must_use]
+    pub fn guest_client(&self) -> Arc<dyn GuestRuntimeClient> {
+        Arc::clone(&self.guest_client)
     }
 
     /// Returns the composed Control Room task service.
@@ -333,10 +431,15 @@ impl ApplicationRuntime {
 
     /// Gracefully cancels active tasks and drains runtime handles.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
-        self.service
+        let svc_res = self
+            .service
             .shutdown(Duration::from_secs(self.config.vm.shutdown_timeout_secs))
-            .await
-            .map_err(|err| anyhow::anyhow!("graceful shutdown failed: {err}"))
+            .await;
+        if let Some(supervisor) = &self.vm_supervisor {
+            let mut guard = supervisor.lock().await;
+            let _ = guard.shutdown().await;
+        }
+        svc_res.map_err(|err| anyhow::anyhow!("graceful shutdown failed: {err}"))
     }
 }
 

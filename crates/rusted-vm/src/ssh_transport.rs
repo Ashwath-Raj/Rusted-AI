@@ -513,7 +513,7 @@ impl SshGuestTransport {
         argv.push(OsString::from("StrictHostKeyChecking=yes"));
         argv.push(OsString::from("-o"));
         argv.push(OsString::from(format!(
-            "UserKnownHostsFile={}",
+            "UserKnownHostsFile=\"{}\"",
             self.config.known_hosts_path.display()
         )));
         argv.push(OsString::from("-o"));

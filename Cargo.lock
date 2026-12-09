@@ -5296,6 +5296,7 @@ name = "rusted-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "rusted-agent",
  "rusted-api",
  "rusted-inference",

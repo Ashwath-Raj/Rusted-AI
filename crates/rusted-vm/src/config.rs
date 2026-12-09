@@ -375,6 +375,14 @@ impl VmConfig {
                 argv.push(OsString::from("none"));
             }
             VmDisplayConfig::VncLoopback { display_offset } => {
+                argv.push(OsString::from("-device"));
+                argv.push(OsString::from("virtio-vga"));
+                argv.push(OsString::from("-device"));
+                argv.push(OsString::from("qemu-xhci"));
+                argv.push(OsString::from("-device"));
+                argv.push(OsString::from("usb-kbd"));
+                argv.push(OsString::from("-device"));
+                argv.push(OsString::from("usb-tablet"));
                 argv.push(OsString::from("-vnc"));
                 argv.push(OsString::from(format!("127.0.0.1:{display_offset}")));
             }

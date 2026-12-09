@@ -114,18 +114,33 @@ fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
             ]
         }
     };
-    let status = Command::new("xdotool")
-        .args(&xdotool_args)
+    let mut cmd = Command::new("xdotool");
+    cmd.args(&xdotool_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .status()
+        .stderr(Stdio::piped());
+    if std::env::var_os("DISPLAY").is_none() {
+        cmd.env("DISPLAY", ":0");
+    }
+    if std::env::var_os("XAUTHORITY").is_none() {
+        let default_xauth = Path::new("/home/rusted/.Xauthority");
+        if default_xauth.exists() {
+            cmd.env("XAUTHORITY", default_xauth);
+        }
+    }
+    let output = cmd
+        .output()
         .map_err(|err| format!("failed invoking xdotool: {err}"))?;
+    let mut stderr = output.stderr;
+    let truncated = stderr.len() > 4096;
+    if truncated {
+        stderr.truncate(4096);
+    }
     Ok(GuestChannelResult::Exec(GuestExecResponse {
-        exit_code: status.code().unwrap_or(-1),
+        exit_code: output.status.code().unwrap_or(-1),
         stdout: String::new(),
-        stderr: String::new(),
-        truncated: false,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        truncated,
     }))
 }
 
