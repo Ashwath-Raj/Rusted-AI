@@ -138,7 +138,7 @@ mod tests {
     fn mint_unapproved_stage_call(
         task_id: &TaskId,
     ) -> Result<AuthorizedToolCall, Box<dyn std::error::Error>> {
-        let ctx = PolicyContext::default();
+        let ctx = PolicyContext::with_standard_guest_capabilities();
         let step_id = PlanStepId::new("step-stage")?;
         let mut arguments = BTreeMap::new();
         arguments.insert(

@@ -26,6 +26,161 @@ use tokio::sync::Mutex;
 
 /// Maximum JSON response envelope size accepted from the guest management channel (8 MiB).
 pub const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of files permitted in a single bounded workspace sync operation.
+pub const MAX_SYNC_FILES: usize = 256;
+/// Maximum total raw file bytes permitted in a single bounded workspace sync operation (2 MiB).
+pub const MAX_SYNC_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Single regular file entry transferred inside a bounded workspace sync operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTransferFile {
+    /// Safe relative path within the workspace root (no leading `/`, no `..`, no NUL).
+    pub relative_path: String,
+    /// Raw file bytes.
+    pub contents: Vec<u8>,
+    /// Lowercase 64-character hex SHA-256 digest of `contents`.
+    pub sha256_hex: String,
+}
+
+/// Computes lowercase hex FIPS 180-4 SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (bytes.len() as u64).saturating_mul(8);
+    let mut padded = bytes.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
 
 /// Configuration for the authenticated private host/guest SSH management channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +207,9 @@ pub struct SshManagementConfig {
 impl SshManagementConfig {
     /// Validates security invariants for the private management SSH channel.
     pub fn validate(&self) -> Result<(), VmError> {
-        validate_safe_path(&self.ssh_binary, "ssh_binary")?;
-        validate_safe_path(&self.private_key_path, "private_key_path")?;
-        validate_safe_path(&self.known_hosts_path, "known_hosts_path")?;
+        validate_safe_path("ssh_binary", &self.ssh_binary, true)?;
+        validate_safe_path("private_key_path", &self.private_key_path, true)?;
+        validate_safe_path("known_hosts_path", &self.known_hosts_path, true)?;
 
         let host = self.management_host.trim();
         if host.is_empty()
@@ -65,15 +220,13 @@ impl SshManagementConfig {
             || host.starts_with('-')
         {
             return Err(VmError::InvalidConfig {
-                field: "management_host",
-                reason: "management_host must be a valid private/loopback address".to_string(),
+                message: "management_host must be a valid private/loopback address".to_string(),
             });
         }
 
         if self.management_port == 0 {
             return Err(VmError::InvalidConfig {
-                field: "management_port",
-                reason: "management_port must be non-zero".to_string(),
+                message: "management_port must be non-zero".to_string(),
             });
         }
 
@@ -85,8 +238,7 @@ impl SshManagementConfig {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(VmError::InvalidConfig {
-                field: "guest_user",
-                reason: "guest_user must be a non-empty unprivileged ASCII username (never root)"
+                message: "guest_user must be a non-empty unprivileged ASCII username (never root)"
                     .to_string(),
             });
         }
@@ -100,16 +252,14 @@ impl SshManagementConfig {
             || cmd.contains('|')
         {
             return Err(VmError::InvalidConfig {
-                field: "guest_agent_command",
-                reason: "guest_agent_command must be a fixed single command without shell metacharacters"
+                message: "guest_agent_command must be a fixed single command without shell metacharacters"
                     .to_string(),
             });
         }
 
         if self.connect_timeout_secs == 0 || self.connect_timeout_secs > 60 {
             return Err(VmError::InvalidConfig {
-                field: "connect_timeout_secs",
-                reason: "connect_timeout_secs must be within 1..=60".to_string(),
+                message: "connect_timeout_secs must be within 1..=60".to_string(),
             });
         }
 
@@ -118,9 +268,9 @@ impl SshManagementConfig {
 
     /// Verifies that `private_key_path` exists and has `0600` or `0400` permissions on Unix.
     pub fn verify_key_permissions(&self) -> Result<(), VmError> {
-        let meta = std::fs::metadata(&self.private_key_path).map_err(|err| VmError::Io {
+        let meta = std::fs::metadata(&self.private_key_path).map_err(|source| VmError::Io {
             operation: "stat private_key_path",
-            message: err.to_string(),
+            source,
         })?;
         #[cfg(unix)]
         {
@@ -128,8 +278,7 @@ impl SshManagementConfig {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o177 != 0 {
                 return Err(VmError::InvalidConfig {
-                    field: "private_key_path",
-                    reason: format!(
+                    message: format!(
                         "private key permissions {mode:#o} are too permissive; require 0600 or 0400"
                     ),
                 });
@@ -183,6 +332,9 @@ pub enum GuestManagementOp {
         direction: String,
         /// Target guest workspace path.
         guest_path: String,
+        /// Files to transfer when `direction == "to_guest"`.
+        #[serde(default)]
+        files: Vec<WorkspaceTransferFile>,
     },
 }
 
@@ -232,6 +384,9 @@ pub enum GuestChannelResult {
     SyncAck {
         /// Number of files synchronized.
         file_count: usize,
+        /// Files returned when `direction == "from_guest"`.
+        #[serde(default)]
+        files: Vec<WorkspaceTransferFile>,
     },
 }
 
@@ -274,24 +429,24 @@ impl SshGuestTransport {
         ssh_keygen_binary: &Path,
         private_key_path: &Path,
     ) -> Result<(), VmError> {
-        validate_safe_path(ssh_keygen_binary, "ssh_keygen_binary")?;
-        validate_safe_path(private_key_path, "private_key_path")?;
+        validate_safe_path("ssh_keygen_binary", ssh_keygen_binary, true)?;
+        validate_safe_path("private_key_path", private_key_path, true)?;
 
         if let Some(parent) = private_key_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .map_err(|err| VmError::Io {
+                .map_err(|source| VmError::Io {
                     operation: "create_dir_all for ssh key",
-                    message: err.to_string(),
+                    source,
                 })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                     .await
-                    .map_err(|err| VmError::Io {
+                    .map_err(|source| VmError::Io {
                         operation: "chmod 0700 ssh key dir",
-                        message: err.to_string(),
+                        source,
                     })?;
             }
         }
@@ -309,14 +464,14 @@ impl SshGuestTransport {
             .stderr(Stdio::piped())
             .status()
             .await
-            .map_err(|err| VmError::Io {
+            .map_err(|source| VmError::Io {
                 operation: "spawn ssh-keygen",
-                message: err.to_string(),
+                source,
             })?;
 
         if !status.success() {
             return Err(VmError::GuestChannel {
-                message: format!("ssh-keygen exited with status {:?}", status.code()),
+                detail: format!("ssh-keygen exited with status {:?}", status.code()),
             });
         }
 
@@ -325,9 +480,9 @@ impl SshGuestTransport {
             use std::os::unix::fs::PermissionsExt;
             tokio::fs::set_permissions(private_key_path, std::fs::Permissions::from_mode(0o600))
                 .await
-                .map_err(|err| VmError::Io {
+                .map_err(|source| VmError::Io {
                     operation: "chmod 0600 ssh private key",
-                    message: err.to_string(),
+                    source,
                 })?;
         }
         Ok(())
@@ -405,7 +560,7 @@ impl SshGuestTransport {
         if matches!(operation, GuestManagementOp::NetworkRequest { .. })
             && matches!(self.current_egress_state(), NetworkEgressState::Disabled)
         {
-            return Err(VmError::GuestChannel {
+            return Err(VmError::PolicyViolation {
                 message: "guest external network egress is disabled by default policy".to_string(),
             });
         }
@@ -417,7 +572,7 @@ impl SshGuestTransport {
             operation,
         };
         let encoded = serde_json::to_vec(&envelope).map_err(|err| VmError::QmpProtocol {
-            message: format!("failed to serialize guest envelope: {err}"),
+            detail: format!("failed to serialize guest envelope: {err}"),
         })?;
 
         let argv = self.build_ssh_argv();
@@ -429,7 +584,7 @@ impl SshGuestTransport {
             .kill_on_drop(true)
             .spawn()
             .map_err(|err| VmError::GuestChannel {
-                message: format!("failed to spawn ssh transport: {err}"),
+                detail: format!("failed to spawn ssh transport: {err}"),
             })?;
 
         let work = async {
@@ -438,19 +593,19 @@ impl SshGuestTransport {
                     .write_all(&encoded)
                     .await
                     .map_err(|err| VmError::GuestChannel {
-                        message: format!("failed writing guest envelope to ssh stdin: {err}"),
+                        detail: format!("failed writing guest envelope to ssh stdin: {err}"),
                     })?;
                 stdin
                     .write_all(b"\n")
                     .await
                     .map_err(|err| VmError::GuestChannel {
-                        message: format!("failed flushing newline to ssh stdin: {err}"),
+                        detail: format!("failed flushing newline to ssh stdin: {err}"),
                     })?;
                 stdin
                     .shutdown()
                     .await
                     .map_err(|err| VmError::GuestChannel {
-                        message: format!("failed closing ssh stdin: {err}"),
+                        detail: format!("failed closing ssh stdin: {err}"),
                     })?;
             }
 
@@ -461,11 +616,11 @@ impl SshGuestTransport {
                     .read_to_end(&mut stdout_buf)
                     .await
                     .map_err(|err| VmError::GuestChannel {
-                        message: format!("failed reading ssh stdout: {err}"),
+                        detail: format!("failed reading ssh stdout: {err}"),
                     })?;
                 if stdout_buf.len() > MAX_ENVELOPE_BYTES {
                     return Err(VmError::GuestChannel {
-                        message: format!(
+                        detail: format!(
                             "guest response envelope exceeded {MAX_ENVELOPE_BYTES} byte limit"
                         ),
                     });
@@ -479,18 +634,18 @@ impl SshGuestTransport {
                     .read_to_end(&mut stderr_buf)
                     .await
                     .map_err(|err| VmError::GuestChannel {
-                        message: format!("failed reading ssh stderr: {err}"),
+                        detail: format!("failed reading ssh stderr: {err}"),
                     })?;
             }
 
             let status = child.wait().await.map_err(|err| VmError::GuestChannel {
-                message: format!("failed waiting for ssh transport: {err}"),
+                detail: format!("failed waiting for ssh transport: {err}"),
             })?;
 
             if !status.success() {
                 let stderr_msg = String::from_utf8_lossy(&stderr_buf);
                 return Err(VmError::GuestChannel {
-                    message: format!(
+                    detail: format!(
                         "ssh guest transport exited with {:?}: {}",
                         status.code(),
                         stderr_msg.trim()
@@ -500,12 +655,12 @@ impl SshGuestTransport {
 
             let response: GuestChannelResponse =
                 serde_json::from_slice(&stdout_buf).map_err(|err| VmError::GuestChannel {
-                    message: format!("malformed guest response envelope: {err}"),
+                    detail: format!("malformed guest response envelope: {err}"),
                 })?;
 
             if response.protocol_version != 1 {
                 return Err(VmError::GuestChannel {
-                    message: format!(
+                    detail: format!(
                         "unsupported guest protocol_version {}",
                         response.protocol_version
                     ),
@@ -513,7 +668,7 @@ impl SshGuestTransport {
             }
             if response.correlation_id != correlation_id {
                 return Err(VmError::GuestChannel {
-                    message: format!(
+                    detail: format!(
                         "guest correlation_id mismatch: expected {correlation_id}, got {}",
                         response.correlation_id
                     ),
@@ -521,14 +676,14 @@ impl SshGuestTransport {
             }
             if !response.ok {
                 return Err(VmError::GuestChannel {
-                    message: response
+                    detail: response
                         .error
                         .unwrap_or_else(|| "guest management operation failed".to_string()),
                 });
             }
 
             response.result.ok_or_else(|| VmError::GuestChannel {
-                message: "guest response marked ok=true without result payload".to_string(),
+                detail: "guest response marked ok=true without result payload".to_string(),
             })
         };
 
@@ -536,13 +691,92 @@ impl SshGuestTransport {
             Ok(res) => res,
             Err(_) => {
                 let _ = child.kill().await;
-                Err(VmError::Timeout {
+                Err(VmError::GuestTimeout {
                     operation: "ssh guest management request",
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    timeout,
                 })
             }
         }
     }
+}
+
+/// Decodes a binary P6 PPM image produced by QEMU `screendump` into PNG bytes
+/// while enforcing strict width/height and pixel allocation bounds.
+fn ppm_p6_to_png(ppm_bytes: &[u8], max_dimension: u32) -> Result<Vec<u8>, VmError> {
+    let mut idx = 0usize;
+    let mut tokens: Vec<String> = Vec::with_capacity(4);
+    while tokens.len() < 4 && idx < ppm_bytes.len() {
+        while idx < ppm_bytes.len() && ppm_bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < ppm_bytes.len() && ppm_bytes[idx] == b'#' {
+            while idx < ppm_bytes.len() && ppm_bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        let start = idx;
+        while idx < ppm_bytes.len() && !ppm_bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if start < idx {
+            let tok =
+                std::str::from_utf8(&ppm_bytes[start..idx]).map_err(|_| VmError::GuestChannel {
+                    detail: "non-UTF8 PPM header".to_string(),
+                })?;
+            tokens.push(tok.to_string());
+        }
+    }
+    if tokens.len() != 4 || tokens[0] != "P6" {
+        return Err(VmError::GuestChannel {
+            detail: "expected P6 PPM header from QEMU screendump".to_string(),
+        });
+    }
+    // Single whitespace byte separates header from binary RGB raster.
+    if idx >= ppm_bytes.len() {
+        return Err(VmError::GuestChannel {
+            detail: "truncated P6 PPM image body".to_string(),
+        });
+    }
+    idx += 1;
+    let width: u32 = tokens[1].parse().map_err(|_| VmError::GuestChannel {
+        detail: "invalid PPM width".to_string(),
+    })?;
+    let height: u32 = tokens[2].parse().map_err(|_| VmError::GuestChannel {
+        detail: "invalid PPM height".to_string(),
+    })?;
+    let maxval: u32 = tokens[3].parse().map_err(|_| VmError::GuestChannel {
+        detail: "invalid PPM maxval".to_string(),
+    })?;
+    if width == 0 || height == 0 || width > max_dimension || height > max_dimension || maxval != 255
+    {
+        return Err(VmError::GuestChannel {
+            detail: format!("PPM dimensions {width}x{height} (maxval {maxval}) exceed safe bounds"),
+        });
+    }
+    let expected_rgb = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| VmError::GuestChannel {
+            detail: "PPM pixel buffer size overflow".to_string(),
+        })?;
+    let rgb = ppm_bytes
+        .get(idx..idx + expected_rgb)
+        .ok_or_else(|| VmError::GuestChannel {
+            detail: "truncated P6 PPM raster bytes".to_string(),
+        })?;
+    let img = image::RgbImage::from_raw(width, height, rgb.to_vec()).ok_or_else(|| {
+        VmError::GuestChannel {
+            detail: "failed constructing RGB image from PPM raster".to_string(),
+        }
+    })?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|err| VmError::GuestChannel {
+            detail: format!("failed encoding screenshot as PNG: {err}"),
+        })?;
+    Ok(cursor.into_inner())
 }
 
 /// Combined QEMU supervisor (QMP screenshot/input) + SSH private management transport
@@ -584,11 +818,12 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
         Box::pin(async move {
             tokio::fs::create_dir_all(&self.screenshot_scratch_dir)
                 .await
-                .map_err(|err| VmError::Io {
+                .map_err(|source| VmError::Io {
                     operation: "create screenshot scratch dir",
-                    message: err.to_string(),
+                    source,
                 })?;
             let out_path = self.screenshot_scratch_dir.join("screendump.ppm");
+            let _ = tokio::fs::remove_file(&out_path).await;
 
             let dump_fut = async {
                 let mut sup = self.supervisor.lock().await;
@@ -596,29 +831,53 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
             };
             let captured_path = tokio::time::timeout(timeout, dump_fut)
                 .await
-                .map_err(|_| VmError::Timeout {
+                .map_err(|_| VmError::GuestTimeout {
                     operation: "capture_screenshot",
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    timeout,
                 })??;
 
-            let bytes = tokio::fs::read(&captured_path)
+            // Bound raw PPM file size before reading (max 4096x4096x3 + header ~ 48 MiB).
+            let meta = tokio::fs::metadata(&captured_path)
                 .await
-                .map_err(|err| VmError::Io {
-                    operation: "read screendump",
-                    message: err.to_string(),
+                .map_err(|source| VmError::Io {
+                    operation: "stat screendump",
+                    source,
                 })?;
-            if bytes.len() > max_bytes {
+            const MAX_RAW_PPM_BYTES: u64 = 52 * 1024 * 1024;
+            if meta.len() > MAX_RAW_PPM_BYTES {
+                let _ = tokio::fs::remove_file(&captured_path).await;
                 return Err(VmError::InvalidConfig {
-                    field: "screenshot.max_bytes",
-                    reason: format!(
-                        "captured screenshot {} bytes exceeds {max_bytes} limit",
-                        bytes.len()
+                    message: format!(
+                        "raw screendump {} bytes exceeds {} limit",
+                        meta.len(),
+                        MAX_RAW_PPM_BYTES
                     ),
                 });
             }
 
-            ImageInput::new(ImageFormat::Png, bytes).map_err(|err| VmError::GuestChannel {
-                message: format!("invalid screenshot image payload: {err}"),
+            let ppm_bytes = tokio::fs::read(&captured_path)
+                .await
+                .map_err(|source| VmError::Io {
+                    operation: "read screendump",
+                    source,
+                });
+            let _ = tokio::fs::remove_file(&captured_path).await;
+            let ppm_bytes = ppm_bytes?;
+
+            let png_bytes = ppm_p6_to_png(&ppm_bytes, 4096)?;
+            if png_bytes.len() > max_bytes {
+                return Err(VmError::InvalidConfig {
+                    message: format!(
+                        "captured PNG screenshot {} bytes exceeds {max_bytes} limit",
+                        png_bytes.len()
+                    ),
+                });
+            }
+
+            ImageInput::new(ImageFormat::Png, png_bytes, max_bytes).map_err(|err| {
+                VmError::GuestChannel {
+                    detail: format!("invalid screenshot image payload: {err}"),
+                }
             })
         })
     }
@@ -634,7 +893,7 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
                 program: "rusted-gui-input".to_string(),
                 args: vec![
                     serde_json::to_string(&action).map_err(|err| VmError::QmpProtocol {
-                        message: format!("failed to serialize gui action: {err}"),
+                        detail: format!("failed to serialize gui action: {err}"),
                     })?,
                 ],
                 working_dir: None,
@@ -662,7 +921,7 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
             {
                 GuestChannelResult::Exec(resp) => Ok(resp),
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected guest exec response variant: {other:?}"),
+                    detail: format!("unexpected guest exec response variant: {other:?}"),
                 }),
             }
         })
@@ -670,26 +929,43 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
 
     fn transfer_to_guest(
         &self,
-        _staging_dir: &Path,
+        staging_dir: &Path,
         guest_dest: &str,
         timeout: Duration,
     ) -> VmFuture<'_, Result<(), VmError>> {
+        let staging_dir = staging_dir.to_path_buf();
         let guest_path = guest_dest.to_string();
         Box::pin(async move {
+            let files = tokio::task::spawn_blocking(move || collect_workspace_files(&staging_dir))
+                .await
+                .map_err(|err| VmError::GuestChannel {
+                    detail: format!("staging walk task failed: {err}"),
+                })??;
+            let expected_count = files.len();
             match self
                 .transport
                 .send_envelope(
                     GuestManagementOp::SyncWorkspace {
                         direction: "to_guest".to_string(),
                         guest_path,
+                        files,
                     },
                     timeout,
                 )
                 .await?
             {
-                GuestChannelResult::SyncAck { .. } => Ok(()),
+                GuestChannelResult::SyncAck { file_count, .. } => {
+                    if file_count != expected_count {
+                        return Err(VmError::GuestChannel {
+                            detail: format!(
+                                "workspace transfer_to_guest count mismatch: sent {expected_count}, guest wrote {file_count}"
+                            ),
+                        });
+                    }
+                    Ok(())
+                }
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected workspace sync response: {other:?}"),
+                    detail: format!("unexpected workspace sync response: {other:?}"),
                 }),
             }
         })
@@ -698,10 +974,11 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
     fn transfer_from_guest(
         &self,
         guest_src: &str,
-        _return_dir: &Path,
+        return_dir: &Path,
         timeout: Duration,
     ) -> VmFuture<'_, Result<(), VmError>> {
         let guest_path = guest_src.to_string();
+        let return_dir = return_dir.to_path_buf();
         Box::pin(async move {
             match self
                 .transport
@@ -709,14 +986,30 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
                     GuestManagementOp::SyncWorkspace {
                         direction: "from_guest".to_string(),
                         guest_path,
+                        files: Vec::new(),
                     },
                     timeout,
                 )
                 .await?
             {
-                GuestChannelResult::SyncAck { .. } => Ok(()),
+                GuestChannelResult::SyncAck { file_count, files } => {
+                    if file_count != files.len() {
+                        return Err(VmError::GuestChannel {
+                            detail: format!(
+                                "workspace transfer_from_guest count mismatch: header {file_count}, payload {}",
+                                files.len()
+                            ),
+                        });
+                    }
+                    tokio::task::spawn_blocking(move || write_workspace_files(&return_dir, &files))
+                        .await
+                        .map_err(|err| VmError::GuestChannel {
+                            detail: format!("return write task failed: {err}"),
+                        })??;
+                    Ok(())
+                }
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected workspace sync response: {other:?}"),
+                    detail: format!("unexpected workspace sync response: {other:?}"),
                 }),
             }
         })
@@ -725,6 +1018,149 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
     fn egress_state(&self) -> NetworkEgressState {
         self.transport.current_egress_state()
     }
+}
+
+fn collect_workspace_files(root: &Path) -> Result<Vec<WorkspaceTransferFile>, VmError> {
+    let meta = std::fs::symlink_metadata(root).map_err(|err| VmError::GuestChannel {
+        detail: format!("failed inspecting staging directory: {err}"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(VmError::GuestChannel {
+            detail: "staging root must be a regular non-symlink directory".to_string(),
+        });
+    }
+    let mut out = Vec::new();
+    let mut total_bytes: usize = 0;
+    collect_workspace_files_rec(root, root, &mut out, &mut total_bytes)?;
+    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(out)
+}
+
+fn collect_workspace_files_rec(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<WorkspaceTransferFile>,
+    total_bytes: &mut usize,
+) -> Result<(), VmError> {
+    let entries = std::fs::read_dir(current).map_err(|err| VmError::GuestChannel {
+        detail: format!("failed reading staging directory: {err}"),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| VmError::GuestChannel {
+            detail: format!("failed reading staging entry: {err}"),
+        })?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|err| VmError::GuestChannel {
+            detail: format!("failed stating staging entry: {err}"),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(VmError::GuestChannel {
+                detail: format!(
+                    "symlinks are forbidden in workspace sync: {}",
+                    path.display()
+                ),
+            });
+        }
+        if meta.file_type().is_dir() {
+            collect_workspace_files_rec(root, &path, out, total_bytes)?;
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            return Err(VmError::GuestChannel {
+                detail: format!(
+                    "non-regular file is forbidden in workspace sync: {}",
+                    path.display()
+                ),
+            });
+        }
+        if out.len() >= MAX_SYNC_FILES {
+            return Err(VmError::GuestChannel {
+                detail: format!("workspace sync exceeds {MAX_SYNC_FILES} file limit"),
+            });
+        }
+        let rel = path.strip_prefix(root).map_err(|_| VmError::GuestChannel {
+            detail: "workspace sync path escaped staging root".to_string(),
+        })?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        validate_safe_path("relative_path", Path::new(&rel_str), false)?;
+        let contents = std::fs::read(&path).map_err(|err| VmError::GuestChannel {
+            detail: format!("failed reading staging file {rel_str}: {err}"),
+        })?;
+        *total_bytes = total_bytes
+            .checked_add(contents.len())
+            .filter(|&sum| sum <= MAX_SYNC_TOTAL_BYTES)
+            .ok_or_else(|| VmError::GuestChannel {
+                detail: format!("workspace sync exceeds {MAX_SYNC_TOTAL_BYTES} total byte limit"),
+            })?;
+        let digest = sha256_hex(&contents);
+        out.push(WorkspaceTransferFile {
+            relative_path: rel_str,
+            contents,
+            sha256_hex: digest,
+        });
+    }
+    Ok(())
+}
+
+fn write_workspace_files(root: &Path, files: &[WorkspaceTransferFile]) -> Result<(), VmError> {
+    if files.len() > MAX_SYNC_FILES {
+        return Err(VmError::GuestChannel {
+            detail: format!("workspace return exceeds {MAX_SYNC_FILES} file limit"),
+        });
+    }
+    std::fs::create_dir_all(root).map_err(|err| VmError::GuestChannel {
+        detail: format!("failed creating workspace return directory: {err}"),
+    })?;
+    let root_meta = std::fs::symlink_metadata(root).map_err(|err| VmError::GuestChannel {
+        detail: format!("failed stating workspace return directory: {err}"),
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(VmError::GuestChannel {
+            detail: "workspace return root must be a regular non-symlink directory".to_string(),
+        });
+    }
+    let mut total_bytes: usize = 0;
+    for file in files {
+        validate_safe_path("relative_path", Path::new(&file.relative_path), false)?;
+        total_bytes = total_bytes
+            .checked_add(file.contents.len())
+            .filter(|&sum| sum <= MAX_SYNC_TOTAL_BYTES)
+            .ok_or_else(|| VmError::GuestChannel {
+                detail: format!("workspace return exceeds {MAX_SYNC_TOTAL_BYTES} total byte limit"),
+            })?;
+        let actual_digest = sha256_hex(&file.contents);
+        if actual_digest != file.sha256_hex {
+            return Err(VmError::GuestChannel {
+                detail: format!(
+                    "SHA-256 mismatch for returned workspace file {}",
+                    file.relative_path
+                ),
+            });
+        }
+        let dest = root.join(&file.relative_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| VmError::GuestChannel {
+                detail: format!("failed creating parent directory: {err}"),
+            })?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(VmError::GuestChannel {
+                detail: format!(
+                    "refusing to overwrite symlink or non-regular file at {}",
+                    file.relative_path
+                ),
+            });
+        }
+        std::fs::write(&dest, &file.contents).map_err(|err| VmError::GuestChannel {
+            detail: format!(
+                "failed writing returned workspace file {}: {err}",
+                file.relative_path
+            ),
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -853,6 +1289,44 @@ mod tests {
             )
             .await?;
         assert!(matches!(ok_res, GuestChannelResult::Exec(_)));
+
+        let _ = std::fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_transfer_roundtrip_verifies_sha256_and_rejects_tampering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = std::env::temp_dir().join("rusted_workspace_transfer_test");
+        let _ = std::fs::remove_dir_all(&temp);
+        let src = temp.join("src");
+        let dst = temp.join("dst");
+        std::fs::create_dir_all(src.join("nested"))?;
+        std::fs::write(src.join("hello.txt"), b"hello rusted")?;
+        std::fs::write(src.join("nested/data.bin"), [1_u8, 2, 3, 4])?;
+
+        let collected = collect_workspace_files(&src)?;
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].relative_path, "hello.txt");
+        assert_eq!(collected[1].relative_path, "nested/data.bin");
+
+        write_workspace_files(&dst, &collected)?;
+        assert_eq!(std::fs::read(dst.join("hello.txt"))?, b"hello rusted");
+        assert_eq!(std::fs::read(dst.join("nested/data.bin"))?, [1, 2, 3, 4]);
+
+        let mut tampered = collected;
+        tampered[0].contents.push(b'!');
+        let Err(err) = write_workspace_files(&dst, &tampered) else {
+            return Err("tampered digest must fail".into());
+        };
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+
+        let traversal = vec![WorkspaceTransferFile {
+            relative_path: "../escape.txt".to_string(),
+            contents: b"bad".to_vec(),
+            sha256_hex: sha256_hex(b"bad"),
+        }];
+        assert!(write_workspace_files(&dst, &traversal).is_err());
 
         let _ = std::fs::remove_dir_all(&temp);
         Ok(())

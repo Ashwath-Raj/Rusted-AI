@@ -25,10 +25,10 @@ use rusted_tools::{
     WorkspaceTransferReceipt,
 };
 use rusted_types::{
-    ApprovalDecision, ApprovalRecord, CONTRACT_SCHEMA_VERSION, Capability, ErrorCategory,
-    ImageFormat, ImageInput, InferenceMessage, InferenceRequest, InferenceRole, PlanStep,
-    PlanStepId, TaskAuditEvent, TaskAuditEventKind, TaskId, TaskPlan, TaskState, ToolChoiceMode,
-    ToolDefinition, ToolExecutionResult, ToolExecutionStatus, ToolProposal,
+    ApprovalRecord, CONTRACT_SCHEMA_VERSION, Capability, ErrorCategory, ImageFormat, ImageInput,
+    InferenceMessage, InferenceRequest, InferenceRole, PlanStep, PlanStepId, TaskAuditEvent,
+    TaskAuditEventKind, TaskId, TaskPlan, TaskState, ToolChoiceMode, ToolDefinition,
+    ToolExecutionResult, ToolExecutionStatus, ToolProposal,
 };
 use rusted_vm::{
     GuestExecRequest as VmGuestExecRequest, GuestRuntimeClient, GuiAction as VmGuiAction,
@@ -365,6 +365,7 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
                 detail: format!("failed creating temp write dir: {err}"),
             })?;
             let temp_file = file_dir.join("payload.bin");
+            let created_parents = create_parents;
             std::fs::write(&temp_file, &bytes).map_err(|err| VmError::QmpProtocol {
                 detail: format!("failed writing temp payload: {err}"),
             })?;
@@ -846,6 +847,7 @@ impl ComposedTaskService {
                 .list_events(&task.task_id, None)
                 .await
                 .map_err(map_storage_err)?;
+
             let next_seq = existing_events.last().map_or(1, |ev| ev.sequence + 1);
             let recovered_state = match task.state {
                 TaskState::Queued => TaskState::Cancelled,
@@ -1073,7 +1075,9 @@ impl ControlRoomService for ComposedTaskService {
             req.validate()?;
 
             let now = epoch_secs();
-            let seq = self.task_seq.fetch_add(1, Ordering::Relaxed);
+            static GLOBAL_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = GLOBAL_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let _ = self.task_seq.fetch_add(1, Ordering::Relaxed);
             let task_id = TaskId::new(format!("task-{now}-{seq}"))?;
 
             let grant = match &req.workspace_grant_id {
@@ -1119,6 +1123,7 @@ impl ControlRoomService for ComposedTaskService {
                 .create_task(&persisted)
                 .await
                 .map_err(map_storage_err)?;
+
             self.storage
                 .audits
                 .append_events(&task_id, &initial_events)
@@ -1152,6 +1157,23 @@ impl ControlRoomService for ComposedTaskService {
                 allowed_tools: self.allowed_tool_definitions(),
             };
 
+            {
+                let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
+                guard.insert(
+                    task_id.as_str().to_string(),
+                    ActiveTaskEntry {
+                        record,
+                        policy_context,
+                        backend,
+                        cancel,
+                        inference_cancel_tx,
+                        approval_notify,
+                        join_handle: None,
+                        persisted_audit_count: initial_events.len(),
+                    },
+                );
+            }
+
             let task_id_for_spawn = task_id.clone();
             let objective_for_spawn = req.objective.clone();
             let handle = tokio::spawn(async move {
@@ -1164,21 +1186,10 @@ impl ControlRoomService for ComposedTaskService {
                 .await;
             });
 
+            if let Ok(mut guard) = self.active_tasks.lock()
+                && let Some(entry) = guard.get_mut(task_id.as_str())
             {
-                let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
-                guard.insert(
-                    task_id.as_str().to_string(),
-                    ActiveTaskEntry {
-                        record,
-                        policy_context,
-                        backend,
-                        cancel,
-                        inference_cancel_tx,
-                        approval_notify,
-                        join_handle: Some(handle),
-                        persisted_audit_count: initial_events.len(),
-                    },
-                );
+                entry.join_handle = Some(handle);
             }
 
             let summary = TaskSummary::from_persisted(&persisted, 0);
@@ -1211,6 +1222,7 @@ impl ControlRoomService for ComposedTaskService {
                 })
                 .await
                 .map_err(map_storage_err)?;
+
             let pending = self
                 .storage
                 .approvals
@@ -1253,12 +1265,14 @@ impl ControlRoomService for ComposedTaskService {
                 .list_approvals(task_id)
                 .await
                 .map_err(map_storage_err)?;
+
             let audit_events = self
                 .storage
                 .audits
                 .list_events(task_id, None)
                 .await
                 .map_err(map_storage_err)?;
+
             let artifacts_meta = self
                 .storage
                 .artifacts
@@ -1305,6 +1319,7 @@ impl ControlRoomService for ComposedTaskService {
                 .list_pending_approvals(Some(&req.task_id))
                 .await
                 .map_err(map_storage_err)?;
+
             let pending_entry = pending_list
                 .into_iter()
                 .find(|a| a.request.step_id == req.step_id)
@@ -1357,11 +1372,14 @@ impl ControlRoomService for ComposedTaskService {
                 message: err.to_string(),
             })?;
 
-            let all_events = updated_record.audit_log();
-            let new_events = if prev_audit_len <= all_events.len() {
-                all_events[prev_audit_len..].to_vec()
-            } else {
-                Vec::new()
+            let (all_events_len, new_events) = {
+                let all_events = updated_record.audit_log();
+                let delta = if prev_audit_len <= all_events.len() {
+                    all_events[prev_audit_len..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                (all_events.len(), delta)
             };
             let new_state = updated_record.state();
 
@@ -1375,7 +1393,7 @@ impl ControlRoomService for ComposedTaskService {
                 .find(|e| e.kind == TaskAuditEventKind::ApprovalRecorded)
                 .cloned()
                 .unwrap_or_else(|| TaskAuditEvent {
-                    sequence: all_events.last().map_or(1, |e| e.sequence + 1),
+                    sequence: (all_events_len as u64) + 1,
                     task_id: req.task_id.clone(),
                     state: new_state,
                     kind: TaskAuditEventKind::ApprovalRecorded,
@@ -1383,28 +1401,34 @@ impl ControlRoomService for ComposedTaskService {
                     summary: format!("approval resolved: {:?}", req.decision),
                 });
 
+            let resolve_target_state = if new_events.iter().any(|e| {
+                e.kind == TaskAuditEventKind::StateTransition && e.state == TaskState::Executing
+            }) {
+                TaskState::Executing
+            } else {
+                new_state
+            };
+
             self.storage
                 .approvals
-                .resolve_approval(&approval_record, new_state, &approval_audit)
+                .resolve_approval(&approval_record, resolve_target_state, &approval_audit)
                 .await
                 .map_err(map_storage_err)?;
 
             let trailing_events: Vec<TaskAuditEvent> = new_events
                 .iter()
-                .filter(|e| e.sequence != approval_audit.sequence)
+                .filter(|e| e.sequence > approval_audit.sequence)
                 .cloned()
                 .collect();
             if !trailing_events.is_empty() {
-                self.storage
-                    .tasks
-                    .update_task_state_and_audit(
-                        &req.task_id,
-                        new_state,
-                        updated_record.plan(),
-                        &trailing_events,
-                    )
-                    .await
-                    .map_err(map_storage_err)?;
+                persist_delta_transitions(
+                    &self.storage,
+                    &req.task_id,
+                    updated_record.plan(),
+                    &trailing_events,
+                )
+                .await
+                .map_err(map_storage_err)?;
             }
 
             if let StepDispatchOutcome::Observing(ref result)
@@ -1450,7 +1474,7 @@ impl ControlRoomService for ComposedTaskService {
                 let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
                 if let Some(entry) = guard.get_mut(req.task_id.as_str()) {
                     entry.record = updated_record;
-                    entry.persisted_audit_count = all_events.len();
+                    entry.persisted_audit_count = all_events_len;
                 }
             }
 
@@ -1501,7 +1525,7 @@ impl ControlRoomService for ComposedTaskService {
                 });
             }
 
-            let new_events = {
+            let maybe_delta = {
                 let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
                 if let Some(entry) = guard.get_mut(task_id.as_str()) {
                     entry.cancel.cancel();
@@ -1517,9 +1541,14 @@ impl ControlRoomService for ComposedTaskService {
                     } else {
                         Vec::new()
                     };
-                    entry.persisted_audit_count = all.len();
-                    delta
+                    Some((delta, all.len()))
                 } else {
+                    None
+                }
+            };
+            let (new_events, active_audit_len) = match maybe_delta {
+                Some((delta, len)) => (delta, Some(len)),
+                None => {
                     let existing_events = self
                         .storage
                         .audits
@@ -1527,14 +1556,17 @@ impl ControlRoomService for ComposedTaskService {
                         .await
                         .map_err(map_storage_err)?;
                     let next_seq = existing_events.last().map_or(1, |e| e.sequence + 1);
-                    vec![TaskAuditEvent {
-                        sequence: next_seq,
-                        task_id: task_id.clone(),
-                        state: TaskState::Cancelled,
-                        kind: TaskAuditEventKind::StateTransition,
-                        step_id: None,
-                        summary: "cancelled by operator".to_string(),
-                    }]
+                    (
+                        vec![TaskAuditEvent {
+                            sequence: next_seq,
+                            task_id: task_id.clone(),
+                            state: TaskState::Cancelled,
+                            kind: TaskAuditEventKind::StateTransition,
+                            step_id: None,
+                            summary: "cancelled by operator".to_string(),
+                        }],
+                        None,
+                    )
                 }
             };
 
@@ -1548,6 +1580,13 @@ impl ControlRoomService for ComposedTaskService {
                 )
                 .await
                 .map_err(map_storage_err)?;
+
+            if let Some(len) = active_audit_len
+                && let Ok(mut guard) = self.active_tasks.lock()
+                && let Some(entry) = guard.get_mut(task_id.as_str())
+            {
+                entry.persisted_audit_count = len;
+            }
 
             let _ = self.events_tx.send(ControlRoomEvent::TaskStateChanged {
                 task_id: task_id.clone(),
@@ -1606,6 +1645,7 @@ impl ControlRoomService for ComposedTaskService {
                 .list_recoverable_tasks()
                 .await
                 .map_err(map_storage_err)?;
+
             let pending = self
                 .storage
                 .approvals
@@ -1706,250 +1746,342 @@ async fn run_task_loop(
         return;
     }
 
-    // 3. Request plan/tool proposals from Gemma 4 via InferenceEngine
-    let inf_req = InferenceRequest::new(
-        Some(task_id.clone()),
-        vec![
-            InferenceMessage::text(
-                InferenceRole::System,
-                "You are RUSTED AI. Propose bounded guest tool calls to complete the user objective.",
-            ),
-            InferenceMessage::text(InferenceRole::User, objective.clone()),
-        ],
-        ctx.config.inference.sampling.clone(),
-    )
-    .with_timeout_secs(ctx.config.limits.default_tool_timeout_secs)
-    .with_tools(ctx.allowed_tools.clone())
-    .with_tool_choice(ToolChoiceMode::Auto);
+    // 3. Iterative observe -> act -> reason loop (bounded by max_task_steps)
+    const MAX_REASONING_ITERATIONS: usize = 4;
+    let mut messages = vec![
+        InferenceMessage::text(
+            InferenceRole::System,
+            "You are RUSTED AI. Propose bounded guest tool calls to complete the user objective. When all required actions are verified, reply without tool calls.",
+        ),
+        InferenceMessage::text(InferenceRole::User, objective.clone()),
+    ];
+    let mut executed_any_tool = false;
+    let mut prev_proposals: Option<Vec<ToolProposal>> = None;
+    let mut global_step_counter: usize = 0;
 
-    let inf_resp = match ctx
-        .inference
-        .infer_cancellable(inf_req, inference_cancel_rx)
-        .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            let target = if is_task_cancelled(&ctx.active_tasks, &task_id) {
-                TaskState::Cancelled
-            } else {
-                TaskState::Failed
-            };
-            let _ = transition_and_persist(
-                &ctx,
-                &task_id,
-                target,
-                None,
-                &redact_secrets(&format!("inference failed: {err}")),
-            )
-            .await;
-            return;
-        }
-    };
-
-    if inf_resp.tool_proposals.is_empty() {
-        let summary = if inf_resp.content.trim().is_empty() {
-            format!("completed with finish_reason {:?}", inf_resp.finish_reason)
-        } else {
-            redact_secrets(&inf_resp.content)
-        };
-        let _ = transition_and_persist(&ctx, &task_id, TaskState::Completed, None, &summary).await;
-        return;
-    }
-
-    let proposals: Vec<ToolProposal> = inf_resp
-        .tool_proposals
-        .into_iter()
-        .take(ctx.config.limits.max_task_steps)
-        .collect();
-    let mut steps = Vec::with_capacity(proposals.len());
-    for (idx, prop) in proposals.iter().enumerate() {
-        let Ok(step_id) = PlanStepId::new(format!("step-{}", idx + 1)) else {
-            continue;
-        };
-        let depends_on = if idx == 0 {
-            Vec::new()
-        } else if let Ok(prev_id) = PlanStepId::new(format!("step-{idx}")) {
-            vec![prev_id]
-        } else {
-            Vec::new()
-        };
-        steps.push(PlanStep {
-            id: step_id,
-            description: format!("Execute {}", prop.tool_name),
-            tool_name: prop.tool_name.clone(),
-            depends_on,
-            expected_outcome: format!("Verified outcome for {}", prop.tool_name),
-            timeout_secs: ctx.config.limits.default_tool_timeout_secs,
-        });
-    }
-
-    let plan = TaskPlan {
-        schema_version: CONTRACT_SCHEMA_VERSION,
-        task_id: task_id.clone(),
-        goal: objective,
-        steps,
-    };
-
-    if !attach_plan_and_persist(&ctx, &task_id, &plan).await {
-        return;
-    }
-
-    // 4. Execute each planned step through PolicyEngine -> GuestToolExecutor
-    let total_steps = plan.steps.len();
-    for (idx, (step, proposal)) in plan.steps.iter().zip(proposals.iter()).enumerate() {
+    for iteration in 0..MAX_REASONING_ITERATIONS {
         if is_task_cancelled(&ctx.active_tasks, &task_id) {
             return;
         }
-        let has_more_steps = idx + 1 < total_steps;
-        if !transition_and_persist(
-            &ctx,
-            &task_id,
-            TaskState::Validating,
-            Some(step.id.clone()),
-            &format!("validating step {}", step.id),
+
+        let inf_req = InferenceRequest::new(
+            Some(task_id.clone()),
+            messages.clone(),
+            ctx.config.inference.sampling.clone(),
         )
-        .await
+        .with_timeout_secs(ctx.config.limits.default_tool_timeout_secs)
+        .with_tools(ctx.allowed_tools.clone())
+        .with_tool_choice(ToolChoiceMode::Auto);
+
+        let inf_resp = match ctx
+            .inference
+            .infer_cancellable(inf_req, inference_cancel_rx.clone())
+            .await
         {
-            return;
-        }
-
-        let Some((mut record, policy_ctx, backend, cancel, approval_notify, prev_len)) =
-            snapshot_active_task(&ctx.active_tasks, &task_id)
-        else {
-            return;
-        };
-
-        let rt = tokio::runtime::Handle::current();
-        let obs_timeout = Duration::from_secs(ctx.config.limits.default_tool_timeout_secs);
-        let max_shot = ctx.config.limits.max_screenshot_bytes;
-        let step_id = step.id.clone();
-        let prop_clone = proposal.clone();
-        let now = epoch_secs();
-
-        let Ok((updated_record, outcome_res, shot)) = tokio::task::spawn_blocking(move || {
-            let mut dispatcher =
-                ComposedToolDispatcher::new(rt, backend, cancel, obs_timeout, max_shot);
-            let res = record.evaluate_and_dispatch_step_at(
-                &policy_ctx,
-                &step_id,
-                &prop_clone,
-                now,
-                &mut dispatcher,
-            );
-            let shot = dispatcher.take_screenshot();
-            (record, res, shot)
-        })
-        .await
-        else {
-            return;
-        };
-
-        let Ok(outcome) = outcome_res else {
-            let _ = transition_and_persist(
-                &ctx,
-                &task_id,
-                TaskState::Failed,
-                Some(step.id.clone()),
-                "step dispatch error",
-            )
-            .await;
-            return;
-        };
-
-        sync_record_to_storage(&ctx, &task_id, updated_record, prev_len).await;
-
-        if let Some(img) = shot {
-            let art_seq = ctx.artifact_seq.fetch_add(1, Ordering::Relaxed);
-            let _ = persist_screenshot_artifact(
-                &ctx.config.storage.artifact_dir,
-                &ctx.storage,
-                &ctx.events_tx,
-                &task_id,
-                Some(&step.id),
-                &img,
-                art_seq,
-            )
-            .await;
-        }
-
-        match outcome {
-            StepDispatchOutcome::Observing(result) => {
-                record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
-                if !verify_and_advance(&ctx, &task_id, &step.id, &result, has_more_steps).await {
-                    return;
-                }
-            }
-            StepDispatchOutcome::AwaitingApproval(approval_req) => {
-                let _ = ctx
-                    .storage
-                    .approvals
-                    .record_pending_approval(&approval_req)
-                    .await;
-                let _ = ctx
-                    .events_tx
-                    .send(ControlRoomEvent::ApprovalRequested(approval_req));
-
-                // Park without holding any locks until submit_approval or cancel wakes us.
-                approval_notify.notified().await;
-                if is_task_cancelled(&ctx.active_tasks, &task_id) {
-                    return;
-                }
-
-                // Check post-approval state recorded by submit_approval.
-                let Some((rec_after, _, _, _, _, _)) =
-                    snapshot_active_task(&ctx.active_tasks, &task_id)
-                else {
-                    return;
+            Ok(resp) => resp,
+            Err(err) => {
+                let target = if is_task_cancelled(&ctx.active_tasks, &task_id) {
+                    TaskState::Cancelled
+                } else {
+                    TaskState::Failed
                 };
-                if rec_after.state() == TaskState::Observing {
-                    let placeholder_result = ToolExecutionResult {
-                        step_id: step.id.clone(),
-                        tool_name: step.tool_name.clone(),
-                        status: ToolExecutionStatus::Succeeded,
-                        error_category: None,
-                        summary: "approved step executed".to_string(),
-                        observed_state: Some("verified".to_string()),
-                    };
-                    if !verify_and_advance(
-                        &ctx,
-                        &task_id,
-                        &step.id,
-                        &placeholder_result,
-                        has_more_steps,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                } else if rec_after.state().is_terminal() {
-                    return;
-                }
+                let _ = transition_and_persist(
+                    &ctx,
+                    &task_id,
+                    target,
+                    None,
+                    &redact_secrets(&format!("inference failed: {err}")),
+                )
+                .await;
+                return;
             }
-            StepDispatchOutcome::RetryScheduled { result, .. } => {
-                record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
-                if !transition_and_persist(
+        };
+
+        if inf_resp.tool_proposals.is_empty() {
+            if !executed_any_tool {
+                let _ = transition_and_persist(
                     &ctx,
                     &task_id,
                     TaskState::Failed,
+                    None,
+                    "model produced no executable tool proposals; computer operation unverified",
+                )
+                .await;
+                return;
+            }
+            let summary = if inf_resp.content.trim().is_empty() {
+                format!("completed with finish_reason {:?}", inf_resp.finish_reason)
+            } else {
+                redact_secrets(&inf_resp.content)
+            };
+            let _ =
+                transition_and_persist(&ctx, &task_id, TaskState::Completed, None, &summary).await;
+            return;
+        }
+
+        let remaining_budget = ctx
+            .config
+            .limits
+            .max_task_steps
+            .saturating_sub(global_step_counter);
+        let proposals: Vec<ToolProposal> = inf_resp
+            .tool_proposals
+            .into_iter()
+            .take(remaining_budget)
+            .collect();
+
+        if proposals.is_empty()
+            || prev_proposals
+                .as_ref()
+                .is_some_and(|prev| prev == &proposals)
+        {
+            if executed_any_tool {
+                let _ = transition_and_persist(
+                    &ctx,
+                    &task_id,
+                    TaskState::Completed,
+                    None,
+                    "verified tool execution complete",
+                )
+                .await;
+            } else {
+                let _ = transition_and_persist(
+                    &ctx,
+                    &task_id,
+                    TaskState::Failed,
+                    None,
+                    "step budget exhausted before executing any tool",
+                )
+                .await;
+            }
+            return;
+        }
+        prev_proposals = Some(proposals.clone());
+
+        let mut steps = Vec::with_capacity(proposals.len());
+        for (idx, prop) in proposals.iter().enumerate() {
+            global_step_counter += 1;
+            let Ok(step_id) = PlanStepId::new(format!("step-{global_step_counter}")) else {
+                continue;
+            };
+            let depends_on = if idx == 0 {
+                Vec::new()
+            } else if let Ok(prev_id) = PlanStepId::new(format!("step-{}", global_step_counter - 1))
+            {
+                vec![prev_id]
+            } else {
+                Vec::new()
+            };
+            steps.push(PlanStep {
+                id: step_id,
+                description: format!("Execute {}", prop.tool_name),
+                tool_name: prop.tool_name.clone(),
+                depends_on,
+                expected_outcome: format!("Verified outcome for {}", prop.tool_name),
+                timeout_secs: ctx.config.limits.default_tool_timeout_secs,
+            });
+        }
+
+        let plan = TaskPlan {
+            schema_version: CONTRACT_SCHEMA_VERSION,
+            task_id: task_id.clone(),
+            goal: objective.clone(),
+            steps,
+        };
+
+        if iteration == 0 && !attach_plan_and_persist(&ctx, &task_id, &plan).await {
+            return;
+        }
+
+        // 4. Execute each planned step through PolicyEngine -> GuestToolExecutor
+        let total_steps = plan.steps.len();
+        let can_continue_reasoning = iteration + 1 < MAX_REASONING_ITERATIONS
+            && global_step_counter < ctx.config.limits.max_task_steps;
+        let mut observation_notes = Vec::with_capacity(total_steps);
+
+        for (idx, (step, proposal)) in plan.steps.iter().zip(proposals.iter()).enumerate() {
+            let has_more_steps = (idx + 1 < total_steps) || can_continue_reasoning;
+            let step_result = loop {
+                if is_task_cancelled(&ctx.active_tasks, &task_id) {
+                    return;
+                }
+                if !transition_and_persist(
+                    &ctx,
+                    &task_id,
+                    TaskState::Validating,
                     Some(step.id.clone()),
-                    "step failed after transient recovery",
+                    &format!("validating step {}", step.id),
                 )
                 .await
                 {
                     return;
                 }
-                return;
-            }
-            StepDispatchOutcome::Failed(result) => {
-                record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
-                return;
-            }
-            StepDispatchOutcome::Blocked { .. }
-            | StepDispatchOutcome::Cancelled
-            | StepDispatchOutcome::TimedOut => {
-                return;
-            }
+
+                let Some((mut record, policy_ctx, backend, cancel, approval_notify, prev_len)) =
+                    snapshot_active_task(&ctx.active_tasks, &task_id)
+                else {
+                    return;
+                };
+
+                let rt = tokio::runtime::Handle::current();
+                let obs_timeout = Duration::from_secs(ctx.config.limits.default_tool_timeout_secs);
+                let max_shot = ctx.config.limits.max_screenshot_bytes;
+                let step_id = step.id.clone();
+                let prop_clone = proposal.clone();
+                let now = epoch_secs();
+
+                let Ok((updated_record, outcome_res, shot)) =
+                    tokio::task::spawn_blocking(move || {
+                        let mut dispatcher =
+                            ComposedToolDispatcher::new(rt, backend, cancel, obs_timeout, max_shot);
+                        let res = record.evaluate_and_dispatch_step_at(
+                            &policy_ctx,
+                            &step_id,
+                            &prop_clone,
+                            now,
+                            &mut dispatcher,
+                        );
+                        let shot = dispatcher.take_screenshot();
+                        (record, res, shot)
+                    })
+                    .await
+                else {
+                    return;
+                };
+
+                let Ok(outcome) = outcome_res else {
+                    let _ = transition_and_persist(
+                        &ctx,
+                        &task_id,
+                        TaskState::Failed,
+                        Some(step.id.clone()),
+                        "step dispatch error",
+                    )
+                    .await;
+                    return;
+                };
+
+                sync_record_to_storage(&ctx, &task_id, updated_record, prev_len).await;
+
+                if let Some(img) = shot {
+                    let art_seq = ctx.artifact_seq.fetch_add(1, Ordering::Relaxed);
+                    let _ = persist_screenshot_artifact(
+                        &ctx.config.storage.artifact_dir,
+                        &ctx.storage,
+                        &ctx.events_tx,
+                        &task_id,
+                        Some(&step.id),
+                        &img,
+                        art_seq,
+                    )
+                    .await;
+                }
+
+                match outcome {
+                    StepDispatchOutcome::Observing(result) => {
+                        record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
+                        if !verify_and_advance(&ctx, &task_id, &step.id, &result, has_more_steps)
+                            .await
+                        {
+                            return;
+                        }
+                        break result;
+                    }
+                    StepDispatchOutcome::AwaitingApproval(approval_req) => {
+                        let _ = ctx
+                            .storage
+                            .approvals
+                            .record_pending_approval(&approval_req)
+                            .await;
+                        let _ = ctx
+                            .events_tx
+                            .send(ControlRoomEvent::ApprovalRequested(approval_req));
+
+                        // Park without holding any locks until submit_approval or cancel wakes us.
+                        approval_notify.notified().await;
+                        if is_task_cancelled(&ctx.active_tasks, &task_id) {
+                            return;
+                        }
+
+                        // Check post-approval state recorded by submit_approval.
+                        let Some((rec_after, _, _, _, _, _)) =
+                            snapshot_active_task(&ctx.active_tasks, &task_id)
+                        else {
+                            return;
+                        };
+                        if rec_after.state() == TaskState::Observing {
+                            let recorded_inv = ctx
+                                .storage
+                                .tasks
+                                .list_tool_invocations(&task_id)
+                                .await
+                                .ok()
+                                .and_then(|list| {
+                                    list.into_iter().rfind(|inv| inv.result.step_id == step.id)
+                                });
+                            let Some(real_inv) = recorded_inv else {
+                                let _ = transition_and_persist(
+                                    &ctx,
+                                    &task_id,
+                                    TaskState::Failed,
+                                    Some(step.id.clone()),
+                                    "missing persisted tool invocation record after approval",
+                                )
+                                .await;
+                                return;
+                            };
+                            if !verify_and_advance(
+                                &ctx,
+                                &task_id,
+                                &step.id,
+                                &real_inv.result,
+                                has_more_steps,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            break real_inv.result;
+                        } else if rec_after.state().is_terminal() {
+                            return;
+                        }
+                    }
+                    StepDispatchOutcome::RetryScheduled { result, .. } => {
+                        record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    StepDispatchOutcome::Failed(result) => {
+                        record_tool_invocation_and_broadcast(&ctx, &task_id, &result).await;
+                        return;
+                    }
+                    StepDispatchOutcome::Blocked { .. }
+                    | StepDispatchOutcome::Cancelled
+                    | StepDispatchOutcome::TimedOut => {
+                        return;
+                    }
+                }
+            };
+            executed_any_tool = true;
+            observation_notes.push(format!(
+                "Step {} ({}) -> {:?}: {}",
+                step.id,
+                step_result.tool_name,
+                step_result.status,
+                redact_secrets(&step_result.summary)
+            ));
         }
+
+        if !can_continue_reasoning {
+            return;
+        }
+        messages.push(InferenceMessage::text(
+            InferenceRole::User,
+            format!(
+                "Observed guest execution results:\n{}\nPropose the next bounded tool call or reply without tool calls if the objective is complete.",
+                observation_notes.join("\n")
+            ),
+        ));
     }
 }
 
@@ -1964,17 +2096,19 @@ fn is_task_cancelled(
         .unwrap_or(true)
 }
 
-fn snapshot_active_task(
-    active_tasks: &Arc<Mutex<BTreeMap<String, ActiveTaskEntry>>>,
-    task_id: &TaskId,
-) -> Option<(
+type TaskSnapshot = (
     TaskRecord,
     PolicyContext,
     Arc<VmGuestRuntimeBackend>,
     CancellationToken,
     Arc<Notify>,
     usize,
-)> {
+);
+
+fn snapshot_active_task(
+    active_tasks: &Arc<Mutex<BTreeMap<String, ActiveTaskEntry>>>,
+    task_id: &TaskId,
+) -> Option<TaskSnapshot> {
     let guard = active_tasks.lock().ok()?;
     let entry = guard.get(task_id.as_str())?;
     Some((
@@ -1994,7 +2128,7 @@ async fn transition_and_persist(
     step_id: Option<PlanStepId>,
     reason: &str,
 ) -> bool {
-    let (prev, new_state, plan, new_events) = {
+    let (prev, new_state, plan, new_events, new_audit_len) = {
         let Ok(mut guard) = ctx.active_tasks.lock() else {
             return false;
         };
@@ -2012,12 +2146,12 @@ async fn transition_and_persist(
         } else {
             Vec::new()
         };
-        entry.persisted_audit_count = all.len();
         (
             prev,
             entry.record.state(),
             entry.record.plan().cloned(),
             delta,
+            all.len(),
         )
     };
 
@@ -2029,6 +2163,12 @@ async fn transition_and_persist(
         .is_err()
     {
         return false;
+    }
+
+    if let Ok(mut guard) = ctx.active_tasks.lock()
+        && let Some(entry) = guard.get_mut(task_id.as_str())
+    {
+        entry.persisted_audit_count = new_audit_len;
     }
 
     let _ = ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
@@ -2076,13 +2216,41 @@ async fn attach_plan_and_persist(
     true
 }
 
+async fn persist_delta_transitions(
+    storage: &StorageBundle,
+    task_id: &TaskId,
+    plan: Option<&TaskPlan>,
+    delta: &[TaskAuditEvent],
+) -> Result<(), StorageError> {
+    let mut start = 0usize;
+    let mut attached_plan = plan;
+    for (idx, ev) in delta.iter().enumerate() {
+        if ev.kind == TaskAuditEventKind::StateTransition {
+            let chunk = &delta[start..=idx];
+            storage
+                .tasks
+                .update_task_state_and_audit(task_id, ev.state, attached_plan, chunk)
+                .await?;
+            attached_plan = None;
+            start = idx + 1;
+        }
+    }
+    if start < delta.len() {
+        storage
+            .audits
+            .append_events(task_id, &delta[start..])
+            .await?;
+    }
+    Ok(())
+}
+
 async fn sync_record_to_storage(
     ctx: &TaskRunnerContext,
     task_id: &TaskId,
     updated: TaskRecord,
     prev_len: usize,
 ) {
-    let (prev_state, new_state, plan, delta) = {
+    let (prev_state, new_state, plan, delta, new_audit_len) = {
         let Ok(mut guard) = ctx.active_tasks.lock() else {
             return;
         };
@@ -2090,24 +2258,29 @@ async fn sync_record_to_storage(
             return;
         };
         let prev = entry.record.state();
-        let all = updated.audit_log();
-        let delta = if prev_len <= all.len() {
-            all[prev_len..].to_vec()
-        } else {
-            Vec::new()
+        let (all_len, delta) = {
+            let all = updated.audit_log();
+            let d = if prev_len <= all.len() {
+                all[prev_len..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (all.len(), d)
         };
         let new_state = updated.state();
         let plan = updated.plan().cloned();
         entry.record = updated;
-        entry.persisted_audit_count = all.len();
-        (prev, new_state, plan, delta)
+        (prev, new_state, plan, delta, all_len)
     };
 
-    let _ = ctx
-        .storage
-        .tasks
-        .update_task_state_and_audit(task_id, new_state, plan.as_ref(), &delta)
-        .await;
+    if persist_delta_transitions(&ctx.storage, task_id, plan.as_ref(), &delta)
+        .await
+        .is_ok()
+        && let Ok(mut guard) = ctx.active_tasks.lock()
+        && let Some(entry) = guard.get_mut(task_id.as_str())
+    {
+        entry.persisted_audit_count = new_audit_len;
+    }
     if prev_state != new_state {
         let _ = ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
             task_id: task_id.clone(),
@@ -2129,7 +2302,7 @@ async fn verify_and_advance(
 ) -> bool {
     let observed_ok = result.status == ToolExecutionStatus::Succeeded;
     let summary = redact_secrets(&result.summary);
-    let (prev, new_state, plan, delta) = {
+    let (prev, new_state, plan, delta, new_audit_len) = {
         let Ok(mut guard) = ctx.active_tasks.lock() else {
             return false;
         };
@@ -2151,23 +2324,25 @@ async fn verify_and_advance(
         } else {
             Vec::new()
         };
-        entry.persisted_audit_count = all.len();
         (
             prev,
             entry.record.state(),
             entry.record.plan().cloned(),
             delta,
+            all.len(),
         )
     };
 
-    if ctx
-        .storage
-        .tasks
-        .update_task_state_and_audit(task_id, new_state, plan.as_ref(), &delta)
+    if persist_delta_transitions(&ctx.storage, task_id, plan.as_ref(), &delta)
         .await
         .is_err()
     {
         return false;
+    }
+    if let Ok(mut guard) = ctx.active_tasks.lock()
+        && let Some(entry) = guard.get_mut(task_id.as_str())
+    {
+        entry.persisted_audit_count = new_audit_len;
     }
     let _ = ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
         task_id: task_id.clone(),
@@ -2261,13 +2436,15 @@ async fn persist_screenshot_artifact(
 
 fn map_storage_err(err: StorageError) -> ApiError {
     match err {
-        StorageError::NotFound { resource, .. } => ApiError::NotFound { resource },
+        StorageError::NotFound { entity, .. } => ApiError::NotFound { resource: entity },
         StorageError::Conflict { message } => ApiError::Conflict { message },
         StorageError::InvalidData { message } => ApiError::InvalidRequest { message },
         StorageError::NotImplemented { feature } => ApiError::ServiceUnavailable {
             message: format!("storage backend unavailable: {feature}"),
         },
-        StorageError::Io { .. } | StorageError::Backend { .. } => ApiError::Internal,
+        StorageError::ForeignKeyViolation { .. }
+        | StorageError::Serialization { .. }
+        | StorageError::Backend { .. } => ApiError::Internal,
     }
 }
 
@@ -2585,7 +2762,7 @@ mod tests {
             .submit_approval(SubmitApprovalRequest {
                 task_id: created.task_id.clone(),
                 step_id,
-                decision: ApprovalDecision::Approved,
+                decision: rusted_types::ApprovalDecision::Approved,
                 reviewer_note: Some("approved copy-back".to_string()),
             })
             .await?;

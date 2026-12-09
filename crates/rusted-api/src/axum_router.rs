@@ -33,6 +33,8 @@ pub struct AppState {
     pub guard: Arc<ApiSecurityGuard>,
     /// Validated loopback-only bind configuration (`127.0.0.1` or `::1`).
     pub bind_config: LoopbackBindConfig,
+    /// Optional Control Room CSS stylesheet served at `/assets/control_room.css`.
+    pub control_room_css: &'static str,
 }
 
 impl AppState {
@@ -45,7 +47,15 @@ impl AppState {
             handler,
             guard,
             bind_config,
+            control_room_css: "body{margin:0;background:#0e1116;color:#e6edf3;font-family:system-ui,sans-serif;}",
         }
+    }
+
+    /// Overrides the stylesheet served at `/assets/control_room.css`.
+    #[must_use]
+    pub fn with_control_room_css(mut self, css: &'static str) -> Self {
+        self.control_room_css = css;
+        self
     }
 }
 
@@ -70,7 +80,6 @@ impl IntoResponse for ApiRejection {
 
 /// Builds the Axum [`Router`] with security middleware, body limits, UI shell routes,
 /// and all Control Room API + SSE routes.
-#[must_use]
 pub fn build_router(state: AppState) -> Router {
     let max_body_bytes = state.guard.max_body_bytes();
     let api_routes = Router::new()
@@ -111,6 +120,7 @@ pub fn build_router(state: AppState) -> Router {
     let ui_routes = Router::new()
         .route("/", get(control_room_shell_handler))
         .route("/health", get(control_room_shell_handler))
+        .route("/assets/control_room.css", get(control_room_css_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             host_only_middleware,
@@ -141,6 +151,7 @@ async fn control_room_shell_handler() -> Response {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>RUSTED AI — Control Room</title>
+  <link rel="stylesheet" href="/assets/control_room.css" />
 </head>
 <body>
   <div id="rusted-control-room" role="application" aria-label="RUSTED AI Control Room"></div>
@@ -157,6 +168,18 @@ async fn control_room_shell_handler() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         html,
+    )
+        .into_response()
+}
+
+async fn control_room_css_handler(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        state.control_room_css,
     )
         .into_response()
 }
@@ -573,7 +596,7 @@ mod tests {
                     step_id: req.step_id,
                     tool_name: "guest_shell".to_string(),
                     arguments: BTreeMap::new(),
-                    risk_tier: RiskTier::R2ExternalSideEffect,
+                    risk_tier: RiskTier::High,
                     capabilities: BTreeSet::from([Capability::GuestShell]),
                     reason: "requires approval".to_string(),
                     expires_at_epoch_secs: 1_700_000_300,
@@ -690,7 +713,7 @@ mod tests {
         let wildcard_origin = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/health")
-            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
             .header(header::ORIGIN, "*")
             .header(
                 header::AUTHORIZATION,
@@ -703,8 +726,8 @@ mod tests {
         let missing_csrf = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/tasks")
-            .header(header::HOST, "127.0.0.1:8787")
-            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
             .header(
                 header::AUTHORIZATION,
                 format!("Bearer {TEST_SESSION_TOKEN}"),
@@ -717,7 +740,7 @@ mod tests {
         let bad_bearer = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/health")
-            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
             .header(header::AUTHORIZATION, "Bearer wrong-token-0123456789")
             .body(Body::empty())?;
         let resp = app.clone().oneshot(bad_bearer).await?;
@@ -726,8 +749,8 @@ mod tests {
         let oversized = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/tasks")
-            .header(header::HOST, "127.0.0.1:8787")
-            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
             .header("x-csrf-token", TEST_CSRF_TOKEN)
             .header(
                 header::AUTHORIZATION,
@@ -750,8 +773,8 @@ mod tests {
         let submit_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/tasks")
-            .header(header::HOST, "127.0.0.1:8787")
-            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
             .header("x-csrf-token", TEST_CSRF_TOKEN)
             .header(
                 header::AUTHORIZATION,
@@ -771,8 +794,8 @@ mod tests {
         let approve_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/tasks/task-axum-1/approvals")
-            .header(header::HOST, "127.0.0.1:8787")
-            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
             .header("x-csrf-token", TEST_CSRF_TOKEN)
             .header(
                 header::AUTHORIZATION,
@@ -786,8 +809,8 @@ mod tests {
         let cancel_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/tasks/task-axum-1/cancel")
-            .header(header::HOST, "127.0.0.1:8787")
-            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
             .header("x-csrf-token", TEST_CSRF_TOKEN)
             .header(
                 header::AUTHORIZATION,
@@ -800,7 +823,7 @@ mod tests {
         let artifact_req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/tasks/task-axum-1/artifacts/art-1")
-            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
             .header(
                 header::AUTHORIZATION,
                 format!("Bearer {TEST_SESSION_TOKEN}"),
@@ -815,7 +838,7 @@ mod tests {
         let sse_req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/events")
-            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::HOST, "127.0.0.1:8484")
             .header(
                 header::AUTHORIZATION,
                 format!("Bearer {TEST_SESSION_TOKEN}"),

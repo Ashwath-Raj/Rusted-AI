@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Default port for the local Control Room server.
-pub const DEFAULT_CONTROL_ROOM_PORT: u16 = 8787;
+pub const DEFAULT_CONTROL_ROOM_PORT: u16 = 8484;
 
 /// Default maximum request body size in bytes (1 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -36,7 +36,7 @@ impl LoopbackBindConfig {
         Ok(Self { addr })
     }
 
-    /// Parses and validates a `host:port` bind string (for example `127.0.0.1:8787` or `[::1]:8787`).
+    /// Parses and validates a `host:port` bind string (for example `127.0.0.1:8484` or `[::1]:8484`).
     pub fn parse(raw: &str) -> Result<Self, ApiError> {
         let trimmed = raw.trim();
         let addr: SocketAddr = trimmed.parse().map_err(|_| ApiError::InvalidBindAddress {
@@ -45,7 +45,7 @@ impl LoopbackBindConfig {
         Self::new(addr)
     }
 
-    /// Returns the default `127.0.0.1:8787` loopback configuration.
+    /// Returns the default `127.0.0.1:8484` loopback configuration.
     #[must_use]
     pub const fn default_local() -> Self {
         Self {

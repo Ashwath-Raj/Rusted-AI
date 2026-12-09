@@ -49,7 +49,7 @@ pub fn ControlRoomApp(
     let api_error = RwSignal::new(Option::<String>::None);
     let approval_state = RwSignal::new(ApprovalPanelState::default());
 
-    let client = ControlRoomApiClient::new(ApiClientConfig::default());
+    let client = StoredValue::new(ControlRoomApiClient::new(ApiClientConfig::default()));
 
     view! {
         <div class="cr-root" data-theme=move || theme.get().as_attr()>
@@ -151,7 +151,7 @@ pub fn ControlRoomApp(
                                 <TaskDetailPanel
                                     detail=detail
                                     approval_state=approval_state
-                                    client=client.clone()
+                                    client=client.get_value()
                                     session_creds=session_creds
                                 />
                             })}
@@ -164,7 +164,7 @@ pub fn ControlRoomApp(
                                         <TaskDetailPanel
                                             detail=detail
                                             approval_state=approval_state
-                                            client=client.clone()
+                                            client=client.get_value()
                                             session_creds=session_creds
                                         />
                                     }.into_any(),
@@ -186,6 +186,7 @@ pub fn ControlRoomApp(
                                                 .get()
                                                 .and_then(|c| {
                                                     client
+                                                        .get_value()
                                                         .artifact_request(&c, &art.task_id, &art.artifact_id)
                                                         .ok()
                                                 })

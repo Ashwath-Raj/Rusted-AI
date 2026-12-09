@@ -193,7 +193,7 @@ mod tests {
             Box::pin(async move {
                 Ok(GuestWriteReceipt {
                     bytes_written: len,
-                    created_parents,
+                    created_parents: create_parents,
                 })
             })
         }
@@ -320,20 +320,28 @@ mod tests {
         );
         let call = authorize_direct(&ctx, &bad_coords)?;
         let err = GuestToolRequest::from_authorized_call(&call);
-        assert!(matches!(err, Err(ToolError::Validation { .. })));
+        assert!(matches!(
+            err,
+            Err(ToolError::InvalidSchema { .. } | ToolError::Validation { .. })
+        ));
 
         let bad_url = make_proposal(
             "guest_network_request",
             vec![("url", json!("http://example.com"))],
         );
-        let mut net_ctx = PolicyContext::default();
-        net_ctx.network_egress_enabled = true;
+        let mut net_ctx = PolicyContext {
+            network_egress_enabled: true,
+            ..PolicyContext::default()
+        };
         net_ctx
             .granted_capabilities
             .insert(Capability::GuestNetworkEgress);
         let call = authorize_direct(&net_ctx, &bad_url)?;
         let err = GuestToolRequest::from_authorized_call(&call);
-        assert!(matches!(err, Err(ToolError::Validation { .. })));
+        assert!(matches!(
+            err,
+            Err(ToolError::InvalidSchema { .. } | ToolError::Validation { .. })
+        ));
         Ok(())
     }
 
@@ -532,8 +540,10 @@ mod tests {
         let executor = GuestToolExecutor::new(backend);
         let step_id = PlanStepId::new("step-policy")?;
 
-        let mut net_ctx = PolicyContext::default();
-        net_ctx.network_egress_enabled = true;
+        let mut net_ctx = PolicyContext {
+            network_egress_enabled: true,
+            ..PolicyContext::default()
+        };
         net_ctx
             .granted_capabilities
             .insert(Capability::GuestNetworkEgress);
@@ -702,7 +712,7 @@ mod tests {
             Box::pin(async move {
                 Ok(GuestWriteReceipt {
                     bytes_written: len,
-                    created_parents,
+                    created_parents: create_parents,
                 })
             })
         }

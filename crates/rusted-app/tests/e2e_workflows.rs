@@ -14,17 +14,17 @@
 
 use rusted_agent::{StepDispatchOutcome, TaskRecord, ToolDispatcher};
 use rusted_api::{ControlRoomService, SubmitTaskRequest};
-use rusted_app::AppConfig;
+use rusted_app::config::AppConfig;
 use rusted_app::orchestrator::{ComposedTaskService, StorageBundle, UnavailableGuestRuntimeClient};
-use rusted_inference::MockInferenceEngine;
+use rusted_inference::{InferenceEngineConfig, MockInferenceEngine};
 use rusted_policy::{AuthorizedToolCall, PolicyContext, PolicyDecision, PolicyEngine};
-use rusted_storage::TaskRepository;
 use rusted_types::{
-    ApprovalDecision, CONTRACT_SCHEMA_VERSION, Capability, ErrorCategory, PlanStep, PlanStepId,
-    TaskId, TaskPlan, TaskState, ToolExecutionResult, ToolExecutionStatus, ToolProposal,
+    ApprovalDecision, CONTRACT_SCHEMA_VERSION, Capability, ErrorCategory, InferenceBackendKind,
+    PlanStep, PlanStepId, TaskId, TaskPlan, TaskState, ToolExecutionResult, ToolExecutionStatus,
+    ToolProposal,
 };
 use rusted_workspace::{
-    CanonicalHostDir, ContentHash, StagingLimits, WorkspaceAccessMode, WorkspaceBroker,
+    CanonicalHostDir, ContentHash, GrantId, StagingLimits, WorkspaceAccessMode, WorkspaceBroker,
     WorkspaceGrant,
 };
 use serde_json::json;
@@ -193,22 +193,25 @@ fn e2e_02_to_06_workspace_diff_reject_and_approved_copy_back()
 
     let task_id = TaskId::new("e2e-ws-1")?;
     let step_id = PlanStepId::new("step-copy")?;
-    let grant = WorkspaceGrant::new(
-        "e2e-grant",
-        task_id.clone(),
-        CanonicalHostDir::new(&host_dir)?,
-        WorkspaceAccessMode::ReadWriteStaged,
-        StagingLimits::default(),
-    )?;
-    let broker = WorkspaceBroker::new();
-    let staged = broker.create_staging_snapshot(&grant, &staging_dir)?;
+    let grant = WorkspaceGrant {
+        grant_id: GrantId::new("e2e-grant")?,
+        task_id: task_id.clone(),
+        canonical_host_root: CanonicalHostDir::new(&host_dir)?,
+        mode: WorkspaceAccessMode::ReadWriteStaged,
+        include_globs: Vec::new(),
+        exclude_globs: Vec::new(),
+        limits: StagingLimits::default(),
+    };
+    let broker = WorkspaceBroker::new(&staging_dir, &backup_dir);
+    let staged = broker.create_staging_snapshot(&grant)?;
 
     // Guest modifies notes.txt and creates output.txt in return_dir.
     std::fs::write(return_dir.join("notes.txt"), b"updated by guest\n")?;
     std::fs::write(return_dir.join("output.txt"), b"new artifact\n")?;
 
-    let prepared = broker.prepare_copy_back(&grant, &staged.manifest, &return_dir)?;
-    assert!(!prepared.diff.is_empty());
+    let proposal_cb = broker.prepare_copy_back(&grant, &staged.base_manifest, &return_dir)?;
+    assert!(!proposal_cb.diff.added.is_empty());
+    assert!(!proposal_cb.diff.modified.is_empty());
 
     // Workflow 5: Rejected copy-back leaves host unchanged.
     let mut ctx = PolicyContext::with_standard_guest_capabilities();
@@ -219,7 +222,7 @@ fn e2e_02_to_06_workspace_diff_reject_and_approved_copy_back()
     let PolicyDecision::RequiresApproval {
         request,
         classification,
-    } = PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &prop, 100)
+    } = PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &prop, 100, "apr-e2e-copy")
     else {
         return Err("expected RequiresApproval for copy-back".into());
     };
@@ -227,11 +230,11 @@ fn e2e_02_to_06_workspace_diff_reject_and_approved_copy_back()
     assert!(
         PolicyEngine::apply_approval(
             &request,
+            &task_id,
+            &step_id,
             classification.clone(),
             prop.clone(),
             ApprovalDecision::Rejected,
-            &task_id,
-            &step_id,
             105,
             &mut consumed,
         )
@@ -242,20 +245,25 @@ fn e2e_02_to_06_workspace_diff_reject_and_approved_copy_back()
     // Workflow 6: Approved copy-back updates host and matches expected SHA-256.
     let authorized = PolicyEngine::apply_approval(
         &request,
+        &task_id,
+        &step_id,
         classification,
         prop,
         ApprovalDecision::Approved,
-        &task_id,
-        &step_id,
         106,
         &mut consumed,
     )?;
-    let _receipt = broker.apply_copy_back(&grant, &prepared, &authorized, &backup_dir)?;
+    let _receipt = broker.apply_copy_back(
+        &grant,
+        &proposal_cb.suggested_plan,
+        &return_dir,
+        &authorized,
+    )?;
     let host_bytes = std::fs::read(host_dir.join("notes.txt"))?;
     assert_eq!(host_bytes, b"updated by guest\n");
     assert_eq!(
-        ContentHash::sha256_bytes(&host_bytes),
-        ContentHash::sha256_bytes(b"updated by guest\n")
+        ContentHash::from_bytes(&host_bytes),
+        ContentHash::from_bytes(b"updated by guest\n")
     );
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
@@ -266,7 +274,15 @@ fn e2e_02_to_06_workspace_diff_reject_and_approved_copy_back()
 async fn e2e_09_cancel_active_task_persists_cancelled_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::default();
-    let inference = Arc::new(MockInferenceEngine::new());
+    let inference = Arc::new(MockInferenceEngine::new(
+        InferenceEngineConfig::with_defaults(
+            std::path::PathBuf::from("models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf"),
+            std::path::PathBuf::from("models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf"),
+            std::path::PathBuf::from("models/gemma4-e2b/metadata"),
+            InferenceBackendKind::Cpu,
+        ),
+        "ok",
+    ));
     let guest_client = Arc::new(UnavailableGuestRuntimeClient::new(false));
     let storage = StorageBundle::in_memory();
     let service =

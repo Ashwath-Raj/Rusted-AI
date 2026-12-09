@@ -6,6 +6,7 @@
 //! so [`SqliteTaskStore`] currently exposes the configuration, embedded migration SQL,
 //! and connection boundary returning [`StorageError::NotImplemented`].
 
+#[cfg(not(feature = "sqlite-sqlx"))]
 use crate::error::StorageError;
 use std::path::PathBuf;
 

@@ -214,7 +214,7 @@ impl AuthorizedToolCall {
 }
 
 /// Outcome of deterministic policy evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PolicyDecision {
     /// Action is authorized for execution without further confirmation.
     Authorized(AuthorizedToolCall),

@@ -17,9 +17,10 @@ pub use inference::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 pub use task::{
-    ApprovalDecision, ApprovalRecord, ApprovalRequest, Capability, MAX_PLAN_STEPS, MAX_STEP_ID_LEN,
-    MAX_STEP_RETRIES, PlanStep, PlanStepId, RiskTier, TaskAuditEvent, TaskAuditEventKind, TaskPlan,
-    TaskState, ToolExecutionResult, ToolExecutionStatus,
+    ApprovalDecision, ApprovalRecord, ApprovalRequest, Capability, DEFAULT_APPROVAL_TTL_SECS,
+    MAX_PLAN_STEPS, MAX_STEP_ID_LEN, MAX_STEP_RETRIES, PlanStep, PlanStepId, RiskTier,
+    TaskAuditEvent, TaskAuditEventKind, TaskPlan, TaskState, ToolExecutionResult,
+    ToolExecutionStatus,
 };
 use thiserror::Error;
 

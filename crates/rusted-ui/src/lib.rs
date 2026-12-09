@@ -281,7 +281,7 @@ mod tests {
         let art = client.artifact_request(&creds, &tid, "shot-1")?;
         assert_eq!(
             art.url,
-            "http://127.0.0.1:8787/api/v1/tasks/task-ui-1/artifacts/shot-1"
+            "http://127.0.0.1:8484/api/v1/tasks/task-ui-1/artifacts/shot-1"
         );
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
         assert!(CONTROL_ROOM_CSS.contains(":focus-visible"));

@@ -114,7 +114,7 @@ impl ApiClientConfig {
 impl Default for ApiClientConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:8787".to_string(),
+            base_url: "http://127.0.0.1:8484".to_string(),
         }
     }
 }

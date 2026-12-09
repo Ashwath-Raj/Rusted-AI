@@ -6,13 +6,21 @@
 
 use rusted_vm::{
     GuestChannelEnvelope, GuestChannelResponse, GuestChannelResult, GuestExecResponse,
-    GuestManagementOp, MAX_ENVELOPE_BYTES,
+    GuestManagementOp, GuiAction, MAX_ENVELOPE_BYTES, MAX_SYNC_FILES, MAX_SYNC_TOTAL_BYTES,
+    WorkspaceTransferFile, sha256_hex,
 };
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const DEFAULT_WORKSPACE_ROOT: &str = "/home/rusted/workspace";
+const MAX_EXEC_DURATION: Duration = Duration::from_secs(60);
+const DISALLOWED_PROGRAMS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "cmd", "eval", "exec", "su",
+    "sudo", "doas", "pkexec", "chroot", "nsenter", "env", "python", "python3", "node", "perl",
+    "ruby",
+];
 
 fn workspace_root() -> PathBuf {
     std::env::var_os("RUSTED_GUEST_WORKSPACE_ROOT")
@@ -35,7 +43,14 @@ fn resolve_confined_path(root: &Path, raw_path: &str) -> Result<PathBuf, String>
     let mut out = root.to_path_buf();
     for comp in rel.components() {
         match comp {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                out.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&out)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err("symlink traversal is forbidden inside guest workspace".to_string());
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err("guest path traversal is forbidden".to_string());
@@ -45,18 +60,147 @@ fn resolve_confined_path(root: &Path, raw_path: &str) -> Result<PathBuf, String>
     Ok(out)
 }
 
+fn validate_exec_program(program: &str) -> Result<(), String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty()
+        || trimmed != program
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err("invalid guest program name".to_string());
+    }
+    if DISALLOWED_PROGRAMS.contains(&trimmed) {
+        return Err(format!("disallowed guest program: {trimmed}"));
+    }
+    Ok(())
+}
+
+fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
+    let raw = args
+        .first()
+        .ok_or_else(|| "rusted-gui-input requires serialized GuiAction".to_string())?;
+    let action: GuiAction =
+        serde_json::from_str(raw).map_err(|err| format!("invalid GuiAction payload: {err}"))?;
+    let xdotool_args: Vec<String> = match action {
+        GuiAction::Move { x, y } => {
+            vec!["mousemove".into(), x.to_string(), y.to_string()]
+        }
+        GuiAction::Click { x, y, button } => {
+            let btn = match button {
+                rusted_vm::MouseButton::Left => "1",
+                rusted_vm::MouseButton::Middle => "2",
+                rusted_vm::MouseButton::Right => "3",
+            };
+            vec![
+                "mousemove".into(),
+                x.to_string(),
+                y.to_string(),
+                "click".into(),
+                btn.into(),
+            ]
+        }
+        GuiAction::TypeText { text } => vec!["type".into(), "--delay".into(), "12".into(), text],
+        GuiAction::KeyPress { key } => vec!["key".into(), key],
+        GuiAction::Scroll { dx: _, dy } => {
+            let btn = if dy >= 0 { "5" } else { "4" };
+            let count = dy.unsigned_abs().clamp(1, 20);
+            vec![
+                "click".into(),
+                "--repeat".into(),
+                count.to_string(),
+                btn.into(),
+            ]
+        }
+    };
+    let status = Command::new("xdotool")
+        .args(&xdotool_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .map_err(|err| format!("failed invoking xdotool: {err}"))?;
+    Ok(GuestChannelResult::Exec(GuestExecResponse {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+    }))
+}
+
+fn read_bounded_stream<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes.saturating_add(1)) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed reading guest child output: {err}"))?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
+
+fn collect_guest_files(
+    sync_root: &Path,
+    current: &Path,
+    out: &mut Vec<WorkspaceTransferFile>,
+    total_bytes: &mut usize,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(current)
+        .map_err(|err| format!("failed reading guest sync directory: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed reading guest sync entry: {err}"))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed stating guest sync entry: {err}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks are forbidden in guest workspace sync".to_string());
+        }
+        if meta.file_type().is_dir() {
+            collect_guest_files(sync_root, &path, out, total_bytes)?;
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            return Err("non-regular files are forbidden in guest workspace sync".to_string());
+        }
+        if out.len() >= MAX_SYNC_FILES {
+            return Err(format!(
+                "guest workspace sync exceeds {MAX_SYNC_FILES} files"
+            ));
+        }
+        let rel = path
+            .strip_prefix(sync_root)
+            .map_err(|_| "guest sync path escaped sync root".to_string())?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let contents =
+            std::fs::read(&path).map_err(|err| format!("failed reading guest sync file: {err}"))?;
+        *total_bytes = total_bytes
+            .checked_add(contents.len())
+            .filter(|&sum| sum <= MAX_SYNC_TOTAL_BYTES)
+            .ok_or_else(|| format!("guest workspace sync exceeds {MAX_SYNC_TOTAL_BYTES} bytes"))?;
+        let digest = sha256_hex(&contents);
+        out.push(WorkspaceTransferFile {
+            relative_path: rel_str,
+            contents,
+            sha256_hex: digest,
+        });
+    }
+    Ok(())
+}
+
 fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelResult, String> {
     match op {
         GuestManagementOp::Exec(req) => {
-            if req.program.trim().is_empty()
-                || req.program.contains('\0')
-                || req.program.contains('/')
-            {
-                // Allow bare program names or explicit guest-scoped paths; reject NUL.
-                if req.program.contains('\0') || req.program.trim().is_empty() {
-                    return Err("invalid guest program name".to_string());
-                }
+            if req.program == "rusted-gui-input" {
+                return handle_gui_input(&req.args);
             }
+            validate_exec_program(&req.program)?;
             let mut cmd = Command::new(&req.program);
             cmd.args(&req.args)
                 .stdin(Stdio::null())
@@ -68,26 +212,38 @@ fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelRe
             } else {
                 cmd.current_dir(root);
             }
-            let output = cmd
-                .output()
-                .map_err(|err| format!("failed executing guest program: {err}"))?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("failed spawning guest program: {err}"))?;
             let max_bytes = req.max_output_bytes.max(1);
-            let mut truncated = false;
-            let mut stdout_bytes = output.stdout;
-            if stdout_bytes.len() > max_bytes {
-                stdout_bytes.truncate(max_bytes);
-                truncated = true;
-            }
-            let mut stderr_bytes = output.stderr;
-            if stderr_bytes.len() > max_bytes {
-                stderr_bytes.truncate(max_bytes);
-                truncated = true;
-            }
+            let deadline = Instant::now() + MAX_EXEC_DURATION;
+            let status = loop {
+                if let Some(exit_status) = child
+                    .try_wait()
+                    .map_err(|err| format!("failed polling guest program: {err}"))?
+                {
+                    break exit_status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("guest program exceeded execution timeout".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let (stdout_bytes, out_trunc) = match child.stdout.take() {
+                Some(stdout) => read_bounded_stream(stdout, max_bytes)?,
+                None => (Vec::new(), false),
+            };
+            let (stderr_bytes, err_trunc) = match child.stderr.take() {
+                Some(stderr) => read_bounded_stream(stderr, max_bytes)?,
+                None => (Vec::new(), false),
+            };
             Ok(GuestChannelResult::Exec(GuestExecResponse {
-                exit_code: output.status.code().unwrap_or(-1),
+                exit_code: status.code().unwrap_or(-1),
                 stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                truncated,
+                truncated: out_trunc || err_trunc,
             }))
         }
         GuestManagementOp::ReadFile {
@@ -150,11 +306,71 @@ fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelRe
             // Baseline guest agent denies outbound network requests unless explicitly provisioned.
             Err("guest outbound network requests are disabled in baseline guest agent".to_string())
         }
-        GuestManagementOp::SyncWorkspace { guest_path, .. } => {
-            let path = resolve_confined_path(root, &guest_path)?;
-            std::fs::create_dir_all(&path)
-                .map_err(|err| format!("failed preparing guest sync dir: {err}"))?;
-            Ok(GuestChannelResult::SyncAck { file_count: 0 })
+        GuestManagementOp::SyncWorkspace {
+            direction,
+            guest_path,
+            files,
+        } => {
+            let sync_root = resolve_confined_path(root, &guest_path)?;
+            match direction.as_str() {
+                "to_guest" => {
+                    if files.len() > MAX_SYNC_FILES {
+                        return Err(format!("workspace sync exceeds {MAX_SYNC_FILES} files"));
+                    }
+                    std::fs::create_dir_all(&sync_root)
+                        .map_err(|err| format!("failed preparing guest sync dir: {err}"))?;
+                    let mut total_bytes: usize = 0;
+                    for file in &files {
+                        total_bytes = total_bytes
+                            .checked_add(file.contents.len())
+                            .filter(|&sum| sum <= MAX_SYNC_TOTAL_BYTES)
+                            .ok_or_else(|| {
+                                format!("workspace sync exceeds {MAX_SYNC_TOTAL_BYTES} bytes")
+                            })?;
+                        if sha256_hex(&file.contents) != file.sha256_hex {
+                            return Err(format!(
+                                "SHA-256 mismatch for incoming workspace file {}",
+                                file.relative_path
+                            ));
+                        }
+                        let target = resolve_confined_path(&sync_root, &file.relative_path)?;
+                        if let Some(parent) = target.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|err| format!("failed creating parent dir: {err}"))?;
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&target)
+                            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+                        {
+                            return Err(
+                                "refusing to overwrite symlink or non-regular file".to_string()
+                            );
+                        }
+                        std::fs::write(&target, &file.contents)
+                            .map_err(|err| format!("failed writing guest sync file: {err}"))?;
+                    }
+                    Ok(GuestChannelResult::SyncAck {
+                        file_count: files.len(),
+                        files: Vec::new(),
+                    })
+                }
+                "from_guest" => {
+                    if !sync_root.exists() {
+                        return Ok(GuestChannelResult::SyncAck {
+                            file_count: 0,
+                            files: Vec::new(),
+                        });
+                    }
+                    let mut out = Vec::new();
+                    let mut total_bytes: usize = 0;
+                    collect_guest_files(&sync_root, &sync_root, &mut out, &mut total_bytes)?;
+                    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+                    Ok(GuestChannelResult::SyncAck {
+                        file_count: out.len(),
+                        files: out,
+                    })
+                }
+                other => Err(format!("unsupported workspace sync direction: {other}")),
+            }
         }
     }
 }

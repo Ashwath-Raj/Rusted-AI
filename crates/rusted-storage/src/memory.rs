@@ -48,8 +48,8 @@ fn validate_events_batch(
     existing: &[TaskAuditEvent],
     incoming: &[TaskAuditEvent],
 ) -> Result<(), StorageError> {
-    let mut expected_seq = existing.last().map_or(1, |e| e.sequence + 1);
-    for event in incoming {
+    let start_seq = existing.last().map_or(1, |e| e.sequence + 1);
+    for (expected_seq, event) in (start_seq..).zip(incoming.iter()) {
         if &event.task_id != task_id {
             return Err(StorageError::InvalidData {
                 message: format!(
@@ -67,7 +67,6 @@ fn validate_events_batch(
                 ),
             });
         }
-        expected_seq += 1;
     }
     Ok(())
 }
@@ -162,7 +161,16 @@ impl TaskRepository for InMemoryTaskStore {
                 id: task_id.to_string(),
             })?;
 
-            current_task.state.transition_to(new_state)?;
+            if current_task.state != new_state {
+                current_task.state.transition_to(new_state)?;
+            } else if current_task.state.is_terminal() {
+                return Err(StorageError::InvalidData {
+                    message: format!(
+                        "cannot modify terminal task in state '{}'",
+                        current_task.state
+                    ),
+                });
+            }
 
             let existing_events = guard
                 .audit_events

@@ -27,7 +27,8 @@ pub use qmp::{QmpEvent, QmpTimestamp};
 pub use rusted_types::ScaffoldDescriptor;
 pub use ssh_transport::{
     GuestChannelEnvelope, GuestChannelResponse, GuestChannelResult, GuestManagementOp,
-    MAX_ENVELOPE_BYTES, QemuGuestRuntimeClient, SshGuestTransport, SshManagementConfig,
+    MAX_ENVELOPE_BYTES, MAX_SYNC_FILES, MAX_SYNC_TOTAL_BYTES, QemuGuestRuntimeClient,
+    SshGuestTransport, SshManagementConfig, WorkspaceTransferFile, sha256_hex,
 };
 pub use supervisor::{QemuGuestStatus, ShutdownOutcome, VmRuntimeInfo, VmStatus, VmSupervisor};
 

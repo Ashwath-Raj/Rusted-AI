@@ -51,11 +51,30 @@ async fn main() -> anyhow::Result<()> {
     info!(
         subsystems = runtime.scaffold_inventory().len(),
         bind_addr = %runtime.api_handler().bind_config().socket_addr(),
-        "RUSTED AI runtime ready; awaiting shutdown signal (Ctrl-C)"
+        "RUSTED AI runtime ready; serving Control Room on loopback"
     );
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed waiting for shutdown signal")?;
+
+    #[cfg(feature = "axum-server")]
+    {
+        tokio::select! {
+            server_res = runtime.serve_control_room() => {
+                if let Err(err) = server_res {
+                    let _ = runtime.shutdown().await;
+                    return Err(err);
+                }
+            }
+            sig_res = tokio::signal::ctrl_c() => {
+                sig_res.context("failed waiting for shutdown signal")?;
+            }
+        }
+    }
+    #[cfg(not(feature = "axum-server"))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed waiting for shutdown signal")?;
+    }
+
     info!("shutdown signal received; draining active tasks");
     runtime.shutdown().await?;
     info!("shutdown complete; exiting cleanly");

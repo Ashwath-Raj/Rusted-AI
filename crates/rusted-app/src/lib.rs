@@ -15,11 +15,12 @@ use rusted_api::{
 use rusted_inference::{InferenceEngine, InferenceEngineConfig, MistralRsEngine};
 use rusted_types::ScaffoldDescriptor;
 use rusted_vm::GuestRuntimeClient;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::info;
+use std::time::Duration;
+use tracing::{info, warn};
 
 /// Runtime handle produced by [`startup`], holding immutable validated configuration
 /// and wired subsystem adapters.
@@ -111,9 +112,8 @@ impl ApplicationRuntime {
         let base = startup(config_path)?;
         let config = base.config().clone();
         let inference = base.inference();
-        let guest_client: Arc<dyn GuestRuntimeClient> = Arc::new(
-            UnavailableGuestRuntimeClient::new(config.vm.network_egress_enabled),
-        );
+        let (guest_client, vm_ready): (Arc<dyn GuestRuntimeClient>, bool) =
+            Self::build_guest_client(&config)?;
         #[cfg(feature = "sqlite-sqlx")]
         let storage = {
             if let Some(parent) = config.storage.database_path.parent()
@@ -134,13 +134,97 @@ impl ApplicationRuntime {
         };
         #[cfg(not(feature = "sqlite-sqlx"))]
         let storage = StorageBundle::in_memory();
-        Self::start_with_deps(config, inference, guest_client, storage, false).await
+        Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await
+    }
+
+    fn build_guest_client(
+        config: &AppConfig,
+    ) -> anyhow::Result<(Arc<dyn GuestRuntimeClient>, bool)> {
+        let ssh_key = config.vm.runtime_dir.join("id_ed25519");
+        let known_hosts = config.vm.runtime_dir.join("known_hosts");
+        if config.vm.guest_image_path.exists() && ssh_key.exists() && known_hosts.exists() {
+            let ssh_cfg = rusted_vm::SshManagementConfig {
+                ssh_binary: std::path::PathBuf::from("/usr/bin/ssh"),
+                management_host: "127.0.0.1".to_string(),
+                management_port: 2222,
+                guest_user: "rusted".to_string(),
+                private_key_path: ssh_key,
+                known_hosts_path: known_hosts,
+                guest_agent_command: "rusted-guest-agent".to_string(),
+                connect_timeout_secs: 10,
+            };
+            let transport = rusted_vm::SshGuestTransport::new(ssh_cfg)
+                .map_err(|err| anyhow::anyhow!("invalid SSH guest transport config: {err}"))?;
+            let qmp_path = if config.vm.qmp_socket_path.is_absolute() {
+                config.vm.qmp_socket_path.clone()
+            } else {
+                std::env::current_dir()?.join(&config.vm.qmp_socket_path)
+            };
+            let vm_cfg = rusted_vm::VmConfig {
+                vm_id: config.vm.vm_id.clone(),
+                qemu_binary: config.vm.qemu_binary.clone(),
+                enable_kvm: Path::new("/dev/kvm").exists(),
+                machine_type: "q35".to_string(),
+                cpu_model: "host".to_string(),
+                resources: rusted_vm::VmResourceLimits {
+                    memory_mib: config.vm.memory_mb,
+                    vcpus: config.vm.vcpus,
+                },
+                disk: rusted_vm::VmDiskConfig {
+                    base_image: config.vm.guest_image_path.clone(),
+                    overlay_image: config.vm.overlay_image_path.clone(),
+                    interface: rusted_vm::DiskInterface::default(),
+                    snapshot_mode: config.vm.snapshot_mode,
+                },
+                qmp: rusted_vm::QmpSocketConfig::new(qmp_path),
+                network: rusted_vm::VmNetworkConfig {
+                    egress_policy: if config.vm.network_egress_enabled {
+                        rusted_vm::GuestEgressPolicy::Approved
+                    } else {
+                        rusted_vm::GuestEgressPolicy::Denied
+                    },
+                    ..rusted_vm::VmNetworkConfig::default()
+                },
+                runtime_dir: config.vm.runtime_dir.clone(),
+                display: rusted_vm::VmDisplayConfig::default(),
+                timeouts: rusted_vm::VmTimeouts {
+                    startup_timeout: Duration::from_secs(config.vm.startup_timeout_secs),
+                    qmp_command_timeout: Duration::from_secs(10),
+                    graceful_shutdown_timeout: Duration::from_secs(config.vm.shutdown_timeout_secs),
+                    force_kill_timeout: Duration::from_secs(5),
+                },
+            };
+            let supervisor = Arc::new(tokio::sync::Mutex::new(
+                rusted_vm::VmSupervisor::new(vm_cfg)
+                    .map_err(|err| anyhow::anyhow!("invalid VM supervisor config: {err}"))?,
+            ));
+            let client = rusted_vm::QemuGuestRuntimeClient::new(
+                supervisor,
+                Arc::new(transport),
+                config.vm.runtime_dir.join("screendumps"),
+            );
+            return Ok((Arc::new(client), true));
+        }
+
+        warn!(
+            guest_image = %config.vm.guest_image_path.display(),
+            ssh_key = %ssh_key.display(),
+            known_hosts = %known_hosts.display(),
+            "QEMU/SSH guest runtime assets not provisioned; starting with UnavailableGuestRuntimeClient (vm_ready = false)"
+        );
+        Ok((
+            Arc::new(UnavailableGuestRuntimeClient::new(
+                config.vm.network_egress_enabled,
+            )),
+            false,
+        ))
     }
 
     /// Serves the loopback-only Control Room Axum HTTP/SSE server until shutdown.
     #[cfg(feature = "axum-server")]
     pub async fn serve_control_room(&self) -> anyhow::Result<()> {
-        let state = rusted_api::AppState::new(Arc::clone(&self.api_handler));
+        let state = rusted_api::AppState::new(Arc::clone(&self.api_handler))
+            .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS);
         rusted_api::serve_control_room(state)
             .await
             .map_err(|err| anyhow::anyhow!("control room server failed: {err}"))
@@ -172,14 +256,11 @@ impl ApplicationRuntime {
         let bind_addr = SocketAddr::new(config.control_room.bind_addr, config.control_room.port);
         let bind_config = LoopbackBindConfig::new(bind_addr)
             .map_err(|err| anyhow::anyhow!("invalid loopback bind config: {err}"))?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let session_token = SessionToken::new(format!("rusted-sess-{pid}-{nonce:016x}"))
+        let session_hex = generate_csprng_hex(24)?;
+        let csrf_hex = generate_csprng_hex(24)?;
+        let session_token = SessionToken::new(format!("rusted-sess-{session_hex}"))
             .map_err(|err| anyhow::anyhow!("failed creating session token: {err}"))?;
-        let csrf_token = CsrfToken::new(format!("rusted-csrf-{pid}-{nonce:016x}"))
+        let csrf_token = CsrfToken::new(format!("rusted-csrf-{csrf_hex}"))
             .map_err(|err| anyhow::anyhow!("failed creating csrf token: {err}"))?;
         let guard = ApiSecurityGuard::new(
             &bind_config,
@@ -257,6 +338,20 @@ impl ApplicationRuntime {
             .await
             .map_err(|err| anyhow::anyhow!("graceful shutdown failed: {err}"))
     }
+}
+
+fn generate_csprng_hex(len_bytes: usize) -> anyhow::Result<String> {
+    let mut buf = vec![0_u8; len_bytes];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|err| anyhow::anyhow!("failed opening /dev/urandom for token entropy: {err}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|err| anyhow::anyhow!("failed reading /dev/urandom for token entropy: {err}"))?;
+    let mut out = String::with_capacity(len_bytes * 2);
+    for byte in buf {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

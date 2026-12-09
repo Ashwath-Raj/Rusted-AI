@@ -414,9 +414,17 @@ pub fn contains_potential_secret(input: &str) -> bool {
         return true;
     }
     let lower = input.to_ascii_lowercase();
-    SECRET_CASE_INSENSITIVE_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    for marker in SECRET_CASE_INSENSITIVE_MARKERS {
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find(marker) {
+            let after = &lower[search_from + pos + marker.len()..];
+            if !after.trim_start().starts_with("[redacted]") {
+                return true;
+            }
+            search_from += pos + marker.len();
+        }
+    }
+    false
 }
 
 /// Redacts recognized secret-bearing fragments from `input` before persistence or logging.

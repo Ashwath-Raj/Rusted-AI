@@ -150,6 +150,22 @@ pub enum VmError {
         /// Cancelled operation name.
         operation: &'static str,
     },
+
+    /// Authenticated guest management channel failure.
+    #[error("guest management channel error: {detail}")]
+    GuestChannel {
+        /// Failure detail.
+        detail: String,
+    },
+
+    /// Authenticated guest management operation timed out.
+    #[error("guest management operation '{operation}' timed out after {timeout:?}")]
+    GuestTimeout {
+        /// Timed-out operation name.
+        operation: &'static str,
+        /// Configured deadline duration.
+        timeout: Duration,
+    },
 }
 
 impl VmError {
@@ -163,7 +179,8 @@ impl VmError {
             Self::PolicyViolation { .. } => ErrorCategory::Denied,
             Self::StartupTimeout { .. }
             | Self::ShutdownTimeout { .. }
-            | Self::QmpTimeout { .. } => ErrorCategory::Timeout,
+            | Self::QmpTimeout { .. }
+            | Self::GuestTimeout { .. } => ErrorCategory::Timeout,
             Self::QmpDisconnected { .. } | Self::ProcessExitedUnexpectedly { .. } => {
                 ErrorCategory::Transient
             }
@@ -171,6 +188,7 @@ impl VmError {
             | Self::QmpProtocol { .. }
             | Self::QmpCommandFailed { .. }
             | Self::ProcessSpawnFailed { .. }
+            | Self::GuestChannel { .. }
             | Self::Io { .. } => ErrorCategory::Permanent,
             Self::Cancelled { .. } => ErrorCategory::Cancelled,
         }

@@ -11,26 +11,28 @@ use rusted_api::{
     ApiRequest, ApiSecurityGuard, ControlRoomApiHandler, ControlRoomService, CsrfToken,
     DEFAULT_MAX_BODY_BYTES, HttpMethod, LoopbackBindConfig, SessionToken,
 };
-use rusted_app::AppConfig;
+use rusted_app::config::AppConfig;
 use rusted_app::orchestrator::{ComposedTaskService, StorageBundle, UnavailableGuestRuntimeClient};
 use rusted_inference::MockInferenceEngine;
 use rusted_policy::{AuthorizedToolCall, PolicyContext, PolicyDecision, PolicyEngine};
 use rusted_storage::{contains_potential_secret, redact_secrets, validate_audit_event};
 use rusted_types::{
-    ApprovalDecision, CONTRACT_SCHEMA_VERSION, Capability, ErrorCategory, PlanStep, PlanStepId,
-    RiskTier, TaskAuditEvent, TaskAuditEventKind, TaskId, TaskPlan, TaskState, ToolExecutionResult,
+    ApprovalDecision, CONTRACT_SCHEMA_VERSION, ErrorCategory, PlanStep, PlanStepId, RiskTier,
+    TaskAuditEvent, TaskAuditEventKind, TaskId, TaskPlan, TaskState, ToolExecutionResult,
     ToolExecutionStatus, ToolProposal,
 };
-use rusted_vm::{SshManagementConfig, VmConfig, verify_no_tcp_qmp_in_argv};
+use rusted_vm::{
+    DiskInterface, QmpSocketConfig, SshManagementConfig, VmConfig, VmDiskConfig, VmDisplayConfig,
+    VmNetworkConfig, VmResourceLimits, VmTimeouts, verify_no_tcp_qmp_in_argv,
+};
 use rusted_workspace::{
-    CanonicalHostDir, StagingLimits, WorkspaceAccessMode, WorkspaceBroker, WorkspaceGrant,
+    CanonicalHostDir, GrantId, StagingLimits, WorkspaceAccessMode, WorkspaceBroker, WorkspaceGrant,
     WorkspaceRelativePath,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 struct RecordingDispatcher {
     called_tools: Vec<String>,
@@ -168,7 +170,7 @@ fn sec_06_to_08_approval_expiry_scope_mismatch_and_replay_prevented()
     let PolicyDecision::RequiresApproval {
         request,
         classification,
-    } = PolicyEngine::evaluate_at(&context, &task_id, &step_id, &prop, 100)
+    } = PolicyEngine::evaluate_at(&context, &task_id, &step_id, &prop, 100, "apr-sec-06")
     else {
         return Err("expected RequiresApproval".into());
     };
@@ -178,11 +180,11 @@ fn sec_06_to_08_approval_expiry_scope_mismatch_and_replay_prevented()
     assert!(
         PolicyEngine::apply_approval(
             &request,
+            &task_id,
+            &step_id,
             classification.clone(),
             prop.clone(),
             ApprovalDecision::Approved,
-            &task_id,
-            &step_id,
             request.expires_at_epoch_secs + 1,
             &mut consumed,
         )
@@ -193,11 +195,11 @@ fn sec_06_to_08_approval_expiry_scope_mismatch_and_replay_prevented()
     assert!(
         PolicyEngine::apply_approval(
             &request,
+            &other_task,
+            &step_id,
             classification.clone(),
             prop.clone(),
             ApprovalDecision::Approved,
-            &other_task,
-            &step_id,
             105,
             &mut consumed,
         )
@@ -207,22 +209,22 @@ fn sec_06_to_08_approval_expiry_scope_mismatch_and_replay_prevented()
     // First valid approval succeeds; replay with same approval_id is rejected.
     let _call = PolicyEngine::apply_approval(
         &request,
+        &task_id,
+        &step_id,
         classification.clone(),
         prop.clone(),
         ApprovalDecision::Approved,
-        &task_id,
-        &step_id,
         105,
         &mut consumed,
     )?;
     assert!(
         PolicyEngine::apply_approval(
             &request,
+            &task_id,
+            &step_id,
             classification,
             prop,
             ApprovalDecision::Approved,
-            &task_id,
-            &step_id,
             106,
             &mut consumed,
         )
@@ -251,26 +253,27 @@ fn sec_10_to_18_workspace_broker_defends_traversal_symlinks_toctou_and_readonly(
     std::fs::write(host_dir.join("readme.txt"), b"hello")?;
 
     let canonical = CanonicalHostDir::new(&host_dir)?;
-    let ro_grant = WorkspaceGrant::new(
-        "grant-ro",
-        TaskId::new("sec-ws-1")?,
-        canonical,
-        WorkspaceAccessMode::ReadOnly,
-        StagingLimits::default(),
-    )?;
-    let broker = WorkspaceBroker::new();
-    let staged = broker.create_staging_snapshot(&ro_grant, &staging_dir)?;
+    let ro_grant = WorkspaceGrant {
+        grant_id: GrantId::new("grant-ro")?,
+        task_id: TaskId::new("sec-ws-1")?,
+        canonical_host_root: canonical,
+        mode: WorkspaceAccessMode::ReadOnly,
+        include_globs: Vec::new(),
+        exclude_globs: Vec::new(),
+        limits: StagingLimits::default(),
+    };
+    let broker = WorkspaceBroker::new(&staging_dir, &backup_dir);
+    let staged = broker.create_staging_snapshot(&ro_grant)?;
 
     // ReadOnly grant must reject prepare_copy_back even before approval.
     let empty_return = base.join("return_empty");
     std::fs::create_dir_all(&empty_return)?;
     assert!(
         broker
-            .prepare_copy_back(&ro_grant, &staged.manifest, &empty_return)
+            .prepare_copy_back(&ro_grant, &staged.base_manifest, &empty_return)
             .is_err()
     );
     let _ = std::fs::remove_dir_all(&base);
-    let _ = backup_dir;
     Ok(())
 }
 
@@ -281,8 +284,25 @@ fn sec_10_to_18_workspace_broker_defends_traversal_symlinks_toctou_and_readonly(
 #[test]
 fn sec_21_to_22_vm_rejects_tcp_qmp_and_insecure_ssh_config()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut cfg = VmConfig::default();
-    cfg.qmp_socket.socket_path = PathBuf::from("tcp:0.0.0.0:4444");
+    let cfg = VmConfig {
+        vm_id: "sec-vm-1".to_string(),
+        qemu_binary: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+        enable_kvm: true,
+        machine_type: "q35".to_string(),
+        cpu_model: "host".to_string(),
+        resources: VmResourceLimits::default(),
+        disk: VmDiskConfig {
+            base_image: PathBuf::from("/var/lib/rusted/ubuntu-base.qcow2"),
+            overlay_image: PathBuf::from("/tmp/rusted-runtime/overlay.qcow2"),
+            interface: DiskInterface::VirtioBlk,
+            snapshot_mode: false,
+        },
+        qmp: QmpSocketConfig::new("tcp:0.0.0.0:4444"),
+        network: VmNetworkConfig::default(),
+        runtime_dir: PathBuf::from("/tmp/rusted-runtime"),
+        display: VmDisplayConfig::None,
+        timeouts: VmTimeouts::default(),
+    };
     assert!(cfg.validate().is_err());
 
     let bad_argv = vec![
@@ -319,7 +339,7 @@ fn sec_24_to_26_api_rejects_foreign_host_origin_missing_csrf_and_bad_token()
     let bind = LoopbackBindConfig::default();
     let session = SessionToken::new("rusted-sec-session-token-123456")?;
     let csrf = CsrfToken::new("rusted-sec-csrf-token-123456")?;
-    let guard = ApiSecurityGuard::new(&bind, session, csrf, DEFAULT_MAX_BODY_BYTES);
+    let guard = ApiSecurityGuard::new(&bind, session, csrf, DEFAULT_MAX_BODY_BYTES)?;
 
     // Foreign Host (DNS rebinding) rejected.
     let req_foreign_host = ApiRequest {

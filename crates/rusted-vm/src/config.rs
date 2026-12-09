@@ -387,10 +387,17 @@ impl VmConfig {
 
 /// Verifies that a constructed QEMU argument vector does not configure a TCP QMP listener.
 pub fn verify_no_tcp_qmp_in_argv(argv: &[OsString]) -> Result<(), VmError> {
+    let mut prev_was_qmp_flag = false;
     for arg in argv {
         let text = arg.to_string_lossy();
         let lower = text.to_ascii_lowercase();
-        if (lower.contains("qmp") && lower.contains("tcp:"))
+        if (prev_was_qmp_flag
+            && (lower.starts_with("tcp:")
+                || lower.starts_with("http:")
+                || lower.starts_with("https:")
+                || lower.starts_with("ws:")
+                || lower.starts_with("wss:")))
+            || (lower.contains("qmp") && lower.contains("tcp:"))
             || (lower.contains("chardev") && lower.contains("tcp:"))
             || (lower.starts_with("tcp:") && lower.contains("qmp"))
         {
@@ -398,6 +405,7 @@ pub fn verify_no_tcp_qmp_in_argv(argv: &[OsString]) -> Result<(), VmError> {
                 message: format!("TCP QMP listener is forbidden in QEMU arguments: {text}"),
             });
         }
+        prev_was_qmp_flag = matches!(lower.as_str(), "-qmp" | "-qmp-pretty");
     }
     Ok(())
 }

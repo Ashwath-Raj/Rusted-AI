@@ -335,7 +335,7 @@ impl GuestManagementChannel for SshGuestManagementChannel {
             {
                 rusted_vm::GuestChannelResult::FileBytes { bytes } => Ok(bytes),
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected guest ReadFile response: {other:?}"),
+                    detail: format!("unexpected guest ReadFile response: {other:?}"),
                 }),
             }
         })
@@ -365,12 +365,12 @@ impl GuestManagementChannel for SshGuestManagementChannel {
             {
                 rusted_vm::GuestChannelResult::WriteAck { bytes_written } => {
                     Ok(GuestWriteReceipt {
-                        path,
                         bytes_written,
+                        created_parents: create_parents,
                     })
                 }
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected guest WriteFile response: {other:?}"),
+                    detail: format!("unexpected guest WriteFile response: {other:?}"),
                 }),
             }
         })
@@ -400,14 +400,10 @@ impl GuestManagementChannel for SshGuestManagementChannel {
                 rusted_vm::GuestChannelResult::Network {
                     status_code,
                     body,
-                    truncated,
-                } => Ok(GuestNetworkResponse {
-                    status_code,
-                    body,
-                    truncated,
-                }),
+                    truncated: _,
+                } => Ok(GuestNetworkResponse { status_code, body }),
                 other => Err(VmError::GuestChannel {
-                    message: format!("unexpected guest NetworkRequest response: {other:?}"),
+                    detail: format!("unexpected guest NetworkRequest response: {other:?}"),
                 }),
             }
         })

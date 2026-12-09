@@ -13,9 +13,8 @@ use crate::traits::{
     ApprovalRepository, ArtifactRepository, AuditRepository, StorageFuture, TaskRepository,
 };
 use rusted_types::{
-    ApprovalDecision, ApprovalRecord, ApprovalRequest, Capability, ErrorCategory, PlanStep,
-    PlanStepId, RiskTier, TaskAuditEvent, TaskAuditEventKind, TaskId, TaskPlan, TaskState,
-    ToolExecutionResult, ToolExecutionStatus,
+    ApprovalRecord, ApprovalRequest, Capability, ErrorCategory, PlanStep, PlanStepId, RiskTier,
+    TaskAuditEvent, TaskId, TaskPlan, TaskState, ToolExecutionResult, ToolExecutionStatus,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
@@ -228,10 +227,10 @@ async fn append_events_tx(
     .map_err(map_sqlx_error)?;
 
     let max_seq_i64: i64 = row.try_get("max_seq").map_err(map_sqlx_error)?;
-    let mut expected_seq = from_i64(max_seq_i64, "max_seq")? + 1;
+    let start_seq = from_i64(max_seq_i64, "max_seq")? + 1;
     let recorded_at = to_i64(now_epoch_secs(), "recorded_at_epoch_secs")?;
 
-    for event in events {
+    for (expected_seq, event) in (start_seq..).zip(events.iter()) {
         if &event.task_id != task_id {
             return Err(StorageError::InvalidData {
                 message: format!(
@@ -270,8 +269,6 @@ async fn append_events_tx(
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-
-        expected_seq += 1;
     }
 
     Ok(())
@@ -593,7 +590,13 @@ impl TaskRepository for SqliteTaskStore {
 
             let current_state_raw: String = row.try_get("state").map_err(map_sqlx_error)?;
             let current_state: TaskState = parse_enum_json(&current_state_raw, "tasks.state")?;
-            current_state.transition_to(new_state)?;
+            if current_state != new_state {
+                current_state.transition_to(new_state)?;
+            } else if current_state.is_terminal() {
+                return Err(StorageError::InvalidData {
+                    message: format!("cannot modify terminal task in state '{current_state}'"),
+                });
+            }
 
             let updated_secs = now_epoch_secs();
             let updated_i64 = to_i64(updated_secs, "updated_at_epoch_secs")?;
@@ -930,7 +933,13 @@ impl ApprovalRepository for SqliteTaskStore {
                     ),
                 });
             }
-            current_state.transition_to(new_state)?;
+            if current_state != new_state {
+                current_state.transition_to(new_state)?;
+            } else if current_state.is_terminal() {
+                return Err(StorageError::InvalidData {
+                    message: format!("cannot modify terminal task in state '{current_state}'"),
+                });
+            }
 
             let decision_label = serialize_enum_label(&record.decision, "approvals.decision")?;
             let resolved_i64 = to_i64(
@@ -1173,7 +1182,7 @@ impl ArtifactRepository for SqliteTaskStore {
 #[cfg(all(test, feature = "sqlite-sqlx"))]
 mod tests {
     use super::*;
-    use rusted_types::{CONTRACT_SCHEMA_VERSION, PlanStep};
+    use rusted_types::{ApprovalDecision, CONTRACT_SCHEMA_VERSION, PlanStep, TaskAuditEventKind};
     use std::path::PathBuf;
 
     async fn connect_memory_store() -> Result<SqliteTaskStore, StorageError> {
