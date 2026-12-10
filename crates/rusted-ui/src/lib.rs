@@ -4,11 +4,14 @@
 //! **Owns:** Leptos components, state view-models, API client, and accessible UX.
 //! **Must not own:** Inference/model loading, SQLite, or direct QMP/SSH/host-FS operations.
 
+pub mod assets;
 pub mod client;
 #[cfg(feature = "leptos-ui")]
 pub mod components;
 pub mod state;
 pub mod styles;
+
+pub use assets::{CONTROL_ROOM_JS, RUSTED_AI_MARK_SVG};
 
 pub use client::{
     ApiClientConfig, ApiRequestSpec, ControlRoomApiClient, MIN_UI_TOKEN_LEN, SessionCredentials,
@@ -285,7 +288,8 @@ mod tests {
         );
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
         assert!(CONTROL_ROOM_CSS.contains(":focus-visible"));
-        assert!(CONTROL_ROOM_CSS.contains("@media (max-width: 900px)"));
+        assert!(CONTROL_ROOM_CSS.contains("@media (max-width: 959px)"));
+        assert!(CONTROL_ROOM_CSS.contains("@media (prefers-reduced-motion: reduce)"));
         Ok(())
     }
 }

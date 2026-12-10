@@ -11,9 +11,10 @@ description = "RUSTED AI application binary: configuration, tracing, dependency 
 workspace = true
 
 [features]
-default = ["sqlite-sqlx", "axum-server"]
+default = ["sqlite-sqlx", "axum-server", "desktop"]
 sqlite-sqlx = ["rusted-storage/sqlite-sqlx"]
 axum-server = ["rusted-api/axum-server"]
+desktop = ["dep:tao", "dep:wry"]
 cuda = ["rusted-inference/cuda"]
 
 [dependencies]
@@ -30,10 +31,12 @@ rusted-vm = { workspace = true }
 rusted-workspace = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tao = { workspace = true, optional = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+wry = { workspace = true, optional = true }
 
 [dev-dependencies]
 image = { workspace = true }

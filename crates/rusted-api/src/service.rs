@@ -1,8 +1,9 @@
 //! Control Room application service trait and framework-agnostic HTTP router/handler.
 
 use crate::contracts::{
-    ArtifactPayload, ControlRoomEvent, HealthReport, SubmitApprovalRequest, SubmitTaskRequest,
-    TaskDetailView, TaskListQuery, TaskSummary,
+    ArtifactPayload, ControlRoomEvent, ControlRoomLogEntry, GuestDirectoryListing, HealthReport,
+    QuickActionKind, QuickActionResult, SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView,
+    TaskListQuery, TaskSummary, TelemetrySnapshot, VmScreenshotEntry, VmScreenshotPayload,
 };
 use crate::error::ApiError;
 use crate::security::{ApiRequest, ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
@@ -67,6 +68,73 @@ pub trait ControlRoomService: Send + Sync {
         &self,
         task_id: Option<TaskId>,
     ) -> Result<broadcast::Receiver<ControlRoomEvent>, ApiError>;
+
+    /// Collects a source-backed telemetry snapshot for host, GPU, inference, and guest VM.
+    fn telemetry_snapshot(&self) -> ApiFuture<'_, Result<TelemetrySnapshot, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "telemetry provider not wired".to_string(),
+            })
+        })
+    }
+
+    /// Lists entries inside the isolated guest filesystem at `path` (defaults to guest home).
+    fn list_guest_files<'a>(
+        &'a self,
+        _path: Option<&'a str>,
+    ) -> ApiFuture<'a, Result<GuestDirectoryListing, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "guest file browser unavailable".to_string(),
+            })
+        })
+    }
+
+    /// Captures a live screenshot from the guest VM and appends it to screenshot history.
+    fn capture_vm_screenshot(&self) -> ApiFuture<'_, Result<VmScreenshotEntry, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "guest screenshot capture unavailable".to_string(),
+            })
+        })
+    }
+
+    /// Lists captured VM screenshots in reverse chronological order.
+    fn list_vm_screenshots(&self) -> ApiFuture<'_, Result<Vec<VmScreenshotEntry>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetches bytes and metadata for a captured VM screenshot by `screenshot_id`.
+    fn get_vm_screenshot<'a>(
+        &'a self,
+        _screenshot_id: &'a str,
+    ) -> ApiFuture<'a, Result<VmScreenshotPayload, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::NotFound {
+                resource: "vm_screenshot",
+            })
+        })
+    }
+
+    /// Triggers a bounded operator quick action inside the guest VM.
+    fn trigger_quick_action(
+        &self,
+        _action: QuickActionKind,
+    ) -> ApiFuture<'_, Result<QuickActionResult, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "guest quick actions unavailable".to_string(),
+            })
+        })
+    }
+
+    /// Lists recent timestamped Control Room log entries.
+    fn list_logs(
+        &self,
+        _limit: usize,
+    ) -> ApiFuture<'_, Result<Vec<ControlRoomLogEntry>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Framework-agnostic HTTP response produced by [`ControlRoomApiHandler`].

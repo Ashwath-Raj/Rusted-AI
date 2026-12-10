@@ -334,3 +334,273 @@ pub enum ControlRoomEvent {
         lagged_count: u64,
     },
 }
+
+/// Availability/freshness state of a telemetry source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricState {
+    /// Actively measured from a real local source.
+    Live,
+    /// Previously measured, currently older than freshness window.
+    Stale,
+    /// Not supported or currently offline/unreachable.
+    Unavailable,
+    /// Measurement failed with an explicit error.
+    Error,
+}
+
+/// Host OS telemetry measured from `/proc` and `/sys`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostTelemetry {
+    /// Freshness state of host telemetry.
+    pub state: MetricState,
+    /// Source description (for example `/proc/meminfo + /proc/stat`).
+    pub source: String,
+    /// Host CPU utilization percentage (`0.0..=100.0`), if available.
+    pub cpu_percent: Option<f32>,
+    /// Host RAM used in MiB.
+    pub ram_used_mib: Option<u64>,
+    /// Host RAM total in MiB.
+    pub ram_total_mib: Option<u64>,
+    /// Host CPU package/thermal-zone temperature in Celsius, if sensor readable.
+    pub cpu_temp_c: Option<f32>,
+    /// Host CPU thermal sensor label, if readable.
+    pub cpu_temp_label: Option<String>,
+    /// Control Room process uptime in seconds.
+    pub uptime_secs: u64,
+    /// Human-readable reason if unavailable or errored.
+    pub reason: Option<String>,
+}
+
+/// GPU telemetry measured from local `nvidia-smi` when available.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuTelemetry {
+    /// Freshness state of GPU telemetry.
+    pub state: MetricState,
+    /// Source description (for example `nvidia-smi`).
+    pub source: String,
+    /// GPU device name, if detected.
+    pub name: Option<String>,
+    /// GPU utilization percentage (`0.0..=100.0`).
+    pub utilization_percent: Option<f32>,
+    /// GPU VRAM used in MiB.
+    pub vram_used_mib: Option<u64>,
+    /// GPU VRAM total in MiB.
+    pub vram_total_mib: Option<u64>,
+    /// GPU core temperature in Celsius.
+    pub gpu_temp_c: Option<f32>,
+    /// GPU VRAM temperature in Celsius (always `None` unless driver exposes it).
+    pub vram_temp_c: Option<f32>,
+    /// GPU power draw in Watts.
+    pub power_draw_w: Option<f32>,
+    /// Human-readable reason if unavailable or errored.
+    pub reason: Option<String>,
+}
+
+/// Inference runtime telemetry recorded from actual `InferenceEngine` runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceTelemetry {
+    /// Freshness state (`Live` when loaded/measured, `Unavailable` when not loaded).
+    pub state: MetricState,
+    /// Source description (`rusted-inference`).
+    pub source: String,
+    /// Runtime activity (`idle`, `active`, or `not_loaded`).
+    pub activity: String,
+    /// Configured model identifier.
+    pub model_name: String,
+    /// Configured backend (`cpu` or `cuda`).
+    pub backend: String,
+    /// Configured context window tokens.
+    pub context_length: u32,
+    /// Last recorded time-to-first-token in milliseconds.
+    pub last_ttft_ms: Option<u64>,
+    /// Last recorded decode rate in tokens/second.
+    pub last_tokens_per_sec: Option<f32>,
+    /// Last recorded prompt token count.
+    pub last_prompt_tokens: Option<u32>,
+    /// Last recorded completion token count.
+    pub last_completion_tokens: Option<u32>,
+    /// Last recorded model load duration in milliseconds.
+    pub last_load_ms: Option<u64>,
+    /// UTC epoch seconds of the last inference run.
+    pub last_run_epoch_secs: Option<u64>,
+    /// Human-readable reason if unavailable.
+    pub reason: Option<String>,
+}
+
+/// Guest VM telemetry measured inside the isolated guest via `GuestRuntimeClient`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestVmTelemetry {
+    /// Freshness state (`Live` when guest reachable, `Unavailable` when offline).
+    pub state: MetricState,
+    /// Source description (`rusted-guest-agent`).
+    pub source: String,
+    /// Configured VM identifier.
+    pub vm_id: String,
+    /// Guest load average / CPU utilization percentage if available.
+    pub cpu_percent: Option<f32>,
+    /// Guest RAM used in MiB.
+    pub ram_used_mib: Option<u64>,
+    /// Guest RAM total in MiB.
+    pub ram_total_mib: Option<u64>,
+    /// Guest root disk used in MiB.
+    pub disk_used_mib: Option<u64>,
+    /// Guest root disk total in MiB.
+    pub disk_total_mib: Option<u64>,
+    /// Guest network egress state (`disabled` or `enabled`).
+    pub network_egress: String,
+    /// Human-readable reason if unavailable or errored.
+    pub reason: Option<String>,
+}
+
+/// Combined source-backed telemetry snapshot for the Control Room.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySnapshot {
+    /// UTC epoch seconds when this snapshot was collected.
+    pub collected_at_epoch_secs: u64,
+    /// Host OS metrics.
+    pub host: HostTelemetry,
+    /// Local GPU metrics.
+    pub gpu: GpuTelemetry,
+    /// Local inference metrics.
+    pub inference: InferenceTelemetry,
+    /// Isolated guest VM metrics.
+    pub vm: GuestVmTelemetry,
+}
+
+/// Kind of entry in a guest directory listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestFileKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Directory,
+    /// Symbolic link.
+    Symlink,
+    /// Other special entry.
+    Other,
+}
+
+/// Single entry returned by the guest file browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestFileEntry {
+    /// Entry basename.
+    pub name: String,
+    /// Full guest path.
+    pub path: String,
+    /// Entry kind.
+    pub kind: GuestFileKind,
+    /// Size in bytes.
+    pub size_bytes: u64,
+    /// Last modified timestamp string from guest.
+    pub modified: String,
+    /// POSIX permissions string.
+    pub permissions: String,
+}
+
+/// Bounded guest directory listing response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestDirectoryListing {
+    /// Canonicalized/requested guest directory path.
+    pub path: String,
+    /// Entries in the directory.
+    pub entries: Vec<GuestFileEntry>,
+    /// Whether the listing was truncated at the maximum entry cap.
+    pub truncated: bool,
+}
+
+/// Metadata for a captured VM screenshot in the Control Room history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmScreenshotEntry {
+    /// Unique screenshot identifier (for example `shot-1`).
+    pub screenshot_id: String,
+    /// UTC epoch seconds when captured.
+    pub captured_at_epoch_secs: u64,
+    /// MIME media type (for example `image/png`).
+    pub media_type: String,
+    /// Image width in pixels, if known.
+    pub width: Option<u32>,
+    /// Image height in pixels, if known.
+    pub height: Option<u32>,
+    /// Exact byte length.
+    pub byte_len: u64,
+    /// Capture source (`manual` or `task`).
+    pub source: String,
+}
+
+/// Captured VM screenshot bytes and metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmScreenshotPayload {
+    /// Screenshot metadata.
+    pub entry: VmScreenshotEntry,
+    /// Raw encoded image bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Operator quick actions exposed by the Control Room left panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickActionKind {
+    /// Launch a terminal window inside the isolated guest desktop.
+    OpenTerminal,
+    /// Launch a browser window inside the isolated guest desktop.
+    OpenBrowser,
+    /// Capture a live screenshot from the isolated guest desktop.
+    CaptureScreenshot,
+    /// Launch the file manager inside the isolated guest desktop.
+    OpenFileManager,
+}
+
+/// Result of executing a Control Room quick action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickActionResult {
+    /// Action that was executed.
+    pub action: QuickActionKind,
+    /// Whether the action succeeded.
+    pub ok: bool,
+    /// Concise status message for the operator.
+    pub message: String,
+    /// Optional screenshot metadata when `action == CaptureScreenshot`.
+    pub screenshot: Option<VmScreenshotEntry>,
+}
+
+/// Log severity level for the Control Room log viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSeverity {
+    /// Informational event.
+    Info,
+    /// Warning condition.
+    Warn,
+    /// Error condition.
+    Error,
+}
+
+/// Timestamped, source-tagged Control Room log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlRoomLogEntry {
+    /// Monotonic log sequence number.
+    pub seq: u64,
+    /// UTC epoch seconds.
+    pub timestamp_epoch_secs: u64,
+    /// Severity level.
+    pub severity: LogSeverity,
+    /// Subsystem source (`orchestrator`, `vm`, `inference`, `policy`, `api`).
+    pub source: String,
+    /// Optional associated task ID.
+    pub task_id: Option<String>,
+    /// Redacted log message.
+    pub message: String,
+}

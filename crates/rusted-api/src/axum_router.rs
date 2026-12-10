@@ -3,12 +3,14 @@
 //! Gated behind `#[cfg(feature = "axum-server")]` until `axum` and `tower` are
 //! enabled in workspace dependencies.
 
-use crate::contracts::{ControlRoomEvent, SubmitApprovalRequest, SubmitTaskRequest, TaskListQuery};
+use crate::contracts::{
+    ControlRoomEvent, QuickActionKind, SubmitApprovalRequest, SubmitTaskRequest, TaskListQuery,
+};
 use crate::error::{ApiError, RedactedErrorResponse};
 use crate::security::{ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
 use crate::service::ControlRoomApiHandler;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -17,7 +19,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use rusted_storage::ArtifactId;
-use rusted_types::{TaskId, VersionedContract};
+use rusted_types::{
+    ApprovalDecision, Capability, PlanStepId, TaskId, TaskState, VersionedContract,
+};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -35,6 +39,12 @@ pub struct AppState {
     pub bind_config: LoopbackBindConfig,
     /// Optional Control Room CSS stylesheet served at `/assets/control_room.css`.
     pub control_room_css: &'static str,
+    /// Optional Control Room progressive enhancement JS served at `/assets/control_room.js`.
+    pub control_room_js: &'static str,
+    /// Optional brand mark SVG served at `/assets/rusted-ai-mark.svg`.
+    pub brand_mark_svg: &'static str,
+    browser_session_token: Option<String>,
+    browser_csrf_token: Option<String>,
 }
 
 impl AppState {
@@ -48,6 +58,10 @@ impl AppState {
             guard,
             bind_config,
             control_room_css: "body{margin:0;background:#0e1116;color:#e6edf3;font-family:system-ui,sans-serif;}",
+            control_room_js: "",
+            brand_mark_svg: "",
+            browser_session_token: None,
+            browser_csrf_token: None,
         }
     }
 
@@ -55,6 +69,32 @@ impl AppState {
     #[must_use]
     pub fn with_control_room_css(mut self, css: &'static str) -> Self {
         self.control_room_css = css;
+        self
+    }
+
+    /// Overrides the script served at `/assets/control_room.js`.
+    #[must_use]
+    pub fn with_control_room_js(mut self, js: &'static str) -> Self {
+        self.control_room_js = js;
+        self
+    }
+
+    /// Overrides the SVG mark served at `/assets/rusted-ai-mark.svg`.
+    #[must_use]
+    pub fn with_brand_mark_svg(mut self, svg: &'static str) -> Self {
+        self.brand_mark_svg = svg;
+        self
+    }
+
+    /// Enables same-origin browser forms using an HttpOnly session cookie and a CSRF form token.
+    #[must_use]
+    pub fn with_browser_credentials(
+        mut self,
+        session_token: impl Into<String>,
+        csrf_token: impl Into<String>,
+    ) -> Self {
+        self.browser_session_token = Some(session_token.into());
+        self.browser_csrf_token = Some(csrf_token.into());
         self
     }
 }
@@ -119,8 +159,44 @@ pub fn build_router(state: AppState) -> Router {
 
     let ui_routes = Router::new()
         .route("/", get(control_room_shell_handler))
-        .route("/health", get(control_room_shell_handler))
+        .route("/vm-window", get(vm_window_shell_handler))
+        .route("/health", get(health_handler))
+        .route("/ui/tasks", post(create_task_form_handler))
+        .route("/ui/tasks/{id}", get(task_detail_page_handler))
+        .route("/ui/tasks/{id}/cancel", post(cancel_task_form_handler))
+        .route(
+            "/ui/tasks/{id}/approvals",
+            post(resolve_approval_form_handler),
+        )
         .route("/assets/control_room.css", get(control_room_css_handler))
+        .route("/assets/control_room.js", get(control_room_js_handler))
+        .route("/assets/rusted-ai-mark.svg", get(brand_mark_svg_handler))
+        .route("/ui/api/health", get(ui_api_health_handler))
+        .route(
+            "/ui/api/tasks",
+            get(ui_api_list_tasks_handler).post(ui_api_submit_task_handler),
+        )
+        .route("/ui/api/tasks/{id}", get(ui_api_task_detail_handler))
+        .route(
+            "/ui/api/tasks/{id}/cancel",
+            post(ui_api_cancel_task_handler),
+        )
+        .route(
+            "/ui/api/tasks/{id}/approvals",
+            post(ui_api_submit_approval_handler),
+        )
+        .route("/ui/api/telemetry", get(ui_api_telemetry_handler))
+        .route("/ui/api/vm/files", get(ui_api_vm_files_handler))
+        .route("/ui/api/vm/screenshots", get(ui_api_vm_screenshots_handler))
+        .route("/ui/api/vm/screenshot", post(ui_api_vm_capture_handler))
+        .route(
+            "/ui/api/vm/screenshots/{id}",
+            get(ui_api_vm_screenshot_bytes_handler),
+        )
+        .route("/ui/api/vm/actions", post(ui_api_vm_action_handler))
+        .route("/ui/api/logs", get(ui_api_logs_handler))
+        .route("/ui/api/events", get(ui_api_events_sse_handler))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             host_only_middleware,
@@ -144,32 +220,681 @@ async fn host_only_middleware(
     Ok(next.run(req).await)
 }
 
-async fn control_room_shell_handler() -> Response {
-    let html = r#"<!DOCTYPE html>
+async fn control_room_shell_handler(State(state): State<AppState>) -> Response {
+    let query = TaskListQuery {
+        states: None,
+        limit: Some(50),
+        offset: Some(0),
+    };
+    let tasks = state.handler.service().list_tasks(query).await;
+    let health = state.handler.service().health().await;
+    let html = render_control_room_page(&state, tasks, health);
+    html_response(&state, html)
+}
+
+async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
+    let csrf = escape_html(state.browser_csrf_token.as_deref().unwrap_or_default());
+    let html = format!(
+        r##"<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RUSTED AI — Control Room</title>
-  <link rel="stylesheet" href="/assets/control_room.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{csrf}">
+  <title>RUSTED AI — Detached VM Display</title>
+  <link rel="stylesheet" href="/assets/control_room.css">
+  <script src="/assets/control_room.js" defer></script>
 </head>
-<body>
-  <div id="rusted-control-room" role="application" aria-label="RUSTED AI Control Room"></div>
+<body data-vm-window="true">
+  <div class="cr-app cr-app-vm-only">
+    <header class="cr-header">
+      <div class="cr-brand">
+        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="RUSTED AI mark">
+        <div class="cr-brand-title">
+          <strong>RUSTED AI</strong>
+          <span>Detached VM Display</span>
+        </div>
+      </div>
+      <div class="cr-header-chips">
+        <span id="vm-env-badge" class="cr-badge cr-badge-muted">Checking…</span>
+        <span id="vm-live-meta" class="cr-mono cr-muted-val">No screenshot loaded</span>
+      </div>
+      <div class="cr-header-actions">
+        <select id="vm-zoom-select" class="cr-select" aria-label="VM zoom level">
+          <option value="fit" selected>Auto-fit</option>
+          <option value="fill">Fill</option>
+          <option value="100">100%</option>
+          <option value="125">125%</option>
+          <option value="150">150%</option>
+        </select>
+        <button type="button" id="vm-capture-btn" class="cr-btn" data-requires-vm="true" data-default-title="Capture live guest screenshot">Screenshot</button>
+        <button type="button" id="vm-fullscreen-btn" class="cr-btn">Fullscreen</button>
+        <button type="button" id="vm-restore-main-btn" class="cr-btn cr-btn-primary">Restore to Main Console</button>
+      </div>
+    </header>
+    <main id="vm-center-pane" class="cr-col cr-vm-col cr-vm-detached-main" aria-label="Detached Live VM Display">
+      <div class="cr-vm-stage">
+        <img id="vm-live-img" class="zoom-fit" alt="Isolated guest VM display" hidden>
+        <div id="vm-live-empty" class="cr-empty">Checking guest VM display…</div>
+      </div>
+      <div id="vm-history-strip" class="cr-history-strip" aria-label="Screenshot History"></div>
+    </main>
+  </div>
+  <div id="cr-toast" class="cr-toast" hidden></div>
 </body>
-</html>"#;
-    (
+</html>"##
+    );
+    html_response(&state, html)
+}
+
+async fn task_detail_page_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let detail = state.handler.service().get_task_detail(&task_id).await?;
+    let html = render_task_detail_page(&state, &detail);
+    Ok(html_response(&state, html))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskForm {
+    objective: String,
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CsrfForm {
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalForm {
+    csrf_token: String,
+    approval_id: String,
+    step_id: String,
+    decision: String,
+    confirm_action: Option<String>,
+    reviewer_note: Option<String>,
+}
+
+async fn create_task_form_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateTaskForm>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_form(&state, &headers, &form.csrf_token)?;
+    let request = SubmitTaskRequest {
+        objective: form.objective,
+        workspace_grant_id: None,
+        workspace_mode: None,
+    };
+    request.validate()?;
+    state.handler.service().submit_task(request).await?;
+    Ok(see_other_root())
+}
+
+async fn cancel_task_form_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_form(&state, &headers, &form.csrf_token)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    state.handler.service().cancel_task(&task_id).await?;
+    Ok(see_other_root())
+}
+
+async fn resolve_approval_form_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalForm>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_form(&state, &headers, &form.csrf_token)?;
+    if form.confirm_action.as_deref() != Some("yes") {
+        return Err(ApiError::InvalidRequest {
+            message: "explicit operator confirmation is required".to_string(),
+        }
+        .into());
+    }
+
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let step_id = PlanStepId::new(form.step_id).map_err(ApiError::from)?;
+    let detail = state.handler.service().get_task_detail(&task_id).await?;
+    let pending = detail
+        .approvals
+        .iter()
+        .find(|approval| {
+            approval.decision.is_none()
+                && approval.request.approval_id == form.approval_id
+                && approval.request.step_id == step_id
+        })
+        .ok_or(ApiError::InvalidRequest {
+            message: "no pending approval exists for this task step".to_string(),
+        })?;
+    let decision = match form.decision.as_str() {
+        "approved" => ApprovalDecision::Approved,
+        "rejected" => ApprovalDecision::Rejected,
+        _ => {
+            return Err(ApiError::InvalidRequest {
+                message: "decision must be approved or rejected".to_string(),
+            }
+            .into());
+        }
+    };
+    if decision == ApprovalDecision::Approved
+        && pending
+            .request
+            .capabilities
+            .contains(&Capability::WorkspaceCopyBack)
+    {
+        return Err(ApiError::InvalidRequest {
+            message: "workspace copy-back approval is disabled until the Control Room can display the complete staged diff".to_string(),
+        }
+        .into());
+    }
+    let request = SubmitApprovalRequest {
+        task_id,
+        step_id,
+        decision,
+        reviewer_note: form.reviewer_note,
+    };
+    request.validate()?;
+    state.handler.service().submit_approval(request).await?;
+    Ok(see_other_root())
+}
+
+fn validate_browser_session(state: &AppState, headers: &HeaderMap) -> Result<(), ApiRejection> {
+    let cookie = header_str(headers, header::COOKIE)
+        .and_then(|raw| cookie_value(raw, "rusted_session"))
+        .ok_or(ApiError::Unauthorized {
+            reason: "missing browser session cookie",
+        })?;
+    let bearer = format!("Bearer {cookie}");
+    state.guard.validate_bearer_token(Some(&bearer))?;
+    Ok(())
+}
+
+fn validate_browser_form(
+    state: &AppState,
+    headers: &HeaderMap,
+    csrf_token: &str,
+) -> Result<(), ApiRejection> {
+    state
+        .guard
+        .validate_origin(HttpMethod::Post, header_str(headers, header::ORIGIN))?;
+    validate_browser_session(state, headers)?;
+    state.guard.validate_csrf(Some(csrf_token))?;
+    Ok(())
+}
+
+fn cookie_value<'a>(raw_cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    raw_cookie_header.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key.trim() == name).then_some(value.trim())
+    })
+}
+
+fn see_other_root() -> Response {
+    (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response()
+}
+
+fn html_response(state: &AppState, html: String) -> Response {
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (axum::http::HeaderName::from_static("referrer-policy"), "no-referrer"),
         ],
         html,
     )
-        .into_response()
+        .into_response();
+
+    if let Some(token) = state.browser_session_token.as_deref()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        && let Ok(cookie) = axum::http::HeaderValue::from_str(&format!(
+            "rusted_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800"
+        ))
+    {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+fn render_control_room_page(
+    state: &AppState,
+    _tasks_result: Result<Vec<crate::TaskSummary>, ApiError>,
+    health_result: Result<crate::HealthReport, ApiError>,
+) -> String {
+    let csrf = escape_html(state.browser_csrf_token.as_deref().unwrap_or_default());
+    let vm_ready = health_result.as_ref().map(|h| h.vm_ready).unwrap_or(false);
+    let inf_ready = health_result
+        .as_ref()
+        .map(|h| h.inference_ready)
+        .unwrap_or(false);
+    let vm_pill_class = if vm_ready {
+        "cr-pill cr-pill-ok"
+    } else {
+        "cr-pill cr-pill-muted"
+    };
+    let vm_pill_label = if vm_ready { "VM: Ready" } else { "VM: Offline" };
+    let inf_label = if inf_ready { "Ready" } else { "Not loaded" };
+    let vm_label = if vm_ready { "Ready" } else { "Offline" };
+
+    format!(
+        r##"<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{csrf}">
+  <title>RUSTED AI — Autonomous Operations Console</title>
+  <link rel="stylesheet" href="/assets/control_room.css">
+  <script src="/assets/control_room.js" defer></script>
+</head>
+<body>
+  <div class="cr-app">
+    <header class="cr-header">
+      <div class="cr-brand">
+        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="RUSTED AI mark">
+        <div class="cr-brand-title">
+          <strong>RUSTED AI</strong>
+          <span>Autonomous Operations Console</span>
+        </div>
+      </div>
+      <div class="cr-header-chips" aria-label="System Status">
+        <span id="hdr-conn-chip" class="cr-pill cr-pill-warn">Connecting</span>
+        <span id="hdr-gpu-chip" class="cr-pill cr-pill-muted">GPU: Polling…</span>
+        <span id="hdr-ram-chip" class="cr-pill cr-pill-muted">RAM: Polling…</span>
+        <span id="hdr-vm-chip" class="{vm_pill_class}">{vm_pill_label}</span>
+        <span class="cr-pill cr-mono" title="Control Room process uptime">Uptime <span id="hdr-uptime">00:00:00</span></span>
+      </div>
+      <div class="cr-header-actions">
+        <button type="button" class="cr-btn" disabled title="In progress: global orchestrator pause/resume is not yet exposed by ControlRoomService">Pause</button>
+        <button type="button" id="hdr-refresh-btn" class="cr-btn" title="Refresh all panels and telemetry">Refresh</button>
+        <button type="button" id="hdr-settings-btn" class="cr-btn" aria-haspopup="true" title="Runtime settings">Settings</button>
+        <button type="button" id="hdr-profile-btn" class="cr-btn" aria-haspopup="true" title="Operator profile">Profile</button>
+        <div id="hdr-settings-pop" class="cr-popover" hidden>
+          <div class="cr-tcard-head"><span>Runtime Settings</span></div>
+          <div class="cr-kv"><span>Bind Address</span><strong>127.0.0.1:8484</strong></div>
+          <div class="cr-kv"><span>Auth Mode</span><strong>HttpOnly + CSRF</strong></div>
+          <div class="cr-kv"><span>Network Egress</span><strong>Policy-Gated</strong></div>
+          <a class="cr-btn" href="/health" target="_blank" rel="noopener">Open Health JSON</a>
+        </div>
+        <div id="hdr-profile-pop" class="cr-popover" hidden>
+          <div class="cr-tcard-head"><span>Operator Session</span></div>
+          <div class="cr-kv"><span>Role</span><strong>Local Operator</strong></div>
+          <div class="cr-kv"><span>Policy Engine</span><strong>Deterministic Rust</strong></div>
+          <div class="cr-kv"><span>Inference</span><strong>Embedded mistral.rs</strong></div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="cr-narrow-rail" aria-label="Workspace Sections">
+      <button type="button" class="cr-tab" data-narrow-tab="tasks">Tasks</button>
+      <button type="button" class="cr-tab active" data-narrow-tab="vm">VM</button>
+      <button type="button" class="cr-tab" data-narrow-tab="activity">Activity</button>
+      <button type="button" class="cr-tab" data-narrow-tab="telemetry">Telemetry</button>
+      <button type="button" class="cr-tab" data-narrow-tab="logs">Logs</button>
+    </nav>
+
+    <main id="cr-console-grid" class="cr-grid" data-inspector="activity" data-narrow="vm">
+      <!-- Left Column: Tasks, VM Files, Quick Actions, System Health -->
+      <aside class="cr-col cr-left-col" aria-label="Tasks and Guest Files">
+        <section class="cr-section">
+          <div class="cr-panel-head">
+            <span>Tasks</span>
+            <button type="button" id="btn-new-task" class="cr-btn cr-btn-primary">+ New Task</button>
+          </div>
+          <div id="task-list" class="cr-scroll-list">
+            <div class="cr-empty">Loading tasks…</div>
+          </div>
+        </section>
+
+        <section class="cr-section">
+          <div class="cr-panel-head">
+            <span>VM Files</span>
+            <div class="cr-btn-row">
+              <button type="button" id="vm-files-up" class="cr-btn" data-requires-vm="true" data-default-title="Parent directory" title="Parent directory">Up</button>
+              <button type="button" id="vm-files-refresh" class="cr-btn" data-requires-vm="true" data-default-title="Refresh directory" title="Refresh directory">Refresh</button>
+            </div>
+          </div>
+          <div class="cr-path-bar">
+            <span id="vm-files-path" class="cr-mono">/home/rusted</span>
+          </div>
+          <div id="vm-files-list" class="cr-scroll-list">
+            <div class="cr-empty">Checking guest VM…</div>
+          </div>
+        </section>
+
+        <section class="cr-section">
+          <div class="cr-panel-head"><span>Quick Actions</span></div>
+          <div class="cr-qa-grid">
+            <button type="button" id="qa-terminal" class="cr-btn" data-requires-vm="true" data-default-title="Launch guest terminal">Terminal</button>
+            <button type="button" id="qa-browser" class="cr-btn" data-requires-vm="true" data-default-title="Launch guest browser">Browser</button>
+            <button type="button" id="qa-screenshot" class="cr-btn" data-requires-vm="true" data-default-title="Capture guest screenshot">Screenshot</button>
+            <button type="button" id="qa-files" class="cr-btn" data-requires-vm="true" data-default-title="Launch guest file manager">File Mgr</button>
+            <button type="button" class="cr-btn" disabled title="Unavailable: VM supervisor restart is not exposed through ControlRoomService">Restart VM</button>
+            <button type="button" id="quick-stop-task" class="cr-btn cr-btn-danger" disabled title="No active task">Stop Task</button>
+          </div>
+        </section>
+
+        <section class="cr-section">
+          <div class="cr-panel-head"><span>System Health</span></div>
+          <div id="left-system-health" class="cr-tcard">
+            <div class="cr-kv"><span>Inference</span><strong>{inf_label}</strong></div>
+            <div class="cr-kv"><span>Guest VM</span><strong>{vm_label}</strong></div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Column: Live Environment & Screenshot History -->
+      <section id="vm-center-pane" class="cr-col cr-vm-col" aria-label="Live VM Environment">
+        <div class="cr-vm-toolbar">
+          <div class="cr-btn-row">
+            <span class="cr-panel-head cr-panel-head-inline">Live Environment</span>
+            <span id="vm-env-badge" class="cr-badge cr-badge-muted">Checking…</span>
+          </div>
+          <div class="cr-btn-row">
+            <select id="vm-zoom-select" class="cr-select" aria-label="VM zoom level">
+              <option value="fit" selected>Auto-fit</option>
+              <option value="fill">Fill</option>
+              <option value="100">100%</option>
+              <option value="125">125%</option>
+              <option value="150">150%</option>
+            </select>
+            <button type="button" id="vm-capture-btn" class="cr-btn" data-requires-vm="true" data-default-title="Capture live guest screenshot">Screenshot</button>
+            <button type="button" id="vm-detach-btn" class="cr-btn" title="Detach or dock VM pane">Detach</button>
+            <button type="button" id="vm-fullscreen-btn" class="cr-btn" title="Toggle fullscreen (Esc to exit)">Fullscreen</button>
+          </div>
+        </div>
+
+        <div class="cr-vm-stage">
+          <img id="vm-live-img" class="zoom-fit" alt="Isolated guest VM display" hidden>
+          <div id="vm-live-empty" class="cr-empty">Checking guest VM display…</div>
+        </div>
+
+        <div class="cr-trace-head">
+          <span id="vm-live-meta" class="cr-mono cr-muted-val">No screenshot loaded</span>
+          <button type="button" id="vm-history-all-btn" class="cr-btn">View All</button>
+        </div>
+
+        <div id="vm-history-strip" class="cr-history-strip" aria-label="Screenshot History">
+          <div class="cr-empty">No captured screenshots yet.</div>
+        </div>
+      </section>
+
+      <!-- Right Column: AI Activity & Logs -->
+      <section class="cr-col cr-activity-col" aria-label="AI Activity and Logs">
+        <div class="cr-inspector-bar">
+          <button type="button" class="cr-tab active" data-inspector-tab="activity">Activity</button>
+          <button type="button" class="cr-tab" data-inspector-tab="telemetry">Telemetry</button>
+        </div>
+        <div class="cr-panel-head"><span>AI Activity</span></div>
+        <div class="cr-tabs" role="tablist">
+          <button type="button" class="cr-tab active" role="tab" aria-selected="true" data-activity-tab="trace">Trace</button>
+          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="plan">Plan</button>
+          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="reasoning">Reasoning</button>
+          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="logs">Logs</button>
+        </div>
+
+        <div id="approvals-banner"></div>
+
+        <div class="cr-activity-body">
+          <div id="activity-trace-pane" data-activity-pane="trace"></div>
+          <div id="activity-plan-pane" data-activity-pane="plan" hidden></div>
+          <div id="activity-reasoning-pane" data-activity-pane="reasoning" hidden></div>
+          <div id="activity-logs-pane" data-activity-pane="logs" hidden>
+            <div class="cr-logs-controls">
+              <input id="logs-search" type="search" class="cr-input" placeholder="Search logs…" aria-label="Search logs">
+              <select id="logs-severity" class="cr-select" aria-label="Filter severity">
+                <option value="all">All</option>
+                <option value="info">Info</option>
+                <option value="warn">Warn</option>
+                <option value="error">Error</option>
+              </select>
+              <button type="button" id="logs-pause" class="cr-btn">Pause</button>
+              <button type="button" id="logs-copy" class="cr-btn">Copy</button>
+              <button type="button" id="logs-clear" class="cr-btn" title="Clears view buffer only">Clear View</button>
+            </div>
+            <div id="logs-list" class="cr-scroll-list cr-logs-scroll"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Far-right Column: System Telemetry -->
+      <aside class="cr-col cr-telemetry-col" aria-label="System Telemetry">
+        <div class="cr-inspector-bar">
+          <button type="button" class="cr-tab" data-inspector-tab="activity">Activity</button>
+          <button type="button" class="cr-tab active" data-inspector-tab="telemetry">Telemetry</button>
+        </div>
+        <div class="cr-panel-head"><span>System Telemetry</span></div>
+        <div id="telemetry-body" class="cr-section">
+          <div class="cr-empty">Polling local telemetry…</div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Task Composer Dock -->
+    <footer class="cr-composer-dock">
+      <form id="composer-form" class="cr-composer-form">
+        <div class="cr-composer-main">
+          <textarea id="composer-input" class="cr-composer-input" maxlength="16384" placeholder="Instruct RUSTED AI (Ctrl+Enter to run inside isolated Ubuntu guest)…"></textarea>
+          <div class="cr-btn-row">
+            <label class="cr-btn" title="Attach reference file name">
+              Attach
+              <input id="composer-attach" type="file" multiple hidden>
+            </label>
+            <button type="submit" id="composer-run-btn" class="cr-btn cr-btn-primary">Run</button>
+            <button type="button" id="composer-stop-btn" class="cr-btn cr-btn-danger" disabled>Stop</button>
+          </div>
+        </div>
+        <div class="cr-composer-meta">
+          <div id="composer-attachments" class="cr-btn-row"></div>
+          <div class="cr-composer-controls">
+            <label>Mode
+              <select id="composer-mode" class="cr-select" aria-label="Execution mode">
+                <option value="guest_supervised" selected>Isolated Guest (Policy-Gated)</option>
+              </select>
+            </label>
+            <label>Policy
+              <select id="composer-policy" class="cr-select" aria-label="Approval policy" disabled title="Enforced deterministically by rusted-policy">
+                <option value="deterministic" selected>Rust Policy Engine (Enforced)</option>
+              </select>
+            </label>
+            <label>Model
+              <select id="composer-model" class="cr-select" aria-label="Local model">
+                <option value="gemma4-e2b" selected>Gemma 4 E2B-it Q4_K_M (Local)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </form>
+    </footer>
+  </div>
+
+  <!-- Screenshot Gallery Modal -->
+  <div id="gallery-modal" class="cr-modal-backdrop" hidden>
+    <div class="cr-modal" role="dialog" aria-modal="true" aria-label="Screenshot History Gallery">
+      <div class="cr-trace-head">
+        <strong>Screenshot History</strong>
+        <button type="button" class="cr-btn" data-close-modal="true">Close</button>
+      </div>
+      <div id="gallery-modal-grid" class="cr-gallery-grid"></div>
+    </div>
+  </div>
+
+  <!-- Stop Task Confirmation Modal -->
+  <div id="confirm-modal" class="cr-modal-backdrop" hidden>
+    <div class="cr-modal cr-modal-sm" role="dialog" aria-modal="true" aria-label="Confirm Action">
+      <strong>Confirm Task Cancellation</strong>
+      <p id="confirm-modal-text" class="cr-trace-detail"></p>
+      <div class="cr-btn-row cr-btn-row-end">
+        <button type="button" class="cr-btn" data-close-modal="true">Keep Running</button>
+        <button type="button" id="confirm-modal-ok" class="cr-btn cr-btn-danger">Cancel Task</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="cr-toast" class="cr-toast" hidden></div>
+</body>
+</html>"##
+    )
+}
+
+fn render_task_detail_page(state: &AppState, detail: &crate::TaskDetailView) -> String {
+    let task = &detail.summary;
+    let csrf = state.browser_csrf_token.as_deref().unwrap_or_default();
+    let plan = detail
+        .plan
+        .as_ref()
+        .map(|plan| {
+            let steps = plan.steps.iter().map(|step| format!(
+                "<li><strong>{}</strong> · {} · {} (timeout {}s)</li>",
+                escape_html(step.id.as_str()),
+                escape_html(&step.tool_name),
+                escape_html(&step.expected_outcome),
+                step.timeout_secs,
+            )).collect::<Vec<_>>().join("\n");
+            format!("<section class=\"cr-card\"><h2>Execution Plan</h2><ol>{steps}</ol></section>")
+        })
+        .unwrap_or_else(|| "<section class=\"cr-card\"><h2>Execution Plan</h2><p class=\"cr-muted\">No plan has been attached.</p></section>".to_string());
+    let events = if detail.audit_events.is_empty() {
+        "<li>No audit events recorded.</li>".to_string()
+    } else {
+        detail
+            .audit_events
+            .iter()
+            .map(|event| {
+                format!(
+                    "<li><span class=\"cr-badge\">{}</span> <strong>#{}</strong> {} · {}</li>",
+                    escape_html(&format!("{:?}", event.kind)),
+                    event.sequence,
+                    escape_html(&event.state.to_string()),
+                    escape_html(&event.summary),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let approvals = if detail.approvals.is_empty() {
+        "<section class=\"cr-card\"><h2>Human approvals</h2><p class=\"cr-muted\">No approval records.</p></section>".to_string()
+    } else {
+        let entries = detail.approvals.iter().map(|approval| {
+            let request = &approval.request;
+            let approval_id = escape_html(&request.approval_id);
+            let step_id = escape_html(request.step_id.as_str());
+            let tool_name = escape_html(&request.tool_name);
+            let reason = escape_html(&request.reason);
+            let risk = escape_html(&format!("{:?}", request.risk_tier));
+            let arguments = serde_json::to_string_pretty(&request.arguments)
+                .map(|value| escape_html(&value))
+                .unwrap_or_else(|_| "[arguments unavailable]".to_string());
+            let decision = approval.decision.map(|value| format!("Resolved: {:?}", value))
+                .map(|value| format!("<p class=\"cr-muted\">{}</p>", escape_html(&value)))
+                .unwrap_or_else(|| "<p><span class=\"cr-badge\">PENDING</span></p>".to_string());
+            let actions = if approval.decision.is_none()
+                && state.browser_session_token.is_some()
+                && !csrf.is_empty()
+            {
+                let approval_controls = if request.capabilities.contains(&Capability::WorkspaceCopyBack) {
+                    "<p class=\"cr-error\">Approval is disabled because this interface cannot display the complete staged workspace diff. You may still reject this request.</p><button class=\"cr-btn-danger\" name=\"decision\" value=\"rejected\" type=\"submit\">Reject</button>"
+                } else {
+                    "<button class=\"cr-btn-primary\" name=\"decision\" value=\"approved\" type=\"submit\">Approve</button><button class=\"cr-btn-danger\" name=\"decision\" value=\"rejected\" type=\"submit\">Reject</button>"
+                };
+                format!(
+                    "<form method=\"post\" action=\"/ui/tasks/{}/approvals\"><input type=\"hidden\" name=\"csrf_token\" value=\"{}\"><input type=\"hidden\" name=\"approval_id\" value=\"{}\"><input type=\"hidden\" name=\"step_id\" value=\"{}\"><label><input type=\"checkbox\" name=\"confirm_action\" value=\"yes\" required> I understand and confirm this decision.</label><label for=\"reviewer-note-{}\">Reviewer note (optional)</label><input id=\"reviewer-note-{}\" name=\"reviewer_note\" maxlength=\"2048\"><div class=\"cr-form-actions\">{}</div></form>",
+                    escape_html(task.task_id.as_str()),
+                    escape_html(csrf),
+                    approval_id,
+                    step_id,
+                    step_id,
+                    step_id,
+                    approval_controls,
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "<article class=\"cr-approval\"><h3>{} · {}</h3><p><span class=\"cr-badge\">{}</span> · expires at epoch {}</p><p>{}</p><details><summary>Inspect exact tool arguments</summary><pre>{}</pre></details>{}{}</article>",
+                tool_name,
+                step_id,
+                risk,
+                request.expires_at_epoch_secs,
+                reason,
+                arguments,
+                decision,
+                actions,
+            )
+        }).collect::<Vec<_>>().join("\n");
+        format!("<section class=\"cr-card\"><h2>Human approvals</h2>{entries}</section>")
+    };
+    let cancel = if state.browser_session_token.is_some()
+        && !csrf.is_empty()
+        && !matches!(
+            task.state,
+            TaskState::Completed
+                | TaskState::PartiallyCompleted
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::TimedOut
+        ) {
+        format!(
+            "<form method=\"post\" action=\"/ui/tasks/{}/cancel\"><input type=\"hidden\" name=\"csrf_token\" value=\"{}\"><button class=\"cr-btn-danger\" type=\"submit\">Cancel task</button></form>",
+            escape_html(task.task_id.as_str()),
+            escape_html(csrf)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Task {} — RUSTED AI</title><link rel=\"stylesheet\" href=\"/assets/control_room.css\"></head><body><main class=\"cr-main\"><a class=\"cr-nav-btn\" href=\"/\">← Back to Control Room</a><section class=\"cr-card\"><p class=\"cr-eyebrow\">TASK INSPECTOR</p><h1>{}</h1><p><span class=\"cr-badge\">{}</span></p><p>{}</p><p class=\"cr-muted\">Updated at epoch seconds: {} · Pending approvals: {} · Artifacts: {}</p>{}</section>{}{}<section class=\"cr-card\"><h2>Audit Timeline</h2><ol>{}</ol></section>{}</main></body></html>",
+        escape_html(task.task_id.as_str()),
+        escape_html(task.task_id.as_str()),
+        escape_html(&task.state.to_string()),
+        escape_html(&task.objective),
+        task.updated_at_epoch_secs,
+        task.pending_approval_count,
+        detail.artifacts.len(),
+        task.terminal_summary
+            .as_deref()
+            .map(escape_html)
+            .unwrap_or_default(),
+        plan,
+        approvals,
+        events,
+        cancel,
+    )
+}
+
+fn escape_html(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&#x27;"),
+            _ => output.push(character),
+        }
+    }
+    output
 }
 
 async fn control_room_css_handler(State(state): State<AppState>) -> Response {
@@ -182,6 +907,301 @@ async fn control_room_css_handler(State(state): State<AppState>) -> Response {
         state.control_room_css,
     )
         .into_response()
+}
+
+async fn control_room_js_handler(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        state.control_room_js,
+    )
+        .into_response()
+}
+
+async fn brand_mark_svg_handler(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        state.brand_mark_svg,
+    )
+        .into_response()
+}
+
+fn validate_browser_json_post(state: &AppState, headers: &HeaderMap) -> Result<(), ApiRejection> {
+    state
+        .guard
+        .validate_origin(HttpMethod::Post, header_str(headers, header::ORIGIN))?;
+    validate_browser_session(state, headers)?;
+    state
+        .guard
+        .validate_csrf(header_str_by_name(headers, "x-csrf-token"))?;
+    Ok(())
+}
+
+async fn ui_api_health_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let health = state.handler.service().health().await?;
+    Ok(Json(health).into_response())
+}
+
+async fn ui_api_list_tasks_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let tasks = state
+        .handler
+        .service()
+        .list_tasks(TaskListQuery {
+            states: None,
+            limit: Some(100),
+            offset: Some(0),
+        })
+        .await?;
+    Ok(Json(tasks).into_response())
+}
+
+async fn ui_api_submit_task_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitTaskRequest>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    req.validate()?;
+    let created = state.handler.service().submit_task(req).await?;
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+async fn ui_api_task_detail_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let detail = state.handler.service().get_task_detail(&task_id).await?;
+    Ok(Json(detail).into_response())
+}
+
+async fn ui_api_cancel_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state.handler.service().cancel_task(&task_id).await?;
+    Ok(Json(summary).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiApprovalPayload {
+    approval_id: String,
+    step_id: String,
+    decision: String,
+    reviewer_note: Option<String>,
+    #[serde(default)]
+    confirm_high_or_critical: bool,
+}
+
+async fn ui_api_submit_approval_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<UiApprovalPayload>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let step_id = PlanStepId::new(payload.step_id).map_err(ApiError::from)?;
+    let detail = state.handler.service().get_task_detail(&task_id).await?;
+    let pending = detail
+        .approvals
+        .iter()
+        .find(|approval| {
+            approval.decision.is_none()
+                && approval.request.approval_id == payload.approval_id
+                && approval.request.step_id == step_id
+        })
+        .ok_or(ApiError::InvalidRequest {
+            message: "no pending approval exists for this task step".to_string(),
+        })?;
+    let decision = match payload.decision.as_str() {
+        "approve" | "approved" => ApprovalDecision::Approved,
+        "reject" | "rejected" => ApprovalDecision::Rejected,
+        _ => {
+            return Err(ApiError::InvalidRequest {
+                message: "decision must be approve/approved or reject/rejected".to_string(),
+            }
+            .into());
+        }
+    };
+    if decision == ApprovalDecision::Approved
+        && pending
+            .request
+            .capabilities
+            .contains(&Capability::WorkspaceCopyBack)
+    {
+        return Err(ApiError::InvalidRequest {
+            message: "workspace copy-back approval is disabled until the Control Room can display the complete staged diff".to_string(),
+        }
+        .into());
+    }
+    if decision == ApprovalDecision::Approved
+        && matches!(
+            pending.request.risk_tier,
+            rusted_types::RiskTier::High | rusted_types::RiskTier::Critical
+        )
+        && !payload.confirm_high_or_critical
+    {
+        return Err(ApiError::InvalidRequest {
+            message: "explicit high-risk confirmation is required".to_string(),
+        }
+        .into());
+    }
+    let req = SubmitApprovalRequest {
+        task_id,
+        step_id,
+        decision,
+        reviewer_note: payload.reviewer_note,
+    };
+    req.validate()?;
+    let summary = state.handler.service().submit_approval(req).await?;
+    Ok(Json(summary).into_response())
+}
+
+async fn ui_api_telemetry_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let snapshot = state.handler.service().telemetry_snapshot().await?;
+    Ok(Json(snapshot).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct VmFilesQuery {
+    path: Option<String>,
+}
+
+async fn ui_api_vm_files_handler(
+    State(state): State<AppState>,
+    Query(query): Query<VmFilesQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let listing = state
+        .handler
+        .service()
+        .list_guest_files(query.path.as_deref())
+        .await?;
+    Ok(Json(listing).into_response())
+}
+
+async fn ui_api_vm_screenshots_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let shots = state.handler.service().list_vm_screenshots().await?;
+    Ok(Json(shots).into_response())
+}
+
+async fn ui_api_vm_capture_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let entry = state.handler.service().capture_vm_screenshot().await?;
+    Ok(Json(entry).into_response())
+}
+
+async fn ui_api_vm_screenshot_bytes_handler(
+    State(state): State<AppState>,
+    Path(screenshot_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let payload = state
+        .handler
+        .service()
+        .get_vm_screenshot(&screenshot_id)
+        .await?;
+    let content_type = match payload.entry.media_type.as_str() {
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        _ => "image/png",
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        payload.bytes,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmActionPayload {
+    action: QuickActionKind,
+}
+
+async fn ui_api_vm_action_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<VmActionPayload>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let res = state
+        .handler
+        .service()
+        .trigger_quick_action(payload.action)
+        .await?;
+    Ok(Json(res).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    limit: Option<usize>,
+}
+
+async fn ui_api_logs_handler(
+    State(state): State<AppState>,
+    Query(query): Query<LogsQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let logs = state
+        .handler
+        .service()
+        .list_logs(query.limit.unwrap_or(200))
+        .await?;
+    Ok(Json(logs).into_response())
+}
+
+async fn ui_api_events_sse_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let rx = state.handler.service().subscribe_events(None)?;
+    Ok(build_sse_response(rx))
 }
 
 /// Validates loopback-only bind configuration at server startup and binds a [`TcpListener`].
@@ -452,7 +1472,12 @@ async fn events_sse_handler(
         None => None,
     };
     let rx = state.handler.subscribe_events(task_id)?;
+    Ok(build_sse_response(rx))
+}
 
+fn build_sse_response(
+    rx: tokio::sync::broadcast::Receiver<ControlRoomEvent>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let event_stream = stream::unfold(rx, |mut receiver| async move {
         loop {
             match receiver.recv().await {
@@ -481,7 +1506,7 @@ async fn events_sse_handler(
         }
     });
 
-    Ok(Sse::new(event_stream).keep_alive(KeepAlive::default()))
+    Sse::new(event_stream).keep_alive(KeepAlive::default())
 }
 
 #[cfg(all(test, feature = "axum-server"))]
@@ -675,7 +1700,9 @@ mod tests {
         let guard = ApiSecurityGuard::new(&bind, session, csrf, max_body_bytes)?;
         let service = Arc::new(RouterMockService::new());
         let handler = Arc::new(ControlRoomApiHandler::new(bind, guard, service));
-        Ok(build_router(AppState::new(handler)))
+        Ok(build_router(
+            AppState::new(handler).with_browser_credentials(TEST_SESSION_TOKEN, TEST_CSRF_TOKEN),
+        ))
     }
 
     #[tokio::test]
@@ -853,6 +1880,154 @@ mod tests {
             .unwrap_or_default();
         assert!(content_type.starts_with("text/event-stream"));
 
+        Ok(())
+    }
+    #[tokio::test]
+    async fn browser_control_room_renders_live_server_data_and_sets_http_only_session_cookie()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8484")
+            .body(Body::empty())?;
+        let response = app.oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(cookie.contains("rusted_session="));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        let body = to_bytes(response.into_body(), 128 * 1024).await?;
+        let html = String::from_utf8(body.to_vec())?;
+        assert!(html.contains("Autonomous Operations Console"));
+        assert!(html.contains("Live Environment"));
+        assert!(html.contains("System Telemetry"));
+        assert!(html.contains("AI Activity"));
+        assert!(html.contains("src=\"/assets/control_room.js\""));
+        assert!(html.contains("meta name=\"csrf-token\""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_route_returns_json_not_the_control_room_html_shell()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::HOST, "127.0.0.1:8484")
+            .body(Body::empty())?;
+        let response = app.oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(content_type.starts_with("application/json"));
+        let body = to_bytes(response.into_body(), 16 * 1024).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(json["payload"]["service_name"], "rusted-control-room");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_task_form_requires_same_origin_cookie_and_csrf_token()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/ui/tasks")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "objective=Inspect+the+guest&csrf_token={TEST_CSRF_TOKEN}"
+            )))?;
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+
+        let bad_csrf = Request::builder()
+            .method(Method::POST)
+            .uri("/ui/tasks")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(
+                "objective=Inspect+the+guest&csrf_token=incorrect-token",
+            ))?;
+        let response = app.oneshot(bad_csrf).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ui_api_routes_enforce_session_cookie_and_serve_assets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+
+        // Unauthenticated /ui/api/health must be rejected.
+        let unauth = Request::builder()
+            .method(Method::GET)
+            .uri("/ui/api/health")
+            .header(header::HOST, "127.0.0.1:8484")
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(unauth).await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated via HttpOnly cookie succeeds.
+        let authed = Request::builder()
+            .method(Method::GET)
+            .uri("/ui/api/health")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(authed).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Static assets return 200.
+        for asset in [
+            "/assets/control_room.css",
+            "/assets/control_room.js",
+            "/assets/rusted-ai-mark.svg",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(asset)
+                .header(header::HOST, "127.0.0.1:8484")
+                .body(Body::empty())?;
+            let r = app.clone().oneshot(req).await?;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
         Ok(())
     }
 }

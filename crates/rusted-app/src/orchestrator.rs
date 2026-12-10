@@ -5,9 +5,12 @@
 use crate::config::AppConfig;
 use rusted_agent::{AgentError, StepDispatchOutcome, TaskRecord, ToolDispatcher};
 use rusted_api::{
-    ApiError, ApiFuture, ArtifactPayload, ArtifactSummary, ControlRoomEvent, ControlRoomService,
-    HealthReport, HealthStatus, SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView,
-    TaskListQuery, TaskSummary,
+    ApiError, ApiFuture, ArtifactPayload, ArtifactSummary, ControlRoomEvent, ControlRoomLogEntry,
+    ControlRoomService, GpuTelemetry, GuestDirectoryListing, GuestFileEntry, GuestFileKind,
+    GuestVmTelemetry, HealthReport, HealthStatus, HostTelemetry, InferenceTelemetry, LogSeverity,
+    MetricState, QuickActionKind, QuickActionResult, SubmitApprovalRequest, SubmitTaskRequest,
+    TaskDetailView, TaskListQuery, TaskSummary, TelemetrySnapshot, VmScreenshotEntry,
+    VmScreenshotPayload,
 };
 use rusted_inference::InferenceEngine;
 use rusted_policy::{AuthorizedToolCall, PolicyContext};
@@ -38,11 +41,11 @@ use rusted_workspace::{
     CanonicalHostDir, ContentHash, GrantId, StagedWorkspace, StagingLimits, WorkspaceAccessMode,
     WorkspaceBroker, WorkspaceGrant,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -730,6 +733,20 @@ struct ActiveTaskEntry {
     persisted_audit_count: usize,
 }
 
+const MAX_CONTROL_ROOM_SCREENSHOTS: usize = 24;
+const MAX_CONTROL_ROOM_LOGS: usize = 500;
+
+#[derive(Debug, Default, Clone)]
+struct InferenceRunMetrics {
+    active: bool,
+    last_ttft_ms: Option<u64>,
+    last_tokens_per_sec: Option<f32>,
+    last_prompt_tokens: Option<u32>,
+    last_completion_tokens: Option<u32>,
+    last_load_ms: Option<u64>,
+    last_run_epoch_secs: Option<u64>,
+}
+
 /// Composed Control Room application service implementing [`rusted_api::ControlRoomService`].
 pub struct ComposedTaskService {
     config: AppConfig,
@@ -747,6 +764,13 @@ pub struct ComposedTaskService {
     artifact_seq: AtomicU64,
     invocation_seq: AtomicU64,
     recovery_seq: AtomicU64,
+    started_at: Instant,
+    screenshots: Mutex<VecDeque<(VmScreenshotEntry, Vec<u8>)>>,
+    screenshot_seq: AtomicU64,
+    logs: Arc<Mutex<VecDeque<ControlRoomLogEntry>>>,
+    log_seq: Arc<AtomicU64>,
+    cpu_sample: Mutex<Option<(u64, u64)>>,
+    inference_metrics: Arc<Mutex<InferenceRunMetrics>>,
 }
 
 impl ComposedTaskService {
@@ -793,6 +817,20 @@ impl ComposedTaskService {
         let (events_tx, _) = broadcast::channel(config.control_room.event_channel_capacity);
         let concurrency_limiter = Arc::new(Semaphore::new(config.limits.max_concurrent_tasks));
 
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CONTROL_ROOM_LOGS)));
+        let log_seq = Arc::new(AtomicU64::new(1));
+        push_log_entry(
+            &logs,
+            &log_seq,
+            LogSeverity::Info,
+            "api",
+            None,
+            format!(
+                "Control Room initialized (vm_ready={}, backend={:?})",
+                vm_ready, config.inference.backend
+            ),
+        );
+
         Ok(Self {
             config,
             inference,
@@ -809,6 +847,13 @@ impl ComposedTaskService {
             artifact_seq: AtomicU64::new(1),
             invocation_seq: AtomicU64::new(1),
             recovery_seq: AtomicU64::new(1),
+            started_at: Instant::now(),
+            screenshots: Mutex::new(VecDeque::with_capacity(MAX_CONTROL_ROOM_SCREENSHOTS)),
+            screenshot_seq: AtomicU64::new(1),
+            logs,
+            log_seq,
+            cpu_sample: Mutex::new(read_proc_stat_sample()),
+            inference_metrics: Arc::new(Mutex::new(InferenceRunMetrics::default())),
         })
     }
 
@@ -1155,7 +1200,18 @@ impl ControlRoomService for ComposedTaskService {
                     self.invocation_seq.fetch_add(1000, Ordering::Relaxed),
                 )),
                 allowed_tools: self.allowed_tool_definitions(),
+                logs: Arc::clone(&self.logs),
+                log_seq: Arc::clone(&self.log_seq),
+                inference_metrics: Arc::clone(&self.inference_metrics),
             };
+            push_log_entry(
+                &self.logs,
+                &self.log_seq,
+                LogSeverity::Info,
+                "orchestrator",
+                Some(task_id.as_str().to_string()),
+                format!("Task {} queued", task_id),
+            );
 
             {
                 let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
@@ -1678,6 +1734,717 @@ impl ControlRoomService for ComposedTaskService {
     ) -> Result<broadcast::Receiver<ControlRoomEvent>, ApiError> {
         Ok(self.events_tx.subscribe())
     }
+
+    fn telemetry_snapshot(&self) -> ApiFuture<'_, Result<TelemetrySnapshot, ApiError>> {
+        Box::pin(async move {
+            let collected_at_epoch_secs = epoch_secs();
+            let host = self.collect_host_telemetry();
+            let gpu = collect_gpu_telemetry().await;
+            let inference = self.collect_inference_telemetry().await;
+            let vm = self.collect_vm_telemetry().await;
+            Ok(TelemetrySnapshot {
+                collected_at_epoch_secs,
+                host,
+                gpu,
+                inference,
+                vm,
+            })
+        })
+    }
+
+    fn list_guest_files<'a>(
+        &'a self,
+        path: Option<&'a str>,
+    ) -> ApiFuture<'a, Result<GuestDirectoryListing, ApiError>> {
+        Box::pin(async move {
+            if !self.vm_ready.load(Ordering::Acquire) {
+                return Err(ApiError::ServiceUnavailable {
+                    message: "guest VM is offline; file browser unavailable".to_string(),
+                });
+            }
+            let target = sanitize_guest_dir_path(path.unwrap_or("/home/rusted"))?;
+            let req = VmGuestExecRequest {
+                program: "ls".to_string(),
+                args: vec![
+                    "-la".to_string(),
+                    "--time-style=long-iso".to_string(),
+                    target.clone(),
+                ],
+                working_dir: None,
+                max_output_bytes: 65_536,
+            };
+            let resp = self
+                .guest_client
+                .exec_guest_command(&req, Duration::from_secs(4))
+                .await
+                .map_err(|err| ApiError::ServiceUnavailable {
+                    message: format!("guest file listing failed: {err}"),
+                })?;
+            if resp.exit_code != 0 {
+                return Err(ApiError::InvalidRequest {
+                    message: format!(
+                        "guest ls failed (exit {}): {}",
+                        resp.exit_code,
+                        resp.stderr.trim()
+                    ),
+                });
+            }
+            let (entries, truncated) = parse_ls_output(&target, &resp.stdout, 200);
+            Ok(GuestDirectoryListing {
+                path: target,
+                entries,
+                truncated,
+            })
+        })
+    }
+
+    fn capture_vm_screenshot(&self) -> ApiFuture<'_, Result<VmScreenshotEntry, ApiError>> {
+        Box::pin(async move {
+            if !self.vm_ready.load(Ordering::Acquire) {
+                return Err(ApiError::ServiceUnavailable {
+                    message: "guest VM is offline; cannot capture screenshot".to_string(),
+                });
+            }
+            let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
+            let shot = self
+                .guest_client
+                .capture_screenshot(max_bytes, Duration::from_secs(5))
+                .await
+                .map_err(|err| ApiError::ServiceUnavailable {
+                    message: format!("screenshot capture failed: {err}"),
+                })?;
+            let entry = self.store_screenshot(shot, "manual");
+            push_log_entry(
+                &self.logs,
+                &self.log_seq,
+                LogSeverity::Info,
+                "vm",
+                None,
+                format!(
+                    "Captured VM screenshot {} ({} bytes)",
+                    entry.screenshot_id, entry.byte_len
+                ),
+            );
+            Ok(entry)
+        })
+    }
+
+    fn list_vm_screenshots(&self) -> ApiFuture<'_, Result<Vec<VmScreenshotEntry>, ApiError>> {
+        Box::pin(async move {
+            let guard = self.screenshots.lock().map_err(|_| ApiError::Internal)?;
+            Ok(guard.iter().map(|(entry, _)| entry.clone()).collect())
+        })
+    }
+
+    fn get_vm_screenshot<'a>(
+        &'a self,
+        screenshot_id: &'a str,
+    ) -> ApiFuture<'a, Result<VmScreenshotPayload, ApiError>> {
+        Box::pin(async move {
+            let guard = self.screenshots.lock().map_err(|_| ApiError::Internal)?;
+            guard
+                .iter()
+                .find(|(entry, _)| entry.screenshot_id == screenshot_id)
+                .map(|(entry, bytes)| VmScreenshotPayload {
+                    entry: entry.clone(),
+                    bytes: bytes.clone(),
+                })
+                .ok_or(ApiError::NotFound {
+                    resource: "vm_screenshot",
+                })
+        })
+    }
+
+    fn trigger_quick_action(
+        &self,
+        action: QuickActionKind,
+    ) -> ApiFuture<'_, Result<QuickActionResult, ApiError>> {
+        Box::pin(async move {
+            if !self.vm_ready.load(Ordering::Acquire) {
+                return Err(ApiError::ServiceUnavailable {
+                    message: "guest VM is offline; quick actions unavailable".to_string(),
+                });
+            }
+            match action {
+                QuickActionKind::CaptureScreenshot => {
+                    let entry = self.capture_vm_screenshot().await?;
+                    Ok(QuickActionResult {
+                        action,
+                        ok: true,
+                        message: format!("Captured {}", entry.screenshot_id),
+                        screenshot: Some(entry),
+                    })
+                }
+                QuickActionKind::OpenTerminal
+                | QuickActionKind::OpenBrowser
+                | QuickActionKind::OpenFileManager => {
+                    let args: Vec<String> = match action {
+                        QuickActionKind::OpenTerminal => vec![
+                            "-f".to_string(),
+                            "xfce4-terminal".to_string(),
+                            "--display=:0".to_string(),
+                        ],
+                        QuickActionKind::OpenBrowser => vec![
+                            "-f".to_string(),
+                            "firefox".to_string(),
+                            "--display=:0".to_string(),
+                            "about:blank".to_string(),
+                        ],
+                        QuickActionKind::OpenFileManager => vec![
+                            "-f".to_string(),
+                            "thunar".to_string(),
+                            "--display=:0".to_string(),
+                        ],
+                        QuickActionKind::CaptureScreenshot => unreachable!(),
+                    };
+                    let req = VmGuestExecRequest {
+                        program: "setsid".to_string(),
+                        args,
+                        working_dir: None,
+                        max_output_bytes: 2048,
+                    };
+                    let resp = self
+                        .guest_client
+                        .exec_guest_command(&req, Duration::from_secs(4))
+                        .await
+                        .map_err(|err| ApiError::ServiceUnavailable {
+                            message: format!("guest quick action failed: {err}"),
+                        })?;
+                    let ok = resp.exit_code == 0;
+                    let msg = if ok {
+                        format!("Dispatched {:?} inside guest", action)
+                    } else {
+                        format!("Guest exited {} ({})", resp.exit_code, resp.stderr.trim())
+                    };
+                    push_log_entry(
+                        &self.logs,
+                        &self.log_seq,
+                        if ok {
+                            LogSeverity::Info
+                        } else {
+                            LogSeverity::Warn
+                        },
+                        "vm",
+                        None,
+                        msg.clone(),
+                    );
+                    Ok(QuickActionResult {
+                        action,
+                        ok,
+                        message: msg,
+                        screenshot: None,
+                    })
+                }
+            }
+        })
+    }
+
+    fn list_logs(&self, limit: usize) -> ApiFuture<'_, Result<Vec<ControlRoomLogEntry>, ApiError>> {
+        Box::pin(async move {
+            let cap = limit.clamp(1, MAX_CONTROL_ROOM_LOGS);
+            let guard = self.logs.lock().map_err(|_| ApiError::Internal)?;
+            Ok(guard.iter().take(cap).cloned().collect())
+        })
+    }
+}
+
+impl ComposedTaskService {
+    fn store_screenshot(&self, shot: ImageInput, source: &str) -> VmScreenshotEntry {
+        let seq = self.screenshot_seq.fetch_add(1, Ordering::Relaxed);
+        let screenshot_id = format!("shot-{seq}");
+        let (width, height) = probe_png_dimensions(&shot.bytes);
+        let media_type = match shot.format {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Webp => "image/webp",
+        }
+        .to_string();
+        let entry = VmScreenshotEntry {
+            screenshot_id,
+            captured_at_epoch_secs: epoch_secs(),
+            media_type,
+            width,
+            height,
+            byte_len: shot.bytes.len() as u64,
+            source: source.to_string(),
+        };
+        if let Ok(mut guard) = self.screenshots.lock() {
+            if guard.len() >= MAX_CONTROL_ROOM_SCREENSHOTS {
+                guard.pop_back();
+            }
+            guard.push_front((entry.clone(), shot.bytes));
+        }
+        entry
+    }
+
+    fn collect_host_telemetry(&self) -> HostTelemetry {
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let (ram_used_mib, ram_total_mib) = read_proc_meminfo();
+        let cpu_percent = self.sample_host_cpu_percent();
+        let (cpu_temp_c, cpu_temp_label) = read_host_cpu_temp();
+        let state = if ram_total_mib.is_some() || cpu_percent.is_some() {
+            MetricState::Live
+        } else {
+            MetricState::Unavailable
+        };
+        HostTelemetry {
+            state,
+            source: "/proc/meminfo, /proc/stat, /sys/class/thermal".to_string(),
+            cpu_percent,
+            ram_used_mib,
+            ram_total_mib,
+            cpu_temp_c,
+            cpu_temp_label,
+            uptime_secs,
+            reason: (state == MetricState::Unavailable)
+                .then(|| "host /proc metrics unreadable".to_string()),
+        }
+    }
+
+    fn sample_host_cpu_percent(&self) -> Option<f32> {
+        let current = read_proc_stat_sample()?;
+        let mut prev_guard = self.cpu_sample.lock().ok()?;
+        let prev = *prev_guard;
+        *prev_guard = Some(current);
+        let (prev_total, prev_idle) = prev?;
+        let total_delta = current.0.saturating_sub(prev_total);
+        let idle_delta = current.1.saturating_sub(prev_idle);
+        if total_delta == 0 {
+            return None;
+        }
+        let busy = total_delta.saturating_sub(idle_delta) as f32;
+        Some(((busy / total_delta as f32) * 100.0).clamp(0.0, 100.0))
+    }
+
+    async fn collect_inference_telemetry(&self) -> InferenceTelemetry {
+        let status = self.inference.status();
+        let snapshot = self
+            .inference_metrics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let model_name = self
+            .config
+            .inference
+            .model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Gemma4-E2B-it-Q4_K_M")
+            .to_string();
+        let backend = format!("{:?}", self.config.inference.backend).to_lowercase();
+        let state = if status.loaded {
+            MetricState::Live
+        } else {
+            MetricState::Unavailable
+        };
+        let activity = if snapshot.active {
+            "active"
+        } else if status.loaded {
+            "idle"
+        } else {
+            "not_loaded"
+        }
+        .to_string();
+        InferenceTelemetry {
+            state,
+            source: "rusted-inference".to_string(),
+            activity,
+            model_name,
+            backend,
+            context_length: self.config.inference.context_length,
+            last_ttft_ms: snapshot.last_ttft_ms,
+            last_tokens_per_sec: snapshot.last_tokens_per_sec,
+            last_prompt_tokens: snapshot.last_prompt_tokens,
+            last_completion_tokens: snapshot.last_completion_tokens,
+            last_load_ms: snapshot.last_load_ms,
+            last_run_epoch_secs: snapshot.last_run_epoch_secs,
+            reason: (!status.loaded).then(|| "inference model not loaded".to_string()),
+        }
+    }
+
+    async fn collect_vm_telemetry(&self) -> GuestVmTelemetry {
+        let egress = format!("{:?}", self.guest_client.egress_state()).to_lowercase();
+        if !self.vm_ready.load(Ordering::Acquire) {
+            return GuestVmTelemetry {
+                state: MetricState::Unavailable,
+                source: "rusted-guest-agent".to_string(),
+                vm_id: self.config.vm.vm_id.clone(),
+                cpu_percent: None,
+                ram_used_mib: None,
+                ram_total_mib: None,
+                disk_used_mib: None,
+                disk_total_mib: None,
+                network_egress: egress,
+                reason: Some("Guest VM is offline / not provisioned".to_string()),
+            };
+        }
+        let free_req = VmGuestExecRequest {
+            program: "free".to_string(),
+            args: vec!["-m".to_string()],
+            working_dir: None,
+            max_output_bytes: 2048,
+        };
+        let df_req = VmGuestExecRequest {
+            program: "df".to_string(),
+            args: vec!["-m".to_string(), "/".to_string()],
+            working_dir: None,
+            max_output_bytes: 2048,
+        };
+        let load_req = VmGuestExecRequest {
+            program: "cat".to_string(),
+            args: vec!["/proc/loadavg".to_string()],
+            working_dir: None,
+            max_output_bytes: 512,
+        };
+        let free_res = self
+            .guest_client
+            .exec_guest_command(&free_req, Duration::from_secs(3))
+            .await;
+        let df_res = self
+            .guest_client
+            .exec_guest_command(&df_req, Duration::from_secs(3))
+            .await;
+        let load_res = self
+            .guest_client
+            .exec_guest_command(&load_req, Duration::from_secs(3))
+            .await;
+
+        match (free_res, df_res, load_res) {
+            (Ok(free_out), Ok(df_out), Ok(load_out))
+                if free_out.exit_code == 0 && df_out.exit_code == 0 && load_out.exit_code == 0 =>
+            {
+                let mem_parts: Vec<u64> = free_out
+                    .stdout
+                    .lines()
+                    .find(|l| l.starts_with("Mem:"))
+                    .map(|l| {
+                        l.split_whitespace()
+                            .skip(1)
+                            .filter_map(|s| s.parse::<u64>().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let disk_parts: Vec<u64> = df_out
+                    .stdout
+                    .lines()
+                    .nth(1)
+                    .map(|l| {
+                        l.split_whitespace()
+                            .skip(1)
+                            .filter_map(|s| s.parse::<u64>().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let load1 = load_out
+                    .stdout
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .map(|l| (l * 100.0).clamp(0.0, 100.0));
+                GuestVmTelemetry {
+                    state: MetricState::Live,
+                    source: "rusted-guest-agent (free, df, /proc/loadavg)".to_string(),
+                    vm_id: self.config.vm.vm_id.clone(),
+                    cpu_percent: load1,
+                    ram_total_mib: mem_parts.first().copied(),
+                    ram_used_mib: mem_parts.get(1).copied(),
+                    disk_total_mib: disk_parts.first().copied(),
+                    disk_used_mib: disk_parts.get(1).copied(),
+                    network_egress: egress,
+                    reason: None,
+                }
+            }
+            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => GuestVmTelemetry {
+                state: MetricState::Error,
+                source: "rusted-guest-agent".to_string(),
+                vm_id: self.config.vm.vm_id.clone(),
+                cpu_percent: None,
+                ram_used_mib: None,
+                ram_total_mib: None,
+                disk_used_mib: None,
+                disk_total_mib: None,
+                network_egress: egress,
+                reason: Some(err.to_string()),
+            },
+            _ => GuestVmTelemetry {
+                state: MetricState::Error,
+                source: "rusted-guest-agent".to_string(),
+                vm_id: self.config.vm.vm_id.clone(),
+                cpu_percent: None,
+                ram_used_mib: None,
+                ram_total_mib: None,
+                disk_used_mib: None,
+                disk_total_mib: None,
+                network_egress: egress,
+                reason: Some("guest telemetry command returned non-zero exit".to_string()),
+            },
+        }
+    }
+}
+
+fn push_log_entry(
+    logs: &Mutex<VecDeque<ControlRoomLogEntry>>,
+    seq: &AtomicU64,
+    severity: LogSeverity,
+    source: &str,
+    task_id: Option<String>,
+    message: String,
+) {
+    let entry = ControlRoomLogEntry {
+        seq: seq.fetch_add(1, Ordering::Relaxed),
+        timestamp_epoch_secs: epoch_secs(),
+        severity,
+        source: source.to_string(),
+        task_id,
+        message: redact_secrets(&message),
+    };
+    if let Ok(mut guard) = logs.lock() {
+        if guard.len() >= MAX_CONTROL_ROOM_LOGS {
+            guard.pop_back();
+        }
+        guard.push_front(entry);
+    }
+}
+
+fn sanitize_guest_dir_path(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || !trimmed.starts_with('/') {
+        return Err(ApiError::InvalidRequest {
+            message: "guest directory path must be an absolute path".to_string(),
+        });
+    }
+    if trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(ApiError::InvalidRequest {
+            message: "guest directory path contains disallowed characters or traversal".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_ls_output(base: &str, stdout: &str, limit: usize) -> (Vec<GuestFileEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let prefix = base.trim_end_matches('/');
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("total ") || trimmed.is_empty() {
+            continue;
+        }
+        let mut iter = trimmed.split_whitespace();
+        let Some(perms) = iter.next() else { continue };
+        let Some(_links) = iter.next() else { continue };
+        let Some(_owner) = iter.next() else { continue };
+        let Some(_group) = iter.next() else { continue };
+        let Some(size_str) = iter.next() else {
+            continue;
+        };
+        let Some(date_str) = iter.next() else {
+            continue;
+        };
+        let Some(time_str) = iter.next() else {
+            continue;
+        };
+        let rest: Vec<&str> = iter.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let joined_name = rest.join(" ");
+        let name = joined_name
+            .split(" -> ")
+            .next()
+            .unwrap_or(&joined_name)
+            .to_string();
+        if name == "." || name == ".." {
+            continue;
+        }
+        if entries.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let size_bytes = size_str.parse::<u64>().unwrap_or(0);
+        let modified = format!("{date_str} {time_str}");
+        let kind = match perms.chars().next() {
+            Some('d') => GuestFileKind::Directory,
+            Some('l') => GuestFileKind::Symlink,
+            Some('-') => GuestFileKind::File,
+            _ => GuestFileKind::Other,
+        };
+        let path = if prefix.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{prefix}/{name}")
+        };
+        entries.push(GuestFileEntry {
+            name,
+            path,
+            kind,
+            size_bytes,
+            modified,
+            permissions: perms.to_string(),
+        });
+    }
+    (entries, truncated)
+}
+
+fn probe_png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (Some(w), Some(h));
+    }
+    (None, None)
+}
+
+fn read_proc_stat_sample() -> Option<(u64, u64)> {
+    let content = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let nums: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let total: u64 = nums.iter().sum();
+    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    Some((total, idle))
+}
+
+fn read_proc_meminfo() -> (Option<u64>, Option<u64>) {
+    let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
+        return (None, None);
+    };
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    match (total_kib, avail_kib) {
+        (Some(total), Some(avail)) => {
+            let used_mib = total.saturating_sub(avail) / 1024;
+            let total_mib = total / 1024;
+            (Some(used_mib), Some(total_mib))
+        }
+        _ => (None, None),
+    }
+}
+
+fn read_host_cpu_temp() -> (Option<f32>, Option<String>) {
+    let Ok(entries) = std::fs::read_dir("/sys/class/thermal") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        let kind_trimmed = kind.trim();
+        let is_cpu_zone = kind_trimmed.contains("pkg")
+            || kind_trimmed.contains("Tctl")
+            || kind_trimmed.contains("k10temp")
+            || kind_trimmed.contains("x86_pkg_temp")
+            || kind_trimmed.contains("acpitz");
+        if is_cpu_zone
+            && let Ok(raw) = std::fs::read_to_string(path.join("temp"))
+            && let Ok(millideg) = raw.trim().parse::<f32>()
+        {
+            return (Some(millideg / 1000.0), Some(kind_trimmed.to_string()));
+        }
+    }
+    (None, None)
+}
+
+async fn collect_gpu_telemetry() -> GpuTelemetry {
+    let cmd = tokio::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output();
+    match tokio::time::timeout(Duration::from_secs(2), cmd).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout.lines().next().unwrap_or_default().trim();
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            if cols.len() >= 6 {
+                return GpuTelemetry {
+                    state: MetricState::Live,
+                    source: "nvidia-smi".to_string(),
+                    name: Some(cols[0].to_string()),
+                    vram_used_mib: cols[1].parse::<u64>().ok(),
+                    vram_total_mib: cols[2].parse::<u64>().ok(),
+                    utilization_percent: cols[3].parse::<f32>().ok(),
+                    gpu_temp_c: cols[4].parse::<f32>().ok(),
+                    vram_temp_c: None,
+                    power_draw_w: cols[5].parse::<f32>().ok(),
+                    reason: None,
+                };
+            }
+            GpuTelemetry {
+                state: MetricState::Error,
+                source: "nvidia-smi".to_string(),
+                name: None,
+                utilization_percent: None,
+                vram_used_mib: None,
+                vram_total_mib: None,
+                gpu_temp_c: None,
+                vram_temp_c: None,
+                power_draw_w: None,
+                reason: Some("unexpected nvidia-smi CSV output".to_string()),
+            }
+        }
+        Ok(Ok(output)) => GpuTelemetry {
+            state: MetricState::Unavailable,
+            source: "nvidia-smi".to_string(),
+            name: None,
+            utilization_percent: None,
+            vram_used_mib: None,
+            vram_total_mib: None,
+            gpu_temp_c: None,
+            vram_temp_c: None,
+            power_draw_w: None,
+            reason: Some(format!("nvidia-smi exited {}", output.status)),
+        },
+        Ok(Err(err)) => GpuTelemetry {
+            state: MetricState::Unavailable,
+            source: "nvidia-smi".to_string(),
+            name: None,
+            utilization_percent: None,
+            vram_used_mib: None,
+            vram_total_mib: None,
+            gpu_temp_c: None,
+            vram_temp_c: None,
+            power_draw_w: None,
+            reason: Some(format!("nvidia-smi unavailable: {err}")),
+        },
+        Err(_) => GpuTelemetry {
+            state: MetricState::Error,
+            source: "nvidia-smi".to_string(),
+            name: None,
+            utilization_percent: None,
+            vram_used_mib: None,
+            vram_total_mib: None,
+            gpu_temp_c: None,
+            vram_temp_c: None,
+            power_draw_w: None,
+            reason: Some("nvidia-smi timed out".to_string()),
+        },
+    }
 }
 
 #[derive(Clone)]
@@ -1691,6 +2458,9 @@ struct TaskRunnerContext {
     artifact_seq: Arc<AtomicU64>,
     invocation_seq: Arc<AtomicU64>,
     allowed_tools: Vec<ToolDefinition>,
+    logs: Arc<Mutex<VecDeque<ControlRoomLogEntry>>>,
+    log_seq: Arc<AtomicU64>,
+    inference_metrics: Arc<Mutex<InferenceRunMetrics>>,
 }
 
 async fn run_task_loop(
@@ -1773,13 +2543,60 @@ async fn run_task_loop(
         .with_tools(ctx.allowed_tools.clone())
         .with_tool_choice(ToolChoiceMode::Auto);
 
-        let inf_resp = match ctx
+        if let Ok(mut guard) = ctx.inference_metrics.lock() {
+            guard.active = true;
+        }
+        let inf_started = Instant::now();
+        let inf_res = ctx
             .inference
             .infer_cancellable(inf_req, inference_cancel_rx.clone())
-            .await
-        {
-            Ok(resp) => resp,
+            .await;
+        let inf_elapsed_ms = inf_started.elapsed().as_millis() as u64;
+        if let Ok(mut guard) = ctx.inference_metrics.lock() {
+            guard.active = false;
+            if let Ok(ref resp) = inf_res {
+                guard.last_ttft_ms = Some(inf_elapsed_ms);
+                guard.last_run_epoch_secs = Some(epoch_secs());
+                if let Some(usage) = resp.usage {
+                    guard.last_prompt_tokens =
+                        Some(u32::try_from(usage.prompt_tokens).unwrap_or(u32::MAX));
+                    guard.last_completion_tokens =
+                        Some(u32::try_from(usage.completion_tokens).unwrap_or(u32::MAX));
+                    if inf_elapsed_ms > 0 && usage.completion_tokens > 0 {
+                        guard.last_tokens_per_sec = Some(
+                            (usage.completion_tokens as f32) / (inf_elapsed_ms as f32 / 1000.0),
+                        );
+                    }
+                }
+            }
+        }
+        let inf_resp = match inf_res {
+            Ok(resp) => {
+                let (p_tok, c_tok) = resp
+                    .usage
+                    .map(|u| (u.prompt_tokens, u.completion_tokens))
+                    .unwrap_or((0, 0));
+                push_log_entry(
+                    &ctx.logs,
+                    &ctx.log_seq,
+                    LogSeverity::Info,
+                    "inference",
+                    Some(task_id.as_str().to_string()),
+                    format!(
+                        "Inference turn completed in {inf_elapsed_ms}ms (prompt={p_tok} tok, completion={c_tok} tok)"
+                    ),
+                );
+                resp
+            }
             Err(err) => {
+                push_log_entry(
+                    &ctx.logs,
+                    &ctx.log_seq,
+                    LogSeverity::Error,
+                    "inference",
+                    Some(task_id.as_str().to_string()),
+                    format!("Inference turn failed: {err}"),
+                );
                 let target = if is_task_cancelled(&ctx.active_tasks, &task_id) {
                     TaskState::Cancelled
                 } else {

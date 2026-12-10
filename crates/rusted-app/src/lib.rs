@@ -3,6 +3,8 @@
 
 pub mod benchmark;
 pub mod config;
+#[cfg(all(feature = "desktop", feature = "axum-server"))]
+pub mod desktop;
 pub mod logging;
 pub mod orchestrator;
 
@@ -307,11 +309,25 @@ impl ApplicationRuntime {
         ))
     }
 
+    /// Returns the desktop session token for the loopback Control Room.
+    #[must_use]
+    pub fn session_token_for_desktop(&self) -> &str {
+        &self.session_token
+    }
+
+    /// Returns the desktop CSRF token for the loopback Control Room.
+    #[must_use]
+    pub fn csrf_token_for_desktop(&self) -> &str {
+        &self.csrf_token
+    }
+
     /// Serves the loopback-only Control Room Axum HTTP/SSE server until shutdown.
     #[cfg(feature = "axum-server")]
     pub async fn serve_control_room(&self) -> anyhow::Result<()> {
         let state = rusted_api::AppState::new(Arc::clone(&self.api_handler))
             .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
+            .with_control_room_js(rusted_ui::CONTROL_ROOM_JS)
+            .with_brand_mark_svg(rusted_ui::RUSTED_AI_MARK_SVG)
             .with_browser_credentials(self.session_token.clone(), self.csrf_token.clone());
         rusted_api::serve_control_room(state)
             .await
