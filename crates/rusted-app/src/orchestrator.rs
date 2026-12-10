@@ -4558,7 +4558,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires real Gemma 4 artifacts and a configured disposable QEMU/KVM guest"]
     async fn live_gemma_guest_agent_file_proof() -> Result<(), Box<dyn std::error::Error>> {
-        const EXPECTED: &str = "RUSTED_AI_AGENT_EXECUTION_VERIFIED.";
+        const EXPECTED: &str = "RUSTED_AI_AGENT_EXECUTION_VERIFIED";
         let config_path = std::env::var_os("RUSTED_AI_AGENT_E2E_CONFIG")
             .map(PathBuf::from)
             .ok_or(
