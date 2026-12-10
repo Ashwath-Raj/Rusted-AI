@@ -77,6 +77,8 @@ pub fn startup(config_path: Option<&Path>) -> anyhow::Result<AppRuntime> {
         stream_channel_capacity: config.inference.stream_channel_capacity,
         default_timeout_secs: config.limits.default_tool_timeout_secs,
         default_sampling: config.inference.sampling.clone(),
+        max_num_seqs: 1,
+        gpu_layers: None,
     };
     let inference = Arc::new(MistralRsEngine::new(engine_config)?);
 

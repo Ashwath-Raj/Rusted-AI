@@ -100,6 +100,10 @@ where
             max_tokens: 64,
             ..SamplingProfile::default()
         },
+        max_num_seqs: 1,
+        gpu_layers: std::env::var("RUSTED_GPU_LAYERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok()),
     })
 }
 

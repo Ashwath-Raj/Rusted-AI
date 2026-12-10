@@ -27,8 +27,9 @@ use crate::engine::{
 use crate::error::InferenceError;
 use crate::parser::{ToolCallStreamAccumulator, parse_native_tool_calls};
 use mistralrs::{
-    ChatCompletionResponse, Function, GgufModelBuilder, Model, MultimodalMessages, RequestBuilder,
-    Response, SamplingParams, TextMessageRole, Tool, ToolCallResponse, ToolChoice, ToolType, Usage,
+    ChatCompletionResponse, DeviceLayerMapMetadata, DeviceMapMetadata, Function, GgufModelBuilder,
+    Model, MultimodalMessages, RequestBuilder, Response, SamplingParams, TextMessageRole, Tool,
+    ToolCallResponse, ToolChoice, ToolType, Usage,
 };
 use rusted_types::{
     CONTRACT_SCHEMA_VERSION, FinishReason, ImageFormat, ImageInput, InferenceBackendKind,
@@ -178,10 +179,17 @@ impl BackendLoader for GgufMistralLoader {
             let mut builder = GgufModelBuilder::new(model_dir, vec![model_file])
                 .with_mmproj_files(vec![mmproj_file])
                 .with_max_model_len(config.context_length as usize)
+                .with_max_num_seqs(config.max_num_seqs)
+                .with_prefix_cache_n(None)
                 .with_tok_model_id(tok_str);
 
             if config.backend == InferenceBackendKind::Cpu {
                 builder = builder.with_force_cpu();
+            } else if let Some(layers) = config.gpu_layers {
+                builder =
+                    builder.with_device_mapping(DeviceMapMetadata::from_num_device_layers(vec![
+                        DeviceLayerMapMetadata { ordinal: 0, layers },
+                    ]));
             }
 
             let model = builder

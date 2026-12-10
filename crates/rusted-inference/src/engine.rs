@@ -86,6 +86,10 @@ pub struct InferenceEngineConfig {
     pub default_timeout_secs: u64,
     /// Default sampling profile for requests.
     pub default_sampling: SamplingProfile,
+    /// Maximum concurrent sequences allocated in the KV/activation cache (`>= 1`).
+    pub max_num_seqs: usize,
+    /// Optional explicit CUDA transformer layer count (when `None`, uses automatic device mapping).
+    pub gpu_layers: Option<usize>,
 }
 
 impl InferenceEngineConfig {
@@ -109,6 +113,8 @@ impl InferenceEngineConfig {
             stream_channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             default_timeout_secs: 60,
             default_sampling: SamplingProfile::default(),
+            max_num_seqs: 1,
+            gpu_layers: None,
         }
     }
 
@@ -175,6 +181,16 @@ impl InferenceEngineConfig {
         if self.backend == InferenceBackendKind::Cuda && !cfg!(feature = "cuda") {
             return Err(InferenceError::BackendUnavailable {
                 message: "CUDA backend requested, but `rusted-inference` was built without the `cuda` feature".to_string(),
+            });
+        }
+        if self.max_num_seqs == 0 || self.max_num_seqs > 32 {
+            return Err(InferenceError::InvalidConfig {
+                message: "max_num_seqs must be within 1..=32".to_string(),
+            });
+        }
+        if self.gpu_layers.is_some_and(|n| n > 256) {
+            return Err(InferenceError::InvalidConfig {
+                message: "gpu_layers must be <= 256".to_string(),
             });
         }
         self.default_sampling.validate()?;

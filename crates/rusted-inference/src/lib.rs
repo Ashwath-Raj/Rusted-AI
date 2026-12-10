@@ -64,6 +64,8 @@ mod tests {
             stream_channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             default_timeout_secs: 60,
             default_sampling: SamplingProfile::default(),
+            max_num_seqs: 1,
+            gpu_layers: None,
         }
     }
 
