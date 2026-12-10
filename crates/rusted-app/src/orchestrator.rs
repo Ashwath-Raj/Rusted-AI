@@ -3191,7 +3191,8 @@ async fn transition_and_persist(
     step_id: Option<PlanStepId>,
     reason: &str,
 ) -> bool {
-    let (prev, new_state, plan, new_events, new_audit_len) = {
+    let mut transition_failure = None;
+    let transition = {
         let Ok(mut guard) = ctx.active_tasks.lock() else {
             return false;
         };
@@ -3199,31 +3200,59 @@ async fn transition_and_persist(
             return false;
         };
         let prev = entry.record.state();
+        let previous_record = entry.record.clone();
         if let Err(err) = entry.record.transition(next, step_id, reason) {
-            push_log_entry(
-                &ctx.logs,
-                &ctx.log_seq,
-                LogSeverity::Error,
-                "orchestrator",
-                Some(task_id.as_str().to_string()),
-                format!("Rejected task transition to {next}: {err}"),
-            );
-            return false;
-        }
-        let prev_len = entry.persisted_audit_count;
-        let all = entry.record.audit_log();
-        let delta = if prev_len <= all.len() {
-            all[prev_len..].to_vec()
+            transition_failure = Some((
+                prev,
+                format!("Rejected transition from {prev} to {next}: {err}"),
+            ));
+            None
         } else {
-            Vec::new()
-        };
-        (
-            prev,
-            entry.record.state(),
-            entry.record.plan().cloned(),
-            delta,
-            all.len(),
-        )
+            let prev_len = entry.persisted_audit_count;
+            let all = entry.record.audit_log();
+            let delta = if prev_len <= all.len() {
+                all[prev_len..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Some((
+                prev,
+                entry.record.state(),
+                entry.record.plan().cloned(),
+                delta,
+                all.len(),
+                previous_record,
+            ))
+        }
+    };
+    let Some((prev, new_state, plan, new_events, new_audit_len, previous_record)) = transition
+    else {
+        let (prev, message) = transition_failure.unwrap_or((
+            TaskState::Queued,
+            "task transition failed without a diagnostic".to_string(),
+        ));
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Error,
+            "orchestrator",
+            Some(task_id.as_str().to_string()),
+            message.clone(),
+        );
+        let can_fail = prev != TaskState::Queued
+            && prev.can_transition_to(TaskState::Failed)
+            && next != TaskState::Failed;
+        if can_fail {
+            let _ = Box::pin(transition_and_persist(
+                ctx,
+                task_id,
+                TaskState::Failed,
+                None,
+                &message,
+            ))
+            .await;
+        }
+        return false;
     };
 
     if let Err(err) = ctx
@@ -3238,6 +3267,13 @@ async fn transition_and_persist(
         )
         .await
     {
+        if let Ok(mut guard) = ctx.active_tasks.lock()
+            && let Some(entry) = guard.get_mut(task_id.as_str())
+            && entry.record.state() == new_state
+            && entry.record.audit_log().len() == new_audit_len
+        {
+            entry.record = previous_record;
+        }
         push_log_entry(
             &ctx.logs,
             &ctx.log_seq,
@@ -3246,6 +3282,25 @@ async fn transition_and_persist(
             Some(task_id.as_str().to_string()),
             format!("Failed to persist task transition to {new_state}: {err}"),
         );
+        let can_fail = prev != TaskState::Queued
+            && prev.can_transition_to(TaskState::Failed)
+            && !matches!(
+                new_state,
+                TaskState::Failed | TaskState::Cancelled | TaskState::TimedOut
+            );
+        if can_fail {
+            let failure = redact_secrets(&format!(
+                "could not persist transition to {new_state}; task marked failed: {err}"
+            ));
+            let _ = Box::pin(transition_and_persist(
+                ctx,
+                task_id,
+                TaskState::Failed,
+                None,
+                &failure,
+            ))
+            .await;
+        }
         return false;
     }
 
@@ -3271,25 +3326,46 @@ async fn attach_plan_and_persist(
     task_id: &TaskId,
     plan: &TaskPlan,
 ) -> bool {
-    {
-        let Ok(mut guard) = ctx.active_tasks.lock() else {
-            return false;
-        };
-        let Some(entry) = guard.get_mut(task_id.as_str()) else {
-            return false;
-        };
-        if entry.record.attach_plan(plan.clone()).is_err() {
-            return false;
-        }
+    let attach_error = match ctx.active_tasks.lock() {
+        Ok(mut guard) => match guard.get_mut(task_id.as_str()) {
+            Some(entry) => entry
+                .record
+                .attach_plan(plan.clone())
+                .err()
+                .map(|err| format!("could not attach inference plan: {err}")),
+            None => Some("task disappeared before plan attachment".to_string()),
+        },
+        Err(_) => Some("task state lock was poisoned before plan attachment".to_string()),
+    };
+    if let Some(message) = attach_error {
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Error,
+            "orchestrator",
+            Some(task_id.as_str().to_string()),
+            message.clone(),
+        );
+        let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &message).await;
+        return false;
     }
 
-    if ctx
+    if let Err(err) = ctx
         .storage
         .tasks
         .update_task_state_and_audit(task_id, TaskState::Planning, Some(plan), None, &[])
         .await
-        .is_err()
     {
+        let message = redact_secrets(&format!("failed to persist inferred plan: {err}"));
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Error,
+            "storage",
+            Some(task_id.as_str().to_string()),
+            message.clone(),
+        );
+        let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &message).await;
         return false;
     }
 
@@ -3544,6 +3620,7 @@ mod tests {
     use super::*;
     use crate::ApplicationRuntime;
     use rusted_inference::{InferenceEngineConfig, MockInferenceEngine};
+    use rusted_storage::{PersistedTask, RecoveryRecord, TaskListFilter, ToolInvocationRecord};
     use rusted_types::{
         DEFAULT_MAX_DECODED_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION,
         DEFAULT_STREAM_CHANNEL_CAPACITY, InferenceBackendKind, RawToolCallProposal,
@@ -3585,6 +3662,96 @@ mod tests {
         active_calls: AtomicUsize,
         max_observed_calls: AtomicUsize,
         delay: Duration,
+    }
+
+    struct FailOnceOnCompletionStore {
+        inner: Arc<InMemoryTaskStore>,
+        fail_completion: std::sync::atomic::AtomicBool,
+    }
+
+    impl TaskRepository for FailOnceOnCompletionStore {
+        fn create_task<'a>(
+            &'a self,
+            task: &'a PersistedTask,
+        ) -> rusted_storage::StorageFuture<'a, Result<(), StorageError>> {
+            self.inner.create_task(task)
+        }
+
+        fn get_task<'a>(
+            &'a self,
+            task_id: &'a TaskId,
+        ) -> rusted_storage::StorageFuture<'a, Result<Option<PersistedTask>, StorageError>>
+        {
+            self.inner.get_task(task_id)
+        }
+
+        fn list_tasks<'a>(
+            &'a self,
+            filter: TaskListFilter,
+        ) -> rusted_storage::StorageFuture<'a, Result<Vec<PersistedTask>, StorageError>> {
+            self.inner.list_tasks(filter)
+        }
+
+        fn update_task_state_and_audit<'a>(
+            &'a self,
+            task_id: &'a TaskId,
+            new_state: TaskState,
+            plan: Option<&'a TaskPlan>,
+            terminal_summary: Option<&'a str>,
+            events: &'a [TaskAuditEvent],
+        ) -> rusted_storage::StorageFuture<'a, Result<(), StorageError>> {
+            if new_state == TaskState::Completed
+                && self.fail_completion.swap(false, Ordering::SeqCst)
+            {
+                return Box::pin(async {
+                    Err(StorageError::Backend {
+                        message: "injected completion write failure".to_string(),
+                    })
+                });
+            }
+            self.inner.update_task_state_and_audit(
+                task_id,
+                new_state,
+                plan,
+                terminal_summary,
+                events,
+            )
+        }
+
+        fn list_recoverable_tasks<'a>(
+            &'a self,
+        ) -> rusted_storage::StorageFuture<'a, Result<Vec<PersistedTask>, StorageError>> {
+            self.inner.list_recoverable_tasks()
+        }
+
+        fn record_recovery<'a>(
+            &'a self,
+            record: &'a RecoveryRecord,
+        ) -> rusted_storage::StorageFuture<'a, Result<(), StorageError>> {
+            self.inner.record_recovery(record)
+        }
+
+        fn list_recovery_records<'a>(
+            &'a self,
+            task_id: &'a TaskId,
+        ) -> rusted_storage::StorageFuture<'a, Result<Vec<RecoveryRecord>, StorageError>> {
+            self.inner.list_recovery_records(task_id)
+        }
+
+        fn record_tool_invocation<'a>(
+            &'a self,
+            invocation: &'a ToolInvocationRecord,
+        ) -> rusted_storage::StorageFuture<'a, Result<(), StorageError>> {
+            self.inner.record_tool_invocation(invocation)
+        }
+
+        fn list_tool_invocations<'a>(
+            &'a self,
+            task_id: &'a TaskId,
+        ) -> rusted_storage::StorageFuture<'a, Result<Vec<ToolInvocationRecord>, StorageError>>
+        {
+            self.inner.list_tool_invocations(task_id)
+        }
     }
 
     impl FakeGuestClient {
@@ -3764,6 +3931,106 @@ mod tests {
         );
         runtime.shutdown().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn inference_error_after_load_is_persisted_as_failed_with_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("inference-error-task")?;
+        let engine = Arc::new(
+            MockInferenceEngine::new(test_inference_config(), "")
+                .with_canned_tool_calls(vec![RawToolCallProposal::new("unregistered_tool", "{}")]),
+        );
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            engine,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service()
+            .submit_task(SubmitTaskRequest {
+                objective: "Trigger an invalid inference proposal".into(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Failed);
+        let summary = detail.summary.terminal_summary.unwrap_or_default();
+        assert!(summary.contains("inference failed"), "{summary}");
+        assert!(summary.contains("unregistered_tool"), "{summary}");
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_write_failure_is_reconciled_to_failed_not_completed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("completion-write-failure")?;
+        let backing = Arc::new(InMemoryTaskStore::new());
+        let storage = StorageBundle {
+            tasks: Arc::new(FailOnceOnCompletionStore {
+                inner: Arc::clone(&backing),
+                fail_completion: std::sync::atomic::AtomicBool::new(true),
+            }),
+            approvals: backing.clone(),
+            audits: backing.clone(),
+            artifacts: backing,
+        };
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            Arc::new(MockInferenceEngine::new(
+                test_inference_config(),
+                "RUSTED AI ONLINE.",
+            )),
+            Arc::new(FakeGuestClient::new()),
+            storage,
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service()
+            .submit_task(SubmitTaskRequest {
+                objective: "Reply with exactly: RUSTED AI ONLINE. Do not use any tools.".into(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Failed);
+        assert_ne!(detail.summary.state, TaskState::Completed);
+        let summary = detail.summary.terminal_summary.unwrap_or_default();
+        assert!(
+            summary.contains("could not persist transition to completed"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("injected completion write failure"),
+            "{summary}"
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    async fn wait_for_terminal(
+        runtime: &ApplicationRuntime,
+        task_id: &TaskId,
+    ) -> Result<TaskDetailView, Box<dyn std::error::Error>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let detail = runtime.service().get_task_detail(task_id).await?;
+            if detail.summary.state.is_terminal() {
+                return Ok(detail);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "task did not reach terminal state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

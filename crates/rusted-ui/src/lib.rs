@@ -94,6 +94,18 @@ mod tests {
     }
 
     #[test]
+    fn control_room_refreshes_on_emitted_sse_event_and_renders_audit_summary_fields() {
+        assert!(CONTROL_ROOM_JS.contains("addEventListener(\"control_room_event\""));
+        assert!(CONTROL_ROOM_JS.contains("refreshHealth()"));
+        assert!(CONTROL_ROOM_JS.contains("refreshTasks();"));
+        assert!(CONTROL_ROOM_JS.contains("Promise.all([refreshHealth(), refreshTelemetry()])"));
+        assert!(CONTROL_ROOM_JS.contains("ev.summary"));
+        assert!(CONTROL_ROOM_JS.contains("ev.sequence"));
+        assert!(CONTROL_ROOM_JS.contains("ev.state"));
+        assert!(!CONTROL_ROOM_JS.contains("ev.detail"));
+    }
+
+    #[test]
     fn queue_ordering_matches_approved_operator_priority() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut tasks = vec![

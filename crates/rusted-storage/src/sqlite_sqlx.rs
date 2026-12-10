@@ -1285,7 +1285,33 @@ mod tests {
         };
         assert_eq!(fetched.state, TaskState::Planning);
         assert_eq!(fetched.plan, Some(plan));
-        assert_eq!(store.list_events(&task_id, None).await?.len(), 2);
+        let e3 = TaskAuditEvent {
+            sequence: 3,
+            task_id: task_id.clone(),
+            state: TaskState::Completed,
+            kind: TaskAuditEventKind::StateTransition,
+            step_id: None,
+            summary: "text-only response persisted".to_string(),
+        };
+        store
+            .update_task_state_and_audit(
+                &task_id,
+                TaskState::Completed,
+                None,
+                Some("RUSTED AI ONLINE."),
+                &[e3],
+            )
+            .await?;
+        let completed = store.get_task(&task_id).await?;
+        let Some(completed) = completed else {
+            return Err("expected completed task from sqlite".into());
+        };
+        assert_eq!(completed.state, TaskState::Completed);
+        assert_eq!(
+            completed.terminal_summary.as_deref(),
+            Some("RUSTED AI ONLINE.")
+        );
+        assert_eq!(store.list_events(&task_id, None).await?.len(), 3);
         Ok(())
     }
 
