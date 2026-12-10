@@ -930,7 +930,7 @@ impl ComposedTaskService {
                 state: recovered_state,
                 kind: TaskAuditEventKind::StateTransition,
                 step_id: None,
-                summary: reason,
+                summary: reason.clone(),
             };
             self.storage
                 .tasks
@@ -938,6 +938,7 @@ impl ComposedTaskService {
                     &task.task_id,
                     recovered_state,
                     task.plan.as_ref(),
+                    Some(&reason),
                     std::slice::from_ref(&audit_event),
                 )
                 .await
@@ -1632,6 +1633,7 @@ impl ControlRoomService for ComposedTaskService {
                     task_id,
                     TaskState::Cancelled,
                     existing.plan.as_ref(),
+                    Some("cancelled by operator"),
                     &new_events,
                 )
                 .await
@@ -2723,19 +2725,45 @@ async fn run_task_loop(
         return;
     }
 
-    // 2. Ensure local inference engine is loaded
-    if !ctx.inference.status().loaded
-        && let Err(err) = ctx.inference.load().await
-    {
-        let _ = transition_and_persist(
-            &ctx,
-            &task_id,
-            TaskState::Failed,
-            None,
-            &redact_secrets(&format!("inference load failed: {err}")),
-        )
-        .await;
-        return;
+    // 2. Ensure local inference engine is loaded. The task state remains Planning
+    // during this stage; structured logs make the potentially long load visible.
+    if !ctx.inference.status().loaded {
+        let load_started = Instant::now();
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Info,
+            "inference",
+            Some(task_id.as_str().to_string()),
+            "Model load started".to_string(),
+        );
+        if let Err(err) = ctx.inference.load().await {
+            let message = redact_secrets(&format!("inference load failed: {err}"));
+            push_log_entry(
+                &ctx.logs,
+                &ctx.log_seq,
+                LogSeverity::Error,
+                "inference",
+                Some(task_id.as_str().to_string()),
+                message.clone(),
+            );
+            let _ = transition_and_persist(&ctx, &task_id, TaskState::Failed, None, &message).await;
+            return;
+        }
+        if let Ok(mut metrics) = ctx.inference_metrics.lock() {
+            metrics.last_load_ms = Some(load_started.elapsed().as_millis() as u64);
+        }
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Info,
+            "inference",
+            Some(task_id.as_str().to_string()),
+            format!(
+                "Model load completed in {}ms",
+                load_started.elapsed().as_millis()
+            ),
+        );
     }
 
     // 3. Iterative observe -> act -> reason loop (bounded by max_task_steps)
@@ -2837,7 +2865,7 @@ async fn run_task_loop(
         };
 
         if inf_resp.tool_proposals.is_empty() {
-            if !executed_any_tool {
+            if !executed_any_tool && inf_resp.content.trim().is_empty() {
                 let _ = transition_and_persist(
                     &ctx,
                     &task_id,
@@ -2848,11 +2876,7 @@ async fn run_task_loop(
                 .await;
                 return;
             }
-            let summary = if inf_resp.content.trim().is_empty() {
-                format!("completed with finish_reason {:?}", inf_resp.finish_reason)
-            } else {
-                redact_secrets(&inf_resp.content)
-            };
+            let summary = redact_secrets(&inf_resp.content);
             let _ =
                 transition_and_persist(&ctx, &task_id, TaskState::Completed, None, &summary).await;
             return;
@@ -3175,7 +3199,15 @@ async fn transition_and_persist(
             return false;
         };
         let prev = entry.record.state();
-        if entry.record.transition(next, step_id, reason).is_err() {
+        if let Err(err) = entry.record.transition(next, step_id, reason) {
+            push_log_entry(
+                &ctx.logs,
+                &ctx.log_seq,
+                LogSeverity::Error,
+                "orchestrator",
+                Some(task_id.as_str().to_string()),
+                format!("Rejected task transition to {next}: {err}"),
+            );
             return false;
         }
         let prev_len = entry.persisted_audit_count;
@@ -3194,13 +3226,26 @@ async fn transition_and_persist(
         )
     };
 
-    if ctx
+    if let Err(err) = ctx
         .storage
         .tasks
-        .update_task_state_and_audit(task_id, new_state, plan.as_ref(), &new_events)
+        .update_task_state_and_audit(
+            task_id,
+            new_state,
+            plan.as_ref(),
+            new_state.is_terminal().then_some(reason),
+            &new_events,
+        )
         .await
-        .is_err()
     {
+        push_log_entry(
+            &ctx.logs,
+            &ctx.log_seq,
+            LogSeverity::Error,
+            "storage",
+            Some(task_id.as_str().to_string()),
+            format!("Failed to persist task transition to {new_state}: {err}"),
+        );
         return false;
     }
 
@@ -3241,7 +3286,7 @@ async fn attach_plan_and_persist(
     if ctx
         .storage
         .tasks
-        .update_task_state_and_audit(task_id, TaskState::Planning, Some(plan), &[])
+        .update_task_state_and_audit(task_id, TaskState::Planning, Some(plan), None, &[])
         .await
         .is_err()
     {
@@ -3268,7 +3313,7 @@ async fn persist_delta_transitions(
             let chunk = &delta[start..=idx];
             storage
                 .tasks
-                .update_task_state_and_audit(task_id, ev.state, attached_plan, chunk)
+                .update_task_state_and_audit(task_id, ev.state, attached_plan, None, chunk)
                 .await?;
             attached_plan = None;
             start = idx + 1;
@@ -3671,6 +3716,54 @@ mod tests {
             max_num_seqs: 1,
             gpu_layers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn no_tool_response_loads_model_and_completes_with_exact_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("text-only-task")?;
+        let engine = Arc::new(MockInferenceEngine::new(
+            test_inference_config(),
+            "RUSTED AI ONLINE.",
+        ));
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            engine.clone(),
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service()
+            .submit_task(SubmitTaskRequest {
+                objective: "Reply with exactly: RUSTED AI ONLINE. Do not use any tools.".into(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let detail = loop {
+            let detail = runtime.service().get_task_detail(&created.task_id).await?;
+            if detail.summary.state.is_terminal() {
+                break detail;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "task did not reach a terminal state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert!(engine.status().loaded, "inference must be lazily loaded");
+        assert_eq!(detail.summary.state, TaskState::Completed);
+        assert_eq!(
+            detail.summary.terminal_summary.as_deref(),
+            Some("RUSTED AI ONLINE.")
+        );
+        runtime.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]

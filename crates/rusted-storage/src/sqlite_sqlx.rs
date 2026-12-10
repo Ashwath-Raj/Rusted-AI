@@ -559,6 +559,7 @@ impl TaskRepository for SqliteTaskStore {
         task_id: &'a TaskId,
         new_state: TaskState,
         plan: Option<&'a TaskPlan>,
+        terminal_summary: Option<&'a str>,
         events: &'a [TaskAuditEvent],
     ) -> StorageFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
@@ -603,10 +604,13 @@ impl TaskRepository for SqliteTaskStore {
             let new_state_label = serialize_enum_label(&new_state, "tasks.state")?;
 
             sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at_epoch_secs = MAX(updated_at_epoch_secs, ?)
+                "UPDATE tasks SET state = ?, terminal_summary = CASE WHEN ? THEN ? ELSE terminal_summary END,
+                 updated_at_epoch_secs = MAX(updated_at_epoch_secs, ?)
                  WHERE task_id = ?",
             )
             .bind(new_state_label)
+            .bind(new_state.is_terminal())
+            .bind(terminal_summary)
             .bind(updated_i64)
             .bind(task_id.as_str())
             .execute(&mut *tx)
@@ -1260,7 +1264,7 @@ mod tests {
             summary: "Entered understanding".to_string(),
         };
         store
-            .update_task_state_and_audit(&task_id, TaskState::Understanding, None, &[e1])
+            .update_task_state_and_audit(&task_id, TaskState::Understanding, None, None, &[e1])
             .await?;
 
         let e2 = TaskAuditEvent {
@@ -1272,7 +1276,7 @@ mod tests {
             summary: "Attached plan".to_string(),
         };
         store
-            .update_task_state_and_audit(&task_id, TaskState::Planning, Some(&plan), &[e2])
+            .update_task_state_and_audit(&task_id, TaskState::Planning, Some(&plan), None, &[e2])
             .await?;
 
         let fetched = store.get_task(&task_id).await?;
