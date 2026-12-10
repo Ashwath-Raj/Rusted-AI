@@ -14,11 +14,12 @@ workspace = true
 default = ["sqlite-sqlx", "axum-server", "desktop"]
 sqlite-sqlx = ["rusted-storage/sqlite-sqlx"]
 axum-server = ["rusted-api/axum-server"]
-desktop = ["dep:tao", "dep:wry"]
+desktop = ["dep:tao", "dep:wry", "dep:gtk", "dep:webkit2gtk"]
 cuda = ["rusted-inference/cuda"]
 
 [dependencies]
 anyhow = { workspace = true }
+image = { workspace = true }
 rusted-agent = { workspace = true }
 rusted-api = { workspace = true }
 rusted-inference = { workspace = true }
@@ -38,5 +39,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wry = { workspace = true, optional = true }
 
-[dev-dependencies]
-image = { workspace = true }
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18.2", optional = true }
+webkit2gtk = { version = "2.0.1", optional = true }

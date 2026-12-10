@@ -1806,13 +1806,20 @@ impl ControlRoomService for ComposedTaskService {
                 });
             }
             let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
-            let shot = self
-                .guest_client
-                .capture_screenshot(max_bytes, Duration::from_secs(5))
-                .await
-                .map_err(|err| ApiError::ServiceUnavailable {
-                    message: format!("screenshot capture failed: {err}"),
-                })?;
+            let shot = match capture_guest_xwd_screenshot(&*self.guest_client, max_bytes).await {
+                Ok(xwd_shot) => xwd_shot,
+                Err(xwd_err) => {
+                    warn!(error = %xwd_err, "guest XWD screenshot failed; falling back to QMP screendump");
+                    self.guest_client
+                        .capture_screenshot(max_bytes, Duration::from_secs(5))
+                        .await
+                        .map_err(|err| ApiError::ServiceUnavailable {
+                            message: format!(
+                                "screenshot capture failed (xwd: {xwd_err}; qmp: {err})"
+                            ),
+                        })?
+                }
+            };
             let entry = self.store_screenshot(shot, "manual");
             push_log_entry(
                 &self.logs,
@@ -2295,6 +2302,221 @@ fn probe_png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
         return (Some(w), Some(h));
     }
     (None, None)
+}
+
+async fn capture_guest_xwd_screenshot(
+    guest_client: &dyn GuestRuntimeClient,
+    max_png_bytes: usize,
+) -> Result<ImageInput, String> {
+    const GUEST_XWD_PATH: &str = "/tmp/.rusted_shot.xwd";
+    let xwd_req = VmGuestExecRequest {
+        program: "xwd".to_string(),
+        args: vec![
+            "-display".to_string(),
+            ":0".to_string(),
+            "-root".to_string(),
+            "-silent".to_string(),
+            "-out".to_string(),
+            GUEST_XWD_PATH.to_string(),
+        ],
+        working_dir: None,
+        max_output_bytes: 4096,
+    };
+    let xwd_resp = guest_client
+        .exec_guest_command(&xwd_req, Duration::from_secs(4))
+        .await
+        .map_err(|e| format!("xwd exec failed: {e}"))?;
+    if xwd_resp.exit_code != 0 {
+        return Err(format!(
+            "xwd exited {} ({})",
+            xwd_resp.exit_code,
+            xwd_resp.stderr.trim()
+        ));
+    }
+
+    let b64_req = VmGuestExecRequest {
+        program: "base64".to_string(),
+        args: vec![
+            "-w".to_string(),
+            "0".to_string(),
+            GUEST_XWD_PATH.to_string(),
+        ],
+        working_dir: None,
+        max_output_bytes: 7 * 1024 * 1024,
+    };
+    let b64_resp = guest_client
+        .exec_guest_command(&b64_req, Duration::from_secs(5))
+        .await;
+
+    let rm_req = VmGuestExecRequest {
+        program: "rm".to_string(),
+        args: vec!["-f".to_string(), GUEST_XWD_PATH.to_string()],
+        working_dir: None,
+        max_output_bytes: 1024,
+    };
+    let _ = guest_client
+        .exec_guest_command(&rm_req, Duration::from_secs(2))
+        .await;
+
+    let b64_resp = b64_resp.map_err(|e| format!("base64 exec failed: {e}"))?;
+    if b64_resp.exit_code != 0 {
+        return Err(format!(
+            "base64 exited {} ({})",
+            b64_resp.exit_code,
+            b64_resp.stderr.trim()
+        ));
+    }
+    if b64_resp.truncated {
+        return Err("base64 XWD output truncated at 7 MiB limit".to_string());
+    }
+
+    let xwd_bytes = decode_base64(b64_resp.stdout.as_bytes())?;
+    let png_bytes = decode_xwd_to_png(&xwd_bytes)?;
+    if png_bytes.len() > max_png_bytes {
+        return Err(format!(
+            "encoded PNG {} bytes exceeds {max_png_bytes} limit",
+            png_bytes.len()
+        ));
+    }
+    ImageInput::new(ImageFormat::Png, png_bytes, max_png_bytes)
+        .map_err(|e| format!("invalid ImageInput: {e}"))
+}
+
+fn decode_base64(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_xwd_to_png(xwd: &[u8]) -> Result<Vec<u8>, String> {
+    if xwd.len() < 100 {
+        return Err("XWD buffer smaller than 100-byte header".to_string());
+    }
+    let read_u32_be = |idx: usize| -> u32 {
+        let off = idx * 4;
+        u32::from_be_bytes([xwd[off], xwd[off + 1], xwd[off + 2], xwd[off + 3]])
+    };
+
+    let header_size = usize::try_from(read_u32_be(0)).map_err(|_| "header_size overflow")?;
+    let file_version = read_u32_be(1);
+    let pixmap_format = read_u32_be(2);
+    let width = read_u32_be(4);
+    let height = read_u32_be(5);
+    let byte_order = read_u32_be(7);
+    let bpp = read_u32_be(11);
+    let bytes_per_line = usize::try_from(read_u32_be(12)).map_err(|_| "stride overflow")?;
+    let red_mask = read_u32_be(14);
+    let green_mask = read_u32_be(15);
+    let blue_mask = read_u32_be(16);
+    let ncolors = usize::try_from(read_u32_be(19)).map_err(|_| "ncolors overflow")?;
+
+    if file_version != 7 {
+        return Err(format!("unsupported XWD version {file_version}"));
+    }
+    if pixmap_format != 2 {
+        return Err(format!(
+            "unsupported XWD pixmap_format {pixmap_format} (expected ZPixmap=2)"
+        ));
+    }
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(format!("XWD dimensions {width}x{height} out of bounds"));
+    }
+    if bpp != 32 && bpp != 24 {
+        return Err(format!("unsupported XWD bits_per_pixel {bpp}"));
+    }
+
+    let colormap_bytes = ncolors
+        .checked_mul(12)
+        .ok_or_else(|| "XWD colormap size overflow".to_string())?;
+    let pixel_offset = header_size
+        .checked_add(colormap_bytes)
+        .ok_or_else(|| "XWD pixel offset overflow".to_string())?;
+    let total_pixel_bytes = usize::try_from(height)
+        .map_err(|_| "height overflow")?
+        .checked_mul(bytes_per_line)
+        .ok_or_else(|| "XWD pixel buffer overflow".to_string())?;
+    let needed_end = pixel_offset
+        .checked_add(total_pixel_bytes)
+        .ok_or_else(|| "XWD buffer end overflow".to_string())?;
+    if xwd.len() < needed_end {
+        return Err(format!(
+            "truncated XWD data: {} bytes < needed {needed_end}",
+            xwd.len()
+        ));
+    }
+
+    let r_shift = red_mask.trailing_zeros();
+    let g_shift = green_mask.trailing_zeros();
+    let b_shift = blue_mask.trailing_zeros();
+    let r_mask = if red_mask == 0 { 0x00ff_0000 } else { red_mask };
+    let g_mask = if green_mask == 0 {
+        0x0000_ff00
+    } else {
+        green_mask
+    };
+    let b_mask = if blue_mask == 0 {
+        0x0000_00ff
+    } else {
+        blue_mask
+    };
+    let r_s = if red_mask == 0 { 16 } else { r_shift };
+    let g_s = if green_mask == 0 { 8 } else { g_shift };
+    let b_s = if blue_mask == 0 { 0 } else { b_shift };
+
+    let step = (bpp / 8) as usize;
+    let w_usize = width as usize;
+    let mut rgb = Vec::with_capacity(w_usize * (height as usize) * 3);
+    for y in 0..(height as usize) {
+        let row_start = pixel_offset + y * bytes_per_line;
+        for x in 0..w_usize {
+            let px = row_start + x * step;
+            let val = if step == 4 {
+                if byte_order == 0 {
+                    u32::from_le_bytes([xwd[px], xwd[px + 1], xwd[px + 2], xwd[px + 3]])
+                } else {
+                    u32::from_be_bytes([xwd[px], xwd[px + 1], xwd[px + 2], xwd[px + 3]])
+                }
+            } else if byte_order == 0 {
+                u32::from_le_bytes([xwd[px], xwd[px + 1], xwd[px + 2], 0])
+            } else {
+                u32::from_be_bytes([0, xwd[px], xwd[px + 1], xwd[px + 2]])
+            };
+            rgb.push(((val & r_mask) >> r_s) as u8);
+            rgb.push(((val & g_mask) >> g_s) as u8);
+            rgb.push(((val & b_mask) >> b_s) as u8);
+        }
+    }
+
+    let img = image::RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| "failed creating RGB image buffer from XWD pixels".to_string())?;
+    let mut png_out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut png_out, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(png_out.into_inner())
 }
 
 fn read_proc_stat_sample() -> Option<(u64, u64)> {
@@ -3794,6 +4016,53 @@ mod tests {
         assert!(recs[0].reconciled);
 
         runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn xwd_v7_zpixmap_and_base64_decode_to_valid_png() -> Result<(), Box<dyn std::error::Error>> {
+        // Minimal 2x1 32bpp LSBFirst ZPixmap XWD v7 (100-byte header + 8 bytes pixels).
+        let mut xwd = Vec::new();
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+        push_u32(&mut xwd, 100); // header_size
+        push_u32(&mut xwd, 7); // file_version
+        push_u32(&mut xwd, 2); // pixmap_format = ZPixmap
+        push_u32(&mut xwd, 24); // pixmap_depth
+        push_u32(&mut xwd, 2); // width
+        push_u32(&mut xwd, 1); // height
+        push_u32(&mut xwd, 0); // xoffset
+        push_u32(&mut xwd, 0); // byte_order = LSBFirst
+        push_u32(&mut xwd, 32); // bitmap_unit
+        push_u32(&mut xwd, 0); // bitmap_bit_order
+        push_u32(&mut xwd, 32); // bitmap_pad
+        push_u32(&mut xwd, 32); // bpp
+        push_u32(&mut xwd, 8); // bytes_per_line
+        push_u32(&mut xwd, 4); // visual_class = TrueColor
+        push_u32(&mut xwd, 0x00ff_0000); // red_mask
+        push_u32(&mut xwd, 0x0000_ff00); // green_mask
+        push_u32(&mut xwd, 0x0000_00ff); // blue_mask
+        push_u32(&mut xwd, 8); // bits_per_rgb
+        push_u32(&mut xwd, 256); // colormap_entries
+        push_u32(&mut xwd, 0); // ncolors
+        push_u32(&mut xwd, 2); // window_width
+        push_u32(&mut xwd, 1); // window_height
+        push_u32(&mut xwd, 0); // window_x
+        push_u32(&mut xwd, 0); // window_y
+        push_u32(&mut xwd, 0); // window_border_width
+        assert_eq!(xwd.len(), 100);
+
+        // Pixel 0: pure red (BGRX = 0,0,255,0), Pixel 1: pure green (BGRX = 0,255,0,0)
+        xwd.extend_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0]);
+
+        let png = decode_xwd_to_png(&xwd)?;
+        assert_eq!(probe_png_dimensions(&png), (Some(2), Some(1)));
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgb8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0]);
+
+        let b64 = decode_base64(b"SGVsbG8=")
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        assert_eq!(b64, b"Hello");
         Ok(())
     }
 }

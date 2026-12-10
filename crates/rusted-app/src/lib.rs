@@ -7,6 +7,8 @@ pub mod config;
 pub mod desktop;
 pub mod logging;
 pub mod orchestrator;
+#[cfg(all(feature = "desktop", feature = "axum-server"))]
+pub mod splash;
 
 use crate::config::AppConfig;
 use crate::orchestrator::{ComposedTaskService, StorageBundle, UnavailableGuestRuntimeClient};
@@ -100,6 +102,128 @@ pub fn startup(config_path: Option<&Path>) -> anyhow::Result<AppRuntime> {
     Ok(runtime)
 }
 
+/// Real startup stages emitted during [`ApplicationRuntime::start_with_observer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupStage {
+    /// 1. Initializing RUSTED AI runtime.
+    InitializingRuntime,
+    /// 2. Loading application configuration.
+    LoadingConfig,
+    /// 3. Initializing Rust services (inference + SQLite persistence).
+    InitializingServices,
+    /// 4. Starting QEMU supervisor.
+    StartingQemu,
+    /// 5. Establishing QMP connection.
+    EstablishingQmp,
+    /// 6. Booting isolated Ubuntu guest.
+    BootingGuest,
+    /// 7. Waiting for authenticated guest SSH.
+    WaitingGuestSsh,
+    /// 8. Initializing the Control Room.
+    InitializingControlRoom,
+    /// 9. Application ready.
+    Ready,
+}
+
+impl StartupStage {
+    /// Zero-based stage index (`0..=8`).
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::InitializingRuntime => 0,
+            Self::LoadingConfig => 1,
+            Self::InitializingServices => 2,
+            Self::StartingQemu => 3,
+            Self::EstablishingQmp => 4,
+            Self::BootingGuest => 5,
+            Self::WaitingGuestSsh => 6,
+            Self::InitializingControlRoom => 7,
+            Self::Ready => 8,
+        }
+    }
+
+    /// Human-readable stage title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::InitializingRuntime => "Initializing RUSTED AI runtime",
+            Self::LoadingConfig => "Loading application configuration",
+            Self::InitializingServices => "Initializing Rust services",
+            Self::StartingQemu => "Starting QEMU supervisor",
+            Self::EstablishingQmp => "Establishing QMP connection",
+            Self::BootingGuest => "Booting isolated Ubuntu guest",
+            Self::WaitingGuestSsh => "Waiting for authenticated guest SSH",
+            Self::InitializingControlRoom => "Initializing the Control Room",
+            Self::Ready => "Application ready",
+        }
+    }
+
+    /// Concise operational description for the stage.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::InitializingRuntime => "Preparing local runtime state and diagnostics.",
+            Self::LoadingConfig => "Validating TOML configuration and security boundaries.",
+            Self::InitializingServices => "Initializing local inference handle and SQLite store.",
+            Self::StartingQemu => "Launching isolated QEMU/KVM guest process.",
+            Self::EstablishingQmp => "Completing QMP Unix-socket control handshake.",
+            Self::BootingGuest => "Waiting for guest kernel and desktop services.",
+            Self::WaitingGuestSsh => "Verifying pinned-host SSH guest-agent channel.",
+            Self::InitializingControlRoom => "Binding loopback Control Room HTTP/SSE server.",
+            Self::Ready => "Control Room ready; transitioning to operator console.",
+        }
+    }
+}
+
+/// Lifecycle status of a [`StartupEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupEventStatus {
+    /// Stage began execution.
+    Started,
+    /// Stage succeeded.
+    Completed,
+    /// Stage skipped (for example VM assets not provisioned).
+    Skipped,
+    /// Stage failed with an explicit error.
+    Failed,
+}
+
+/// Real-time startup stage notification emitted to the native splash shell.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StartupEvent {
+    /// Zero-based stage index.
+    pub stage_index: usize,
+    /// Stage status.
+    pub status: StartupEventStatus,
+    /// Human-readable stage title.
+    pub title: &'static str,
+    /// Stage description.
+    pub description: &'static str,
+    /// Elapsed milliseconds since startup began (for completed/failed events).
+    pub elapsed_ms: Option<u64>,
+    /// Optional VM connection status label.
+    pub vm_status: Option<&'static str>,
+    /// Redacted error message if `status == Failed`.
+    pub error: Option<String>,
+}
+
+impl StartupEvent {
+    /// Constructs a [`StartupEvent`] for `stage`.
+    #[must_use]
+    pub fn new(stage: StartupStage, status: StartupEventStatus) -> Self {
+        Self {
+            stage_index: stage.index(),
+            status,
+            title: stage.title(),
+            description: stage.description(),
+            elapsed_ms: None,
+            vm_status: None,
+            error: None,
+        }
+    }
+}
+
 /// Full asynchronous application runtime owning the Control Room API handler,
 /// composed task service, persistence bundle, and bounded task execution loop.
 pub struct ApplicationRuntime {
@@ -117,43 +241,147 @@ impl ApplicationRuntime {
     /// Loads configuration, initializes `tracing`, connects & migrates SQLite persistence,
     /// reconciles interrupted tasks, and wires [`ComposedTaskService`] + [`ControlRoomApiHandler`].
     pub async fn start(config_path: Option<&Path>) -> anyhow::Result<Self> {
-        let base = startup(config_path)?;
+        Self::start_with_observer(config_path, &|_| {}).await
+    }
+
+    /// Same as [`ApplicationRuntime::start`], emitting real [`StartupEvent`] progress
+    /// notifications for each completed/failed initialization stage.
+    pub async fn start_with_observer<F>(
+        config_path: Option<&Path>,
+        observer: &F,
+    ) -> anyhow::Result<Self>
+    where
+        F: Fn(StartupEvent) + Send + Sync,
+    {
+        let startup_t0 = std::time::Instant::now();
+        let emit_started = |stage: StartupStage, vm_status: Option<&'static str>| {
+            let mut ev = StartupEvent::new(stage, StartupEventStatus::Started);
+            ev.vm_status = vm_status;
+            observer(ev);
+        };
+        let emit_done = |stage: StartupStage, elapsed_ms: u64, vm_status: Option<&'static str>| {
+            let mut ev = StartupEvent::new(stage, StartupEventStatus::Completed);
+            ev.elapsed_ms = Some(elapsed_ms);
+            ev.vm_status = vm_status;
+            observer(ev);
+        };
+        let emit_failed = |stage: StartupStage, err: &anyhow::Error| -> anyhow::Error {
+            let mut ev = StartupEvent::new(stage, StartupEventStatus::Failed);
+            ev.elapsed_ms = Some(startup_t0.elapsed().as_millis() as u64);
+            ev.vm_status = Some("Failed");
+            ev.error = Some(rusted_storage::redact_secrets(&err.to_string()));
+            observer(ev);
+            anyhow::anyhow!("{err}")
+        };
+
+        // Stage 0: Initializing runtime
+        emit_started(StartupStage::InitializingRuntime, Some("Pending"));
+        emit_done(
+            StartupStage::InitializingRuntime,
+            startup_t0.elapsed().as_millis() as u64,
+            None,
+        );
+
+        // Stage 1: Loading configuration
+        let s1 = std::time::Instant::now();
+        emit_started(StartupStage::LoadingConfig, None);
+        let base = match startup(config_path) {
+            Ok(b) => b,
+            Err(err) => return Err(emit_failed(StartupStage::LoadingConfig, &err)),
+        };
         let config = base.config().clone();
         let inference = base.inference();
-        let (guest_client, vm_supervisor, vm_ready) = Self::build_guest_client(&config).await?;
+        emit_done(
+            StartupStage::LoadingConfig,
+            s1.elapsed().as_millis() as u64,
+            None,
+        );
+
+        // Stage 2: Initializing Rust services (SQLite persistence + migrations)
+        let s2 = std::time::Instant::now();
+        emit_started(StartupStage::InitializingServices, None);
         #[cfg(feature = "sqlite-sqlx")]
         let storage = {
             if let Some(parent) = config.storage.database_path.parent()
                 && !parent.as_os_str().is_empty()
+                && let Err(err) = std::fs::create_dir_all(parent)
             {
-                std::fs::create_dir_all(parent)?;
+                return Err(emit_failed(
+                    StartupStage::InitializingServices,
+                    &anyhow::Error::from(err),
+                ));
             }
-            std::fs::create_dir_all(&config.storage.artifact_dir)?;
+            if let Err(err) = std::fs::create_dir_all(&config.storage.artifact_dir) {
+                return Err(emit_failed(
+                    StartupStage::InitializingServices,
+                    &anyhow::Error::from(err),
+                ));
+            }
             let mut sqlite_cfg = rusted_storage::SqliteStorageConfig::new(
                 &config.storage.database_path,
                 &config.storage.artifact_dir,
             );
             sqlite_cfg.max_connections = config.storage.max_connections;
-            let store = rusted_storage::SqliteTaskStore::connect(sqlite_cfg)
-                .await
-                .map_err(|err| anyhow::anyhow!("failed to initialize SQLite storage: {err}"))?;
+            let store = match rusted_storage::SqliteTaskStore::connect(sqlite_cfg).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(emit_failed(
+                        StartupStage::InitializingServices,
+                        &anyhow::anyhow!("failed to initialize SQLite storage: {err}"),
+                    ));
+                }
+            };
             StorageBundle::from_store(Arc::new(store))
         };
         #[cfg(not(feature = "sqlite-sqlx"))]
         let storage = StorageBundle::in_memory();
+        emit_done(
+            StartupStage::InitializingServices,
+            s2.elapsed().as_millis() as u64,
+            None,
+        );
+
+        // Stages 3..=6: QEMU supervisor, QMP handshake, guest boot, authenticated SSH
+        let (guest_client, vm_supervisor, vm_ready) =
+            Self::build_guest_client_with_observer(&config, startup_t0, observer).await?;
+
+        // Stage 7: Initializing Control Room (task service + recovery + API handler)
+        let s7 = std::time::Instant::now();
+        emit_started(
+            StartupStage::InitializingControlRoom,
+            Some(if vm_ready { "Connected" } else { "Offline" }),
+        );
         let mut runtime =
-            Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await?;
+            match Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await {
+                Ok(rt) => rt,
+                Err(err) => return Err(emit_failed(StartupStage::InitializingControlRoom, &err)),
+            };
         runtime.vm_supervisor = vm_supervisor;
+        emit_done(
+            StartupStage::InitializingControlRoom,
+            s7.elapsed().as_millis() as u64,
+            None,
+        );
+        info!(
+            total_runtime_init_ms = startup_t0.elapsed().as_millis() as u64,
+            vm_ready = vm_ready,
+            "ApplicationRuntime initialization complete"
+        );
         Ok(runtime)
     }
 
-    async fn build_guest_client(
+    async fn build_guest_client_with_observer<F>(
         config: &AppConfig,
+        startup_t0: std::time::Instant,
+        observer: &F,
     ) -> anyhow::Result<(
         Arc<dyn GuestRuntimeClient>,
         Option<Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>>,
         bool,
-    )> {
+    )>
+    where
+        F: Fn(StartupEvent) + Send + Sync,
+    {
         let cwd = std::env::current_dir()?;
         let abs = |p: &Path| -> std::path::PathBuf {
             if p.is_absolute() {
@@ -171,6 +399,21 @@ impl ApplicationRuntime {
 
         if base_image.exists() && overlay_image.exists() && ssh_key.exists() && known_hosts.exists()
         {
+            let fail_stage = |stage: StartupStage, msg: String| -> anyhow::Error {
+                let mut ev = StartupEvent::new(stage, StartupEventStatus::Failed);
+                ev.elapsed_ms = Some(startup_t0.elapsed().as_millis() as u64);
+                ev.vm_status = Some("Failed");
+                ev.error = Some(rusted_storage::redact_secrets(&msg));
+                observer(ev);
+                anyhow::anyhow!("{msg}")
+            };
+
+            let s3 = std::time::Instant::now();
+            let mut ev3 =
+                StartupEvent::new(StartupStage::StartingQemu, StartupEventStatus::Started);
+            ev3.vm_status = Some("Starting QEMU");
+            observer(ev3);
+
             let ssh_cfg = rusted_vm::SshManagementConfig {
                 ssh_binary: std::path::PathBuf::from("/usr/bin/ssh"),
                 management_host: "169.254.42.2".to_string(),
@@ -181,8 +424,12 @@ impl ApplicationRuntime {
                 guest_agent_command: "/usr/local/bin/rusted-guest-agent".to_string(),
                 connect_timeout_secs: 10,
             };
-            let transport = rusted_vm::SshGuestTransport::new(ssh_cfg)
-                .map_err(|err| anyhow::anyhow!("invalid SSH guest transport config: {err}"))?;
+            let transport = rusted_vm::SshGuestTransport::new(ssh_cfg).map_err(|err| {
+                fail_stage(
+                    StartupStage::StartingQemu,
+                    format!("invalid SSH guest transport config: {err}"),
+                )
+            })?;
             let vm_cfg = rusted_vm::VmConfig {
                 vm_id: config.vm.vm_id.clone(),
                 qemu_binary: config.vm.qemu_binary.clone(),
@@ -222,22 +469,51 @@ impl ApplicationRuntime {
                 },
             };
             let supervisor = Arc::new(tokio::sync::Mutex::new(
-                rusted_vm::VmSupervisor::new(vm_cfg)
-                    .map_err(|err| anyhow::anyhow!("invalid VM supervisor config: {err}"))?,
+                rusted_vm::VmSupervisor::new(vm_cfg).map_err(|err| {
+                    fail_stage(
+                        StartupStage::StartingQemu,
+                        format!("invalid VM supervisor config: {err}"),
+                    )
+                })?,
             ));
+
+            let mut ev4 =
+                StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Started);
+            ev4.vm_status = Some("QMP Handshake");
+            observer(ev4);
+
             let runtime_info = {
                 let mut guard = supervisor.lock().await;
-                guard
-                    .start()
-                    .await
-                    .map_err(|err| anyhow::anyhow!("failed starting supervised QEMU VM: {err}"))?
+                guard.start().await.map_err(|err| {
+                    fail_stage(
+                        StartupStage::EstablishingQmp,
+                        format!("failed starting supervised QEMU VM: {err}"),
+                    )
+                })?
             };
+            let time_to_qmp_ms = startup_t0.elapsed().as_millis() as u64;
             info!(
                 vm_id = %runtime_info.vm_id,
                 pid = ?runtime_info.pid,
                 qmp_socket = %runtime_info.qmp_socket_path.display(),
+                time_to_qmp_ms = time_to_qmp_ms,
                 "QEMU supervisor started and QMP handshake succeeded"
             );
+            let mut ev3_done =
+                StartupEvent::new(StartupStage::StartingQemu, StartupEventStatus::Completed);
+            ev3_done.elapsed_ms = Some(s3.elapsed().as_millis() as u64);
+            observer(ev3_done);
+            let mut ev4_done =
+                StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Completed);
+            ev4_done.elapsed_ms = Some(time_to_qmp_ms);
+            ev4_done.vm_status = Some("QMP Connected");
+            observer(ev4_done);
+
+            let s5 = std::time::Instant::now();
+            let mut ev5 =
+                StartupEvent::new(StartupStage::BootingGuest, StartupEventStatus::Started);
+            ev5.vm_status = Some("Booting Guest OS");
+            observer(ev5);
 
             let client = Arc::new(rusted_vm::QemuGuestRuntimeClient::new(
                 Arc::clone(&supervisor),
@@ -248,6 +524,7 @@ impl ApplicationRuntime {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_secs(config.vm.startup_timeout_secs.max(30));
             let mut ssh_ready = false;
+            let mut boot_announced = false;
             let mut last_err = String::new();
             let probe = rusted_vm::GuestExecRequest {
                 program: "uname".to_string(),
@@ -261,6 +538,21 @@ impl ApplicationRuntime {
                     guard.health_check().await.is_ok()
                 };
                 if qmp_ok {
+                    if !boot_announced {
+                        boot_announced = true;
+                        let mut ev5_done = StartupEvent::new(
+                            StartupStage::BootingGuest,
+                            StartupEventStatus::Completed,
+                        );
+                        ev5_done.elapsed_ms = Some(s5.elapsed().as_millis() as u64);
+                        observer(ev5_done);
+                        let mut ev6 = StartupEvent::new(
+                            StartupStage::WaitingGuestSsh,
+                            StartupEventStatus::Started,
+                        );
+                        ev6.vm_status = Some("Awaiting Guest SSH");
+                        observer(ev6);
+                    }
                     match client
                         .exec_guest_command(&probe, Duration::from_secs(5))
                         .await
@@ -282,14 +574,24 @@ impl ApplicationRuntime {
             if !ssh_ready {
                 let mut guard = supervisor.lock().await;
                 let _ = guard.shutdown().await;
-                anyhow::bail!(
-                    "supervised QEMU VM started but authenticated SSH rusted-guest-agent readiness check timed out (last_err: {last_err})"
-                );
+                return Err(fail_stage(
+                    StartupStage::WaitingGuestSsh,
+                    format!(
+                        "supervised QEMU VM started but authenticated SSH rusted-guest-agent readiness check timed out (last_err: {last_err})"
+                    ),
+                ));
             }
 
+            let time_to_ssh_ms = startup_t0.elapsed().as_millis() as u64;
             info!(
+                time_to_ssh_ms = time_to_ssh_ms,
                 "QMP + authenticated SSH rusted-guest-agent readiness verified (vm_ready = true)"
             );
+            let mut ev6_done =
+                StartupEvent::new(StartupStage::WaitingGuestSsh, StartupEventStatus::Completed);
+            ev6_done.elapsed_ms = Some(time_to_ssh_ms);
+            ev6_done.vm_status = Some("SSH Verified");
+            observer(ev6_done);
             return Ok((client, Some(supervisor), true));
         }
 
@@ -300,6 +602,16 @@ impl ApplicationRuntime {
             known_hosts = %known_hosts.display(),
             "QEMU/SSH guest runtime assets not provisioned; starting with UnavailableGuestRuntimeClient (vm_ready = false)"
         );
+        for stage in [
+            StartupStage::StartingQemu,
+            StartupStage::EstablishingQmp,
+            StartupStage::BootingGuest,
+            StartupStage::WaitingGuestSsh,
+        ] {
+            let mut ev = StartupEvent::new(stage, StartupEventStatus::Skipped);
+            ev.vm_status = Some("Offline (Assets Not Provisioned)");
+            observer(ev);
+        }
         Ok((
             Arc::new(UnavailableGuestRuntimeClient::new(
                 config.vm.network_egress_enabled,

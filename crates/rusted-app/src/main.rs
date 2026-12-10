@@ -3,8 +3,7 @@
 use anyhow::{Context, bail};
 use std::env;
 use std::path::PathBuf;
-use std::time::Duration;
-use tracing::{error, info};
+use tracing::info;
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -56,6 +55,11 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("failed creating Tokio runtime")?;
 
+    #[cfg(all(feature = "desktop", feature = "axum-server"))]
+    if !options.headless {
+        return rusted_app::desktop::run_desktop_with_splash(options.config_path, tokio_rt);
+    }
+
     let runtime = tokio_rt.block_on(rusted_app::ApplicationRuntime::start(
         options.config_path.as_deref(),
     ))?;
@@ -66,25 +70,6 @@ fn main() -> anyhow::Result<()> {
         bind_addr = %bind_addr,
         "RUSTED AI runtime ready; serving Control Room on loopback"
     );
-
-    #[cfg(all(feature = "desktop", feature = "axum-server"))]
-    if !options.headless {
-        let state = rusted_api::AppState::new(runtime.api_handler())
-            .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
-            .with_control_room_js(rusted_ui::CONTROL_ROOM_JS)
-            .with_brand_mark_svg(rusted_ui::RUSTED_AI_MARK_SVG)
-            .with_browser_credentials(
-                runtime.session_token_for_desktop().to_string(),
-                runtime.csrf_token_for_desktop().to_string(),
-            );
-        tokio_rt.spawn(async move {
-            if let Err(err) = rusted_api::serve_control_room(state).await {
-                error!(error = %err, "Control Room Axum server exited with error");
-            }
-        });
-        rusted_app::desktop::wait_for_loopback_ready(bind_addr, Duration::from_secs(10))?;
-        return rusted_app::desktop::run_desktop_shell(bind_addr, tokio_rt, runtime);
-    }
 
     tokio_rt.block_on(async move {
         #[cfg(feature = "axum-server")]
