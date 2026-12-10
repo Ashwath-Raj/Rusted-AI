@@ -18,6 +18,7 @@ stateDiagram-v2
     Validating --> Blocked: denied or missing capability
     AwaitingApproval --> Executing: approved
     AwaitingApproval --> Blocked: policy or grant invalidated
+    AwaitingApproval --> Failed: approval/audit persistence failure
     AwaitingApproval --> Cancelled: rejected/cancelled
     AwaitingApproval --> TimedOut: approval deadline reached
     Executing --> Observing
@@ -55,7 +56,7 @@ stateDiagram-v2
 | `Understanding` | Interpret goal, constraints, and completion conditions. | Planning, Blocked, Failed, Cancelled, TimedOut |
 | `Planning` | Produce or revise a bounded plan. | Validating, Completed, PartiallyCompleted, Blocked, Failed, Cancelled, TimedOut |
 | `Validating` | Validate step schema, capabilities, policy, and resource limits. | Executing, AwaitingApproval, Blocked, Failed, Cancelled, TimedOut |
-| `AwaitingApproval` | A human decision is required before the protected action. | Executing, Blocked, Cancelled, TimedOut |
+| `AwaitingApproval` | A human decision is required before the protected action. | Executing, Blocked, Failed, Cancelled, TimedOut |
 | `Executing` | One authorized tool action is running. | Observing, Recovering, Failed, Cancelled, TimedOut |
 | `Observing` | Collect tool result and current guest state. | Verifying, Recovering, Failed, Cancelled, TimedOut |
 | `Verifying` | Compare observed state with the step/task completion conditions. | Planning, Completed, PartiallyCompleted, Recovering, Blocked, Failed, Cancelled, TimedOut |

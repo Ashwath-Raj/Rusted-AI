@@ -11,8 +11,9 @@ pub use inference::{
     DEFAULT_GEMMA4_MODEL_REPO, DEFAULT_MAX_DECODED_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION,
     DEFAULT_STREAM_CHANNEL_CAPACITY, FinishReason, ImageFormat, ImageInput, InferenceBackendKind,
     InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole, InferenceStreamChunk,
-    MAX_INFERENCE_TIMEOUT_SECS, MAX_TOOL_NAME_LEN, ModelLoadStatus, RawToolCallProposal,
-    SamplingProfile, TokenUsage, ToolCallDelta, ToolChoiceMode, ToolDefinition, ToolProposal,
+    InferenceToolCall, MAX_INFERENCE_TIMEOUT_SECS, MAX_TOOL_NAME_LEN, ModelLoadStatus,
+    RawToolCallProposal, SamplingProfile, TokenUsage, ToolCallDelta, ToolChoiceMode,
+    ToolDefinition, ToolProposal,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;

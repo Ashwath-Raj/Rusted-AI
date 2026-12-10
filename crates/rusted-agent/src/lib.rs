@@ -204,6 +204,16 @@ impl TaskRecord {
         &self.audit_log
     }
 
+    /// Appends an orchestration-owned event to the ordered task audit trail.
+    pub fn record_audit_event(
+        &mut self,
+        kind: TaskAuditEventKind,
+        step_id: Option<PlanStepId>,
+        summary: impl Into<String>,
+    ) {
+        self.push_audit(self.state, kind, step_id, summary.into());
+    }
+
     /// Returns the number of automatic retries used for `step_id`.
     #[must_use]
     pub fn retry_count(&self, step_id: &PlanStepId) -> u8 {

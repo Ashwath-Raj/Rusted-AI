@@ -27,9 +27,9 @@ use crate::engine::{
 use crate::error::InferenceError;
 use crate::parser::{ToolCallStreamAccumulator, parse_native_tool_calls};
 use mistralrs::{
-    ChatCompletionResponse, DeviceLayerMapMetadata, DeviceMapMetadata, Function, GgufModelBuilder,
-    Model, MultimodalMessages, RequestBuilder, Response, SamplingParams, TextMessageRole, Tool,
-    ToolCallResponse, ToolChoice, ToolType, Usage,
+    CalledFunction, ChatCompletionResponse, DeviceLayerMapMetadata, DeviceMapMetadata, Function,
+    GgufModelBuilder, Model, MultimodalMessages, RequestBuilder, Response, SamplingParams,
+    TextMessageRole, Tool, ToolCallResponse, ToolCallType, ToolChoice, ToolType, Usage,
 };
 use rusted_types::{
     CONTRACT_SCHEMA_VERSION, FinishReason, ImageFormat, ImageInput, InferenceBackendKind,
@@ -1097,7 +1097,9 @@ fn build_request(
     timeout_secs: u64,
     abort_flag: &AtomicBool,
 ) -> Result<RequestBuilder, InferenceError> {
-    let mut messages = MultimodalMessages::new();
+    let has_images = request.messages.iter().any(|msg| !msg.images.is_empty());
+    let mut text_builder = RequestBuilder::new();
+    let mut multimodal_messages = MultimodalMessages::new();
 
     for msg in &request.messages {
         if abort_flag.load(Ordering::Acquire) {
@@ -1114,10 +1116,54 @@ fn build_request(
             InferenceRole::System => TextMessageRole::System,
             InferenceRole::User => TextMessageRole::User,
             InferenceRole::Assistant => TextMessageRole::Assistant,
+            InferenceRole::Tool => TextMessageRole::Tool,
         };
 
-        if msg.images.is_empty() {
-            messages = messages.add_message(role, msg.content.clone());
+        if !has_images {
+            if msg.role == InferenceRole::Tool {
+                let Some(tool_call_id) = msg.tool_call_id.as_deref() else {
+                    return Err(InferenceError::InvalidRequest {
+                        message: "tool-result message must include tool_call_id".to_string(),
+                    });
+                };
+                text_builder = text_builder.add_tool_message(&msg.content, tool_call_id);
+            } else if !msg.tool_calls.is_empty() {
+                let calls = msg
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| ToolCallResponse {
+                        index,
+                        id: call.id.clone(),
+                        tp: ToolCallType::Function,
+                        function: CalledFunction {
+                            name: call.name.clone(),
+                            arguments: call.arguments_json.clone(),
+                        },
+                    })
+                    .collect();
+                text_builder = text_builder.add_message_with_tool_call(role, &msg.content, calls);
+            } else {
+                text_builder = text_builder.add_message(role, &msg.content);
+            }
+        } else if msg.role == InferenceRole::Tool {
+            let call_id = msg.tool_call_id.as_deref().unwrap_or("unknown-tool-call");
+            multimodal_messages = multimodal_messages.add_message(
+                TextMessageRole::User,
+                format!("Tool result for {call_id}: {}", msg.content),
+            );
+        } else if !msg.tool_calls.is_empty() {
+            let calls = serde_json::to_string(&msg.tool_calls).map_err(|err| {
+                InferenceError::InvalidRequest {
+                    message: format!("failed to encode assistant tool calls: {err}"),
+                }
+            })?;
+            multimodal_messages = multimodal_messages.add_message(
+                TextMessageRole::Assistant,
+                format!("{}\nNative tool calls: {calls}", msg.content),
+            );
+        } else if msg.images.is_empty() {
+            multimodal_messages = multimodal_messages.add_message(role, msg.content.clone());
         } else {
             let mut decoded_images = Vec::with_capacity(msg.images.len());
             for img in &msg.images {
@@ -1133,7 +1179,8 @@ fn build_request(
                 let dynamic_img = decode_image_with_limits(img, image_limits)?;
                 decoded_images.push(dynamic_img);
             }
-            messages = messages.add_image_message(role, msg.content.clone(), decoded_images);
+            multimodal_messages =
+                multimodal_messages.add_image_message(role, msg.content.clone(), decoded_images);
         }
     }
 
@@ -1146,7 +1193,12 @@ fn build_request(
     params.repetition_penalty = Some(sampling.repeat_penalty);
     params.max_len = Some(sampling.max_tokens);
 
-    let mut builder = RequestBuilder::from(messages).set_sampling(params);
+    let mut builder = if has_images {
+        RequestBuilder::from(multimodal_messages)
+    } else {
+        text_builder
+    }
+    .set_sampling(params);
 
     // Security invariant: only pass declarative tool schemas and selection policy.
     // Never register callbacks, `with_max_tool_rounds`, `with_tool_dispatch_url`,
@@ -1490,6 +1542,55 @@ mod tests {
         assert_eq!(tools[0].function.name, "guest_screenshot");
         assert_eq!(tools[0].function.strict, Some(true));
         assert_eq!(choice.forced_function_name(), Some("guest_screenshot"));
+        Ok(())
+    }
+
+    #[test]
+    fn request_builder_preserves_assistant_tool_calls_and_linked_tool_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use mistralrs::RequestMessage;
+        use rusted_types::InferenceToolCall;
+
+        let request = InferenceRequest::new(
+            None,
+            vec![
+                InferenceMessage::text(InferenceRole::User, "Create and verify a file"),
+                InferenceMessage::assistant_tool_calls(
+                    "",
+                    vec![InferenceToolCall {
+                        id: "call-proof-1".to_string(),
+                        name: "guest_fs_write".to_string(),
+                        arguments_json: r#"{"path":"proof.txt","contents":"verified"}"#.to_string(),
+                    }],
+                ),
+                InferenceMessage::tool_result(
+                    "call-proof-1",
+                    r#"{"status":"succeeded","observed_state":"verified"}"#,
+                ),
+            ],
+            SamplingProfile::default(),
+        );
+        request.validate(1024)?;
+        let mut builder = build_request(
+            &request,
+            ImageDecodeLimits {
+                max_width: 1024,
+                max_height: 1024,
+                max_decoded_bytes: 4 * 1024 * 1024,
+            },
+            TokioInstant::now() + Duration::from_secs(30),
+            30,
+            &AtomicBool::new(false),
+        )?;
+        let messages = builder.take_messages();
+        let RequestMessage::Chat { messages, .. } = messages else {
+            return Err(format!("expected text chat request, got {messages:?}").into());
+        };
+        let transcript = format!("{messages:?}");
+        assert!(transcript.contains("call-proof-1"));
+        assert!(transcript.contains("guest_fs_write"));
+        assert!(transcript.contains("tool_call_id"));
+        assert!(transcript.contains("verified"));
         Ok(())
     }
 

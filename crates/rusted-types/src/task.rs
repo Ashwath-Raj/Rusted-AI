@@ -101,7 +101,7 @@ impl TaskState {
             ),
             Self::AwaitingApproval => matches!(
                 next,
-                Self::Executing | Self::Blocked | Self::Cancelled | Self::TimedOut
+                Self::Executing | Self::Blocked | Self::Failed | Self::Cancelled | Self::TimedOut
             ),
             Self::Executing => matches!(
                 next,
@@ -513,6 +513,10 @@ pub enum TaskAuditEventKind {
     ToolExecuted,
     /// Verification outcome for a step or task.
     VerificationRecorded,
+    /// Full request context sent to the local inference runtime (secret-redacted).
+    InferenceRequest,
+    /// Model response, including generated tool call names and arguments (secret-redacted).
+    InferenceResponse,
 }
 
 /// Structured audit trail entry recorded during task execution.
@@ -685,6 +689,7 @@ mod tests {
                     to,
                     TaskState::Executing
                         | TaskState::Blocked
+                        | TaskState::Failed
                         | TaskState::Cancelled
                         | TaskState::TimedOut
                 ),

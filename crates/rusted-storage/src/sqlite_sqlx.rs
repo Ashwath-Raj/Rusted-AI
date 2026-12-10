@@ -1311,7 +1311,37 @@ mod tests {
             completed.terminal_summary.as_deref(),
             Some("RUSTED AI ONLINE.")
         );
-        assert_eq!(store.list_events(&task_id, None).await?.len(), 3);
+        let inference_events = [
+            TaskAuditEvent {
+                sequence: 4,
+                task_id: task_id.clone(),
+                state: TaskState::Completed,
+                kind: TaskAuditEventKind::InferenceRequest,
+                step_id: None,
+                summary: r#"{"messages":[{"content":"ping"}]}"#.to_string(),
+            },
+            TaskAuditEvent {
+                sequence: 5,
+                task_id: task_id.clone(),
+                state: TaskState::Completed,
+                kind: TaskAuditEventKind::InferenceResponse,
+                step_id: None,
+                summary: r#"{"content":"RUSTED AI ONLINE."}"#.to_string(),
+            },
+        ];
+        store.append_events(&task_id, &inference_events).await?;
+        let persisted_events = store.list_events(&task_id, None).await?;
+        assert_eq!(persisted_events.len(), 5);
+        assert!(
+            persisted_events
+                .iter()
+                .any(|event| event.kind == TaskAuditEventKind::InferenceRequest)
+        );
+        assert!(
+            persisted_events
+                .iter()
+                .any(|event| event.kind == TaskAuditEventKind::InferenceResponse)
+        );
         Ok(())
     }
 

@@ -138,6 +138,9 @@ pub const fn classify_audit_event_stage(event: &TaskAuditEvent) -> EvidenceStage
         }
         TaskAuditEventKind::ToolExecuted => EvidenceStage::Executed,
         TaskAuditEventKind::VerificationRecorded => EvidenceStage::Verified,
+        TaskAuditEventKind::InferenceRequest | TaskAuditEventKind::InferenceResponse => {
+            EvidenceStage::Proposed
+        }
         TaskAuditEventKind::StateTransition => match event.state {
             TaskState::Queued | TaskState::Understanding | TaskState::Planning => {
                 EvidenceStage::Proposed
