@@ -6282,6 +6282,7 @@ name = "rusted-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gtk",
  "image",
  "rusted-agent",
  "rusted-api",
@@ -6300,6 +6301,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "webkit2gtk",
  "wry",
 ]
 

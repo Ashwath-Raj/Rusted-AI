@@ -116,7 +116,7 @@ pub struct VmConfig {
     pub memory_mb: u32,
     /// Guest virtual CPU count.
     pub vcpus: u16,
-    /// Timeout in seconds for VM startup and QMP handshake.
+    /// Deadline in seconds for guest startup, QMP connection, and authenticated SSH readiness.
     pub startup_timeout_secs: u64,
     /// Timeout in seconds for graceful VM shutdown.
     pub shutdown_timeout_secs: u64,
@@ -135,7 +135,10 @@ impl Default for VmConfig {
             network_egress_enabled: false,
             memory_mb: 8192,
             vcpus: 4,
-            startup_timeout_secs: 60,
+            // The desktop guest may take slightly over two minutes to reach its SSH
+            // service while systemd waits for network-online.target on its isolated TAP.
+            // Keep enough margin for the authenticated agent readiness probe to finish.
+            startup_timeout_secs: 180,
             shutdown_timeout_secs: 15,
         }
     }
@@ -546,6 +549,7 @@ mod tests {
         let cfg = AppConfig::load_or_default(None)?;
         assert!(cfg.control_room.bind_addr.is_loopback());
         assert!(!cfg.vm.network_egress_enabled);
+        assert_eq!(cfg.vm.startup_timeout_secs, 180);
         assert!(cfg.workspace.granted_paths.is_empty());
         Ok(())
     }

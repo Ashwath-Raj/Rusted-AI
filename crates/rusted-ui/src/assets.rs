@@ -91,7 +91,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
   }
 
   async function apiGet(path) {
-    const resp = await fetch(path, { credentials: "same-origin" });
+    const resp = await fetch(path, { credentials: "same-origin", cache: "no-store" });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
       try {
@@ -479,20 +479,35 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     }
 
     if (tracePane) {
-      const events = (detail.audit_events || []).slice().reverse();
+      const chronological = (detail.audit_events || [])
+        .slice()
+        .sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
+      let previousState = null;
+      const events = chronological.map((ev) => {
+        const fromState = ev.kind === "state_transition" ? previousState : null;
+        if (ev.kind === "state_transition") previousState = ev.state;
+        return { ...ev, fromState };
+      }).reverse();
       if (!events.length) {
         tracePane.innerHTML = `<div class="cr-empty">No audit events recorded yet.</div>`;
       } else {
         tracePane.innerHTML = events
-          .map((ev) => `
+          .map((ev) => {
+            const label = ev.kind === "state_transition" ? "State transition" : String(ev.kind).replaceAll("_", " ");
+            const transition = ev.kind === "state_transition"
+              ? `${ev.fromState ? esc(ev.fromState) + " → " : ""}${esc(ev.state)}`
+              : `State: ${esc(ev.state)}`;
+            return `
             <article class="cr-trace-item">
               <div class="cr-trace-head">
-                <span class="cr-badge">${esc(ev.kind)}</span>
-                <span class="cr-mono cr-muted-val">${formatEpoch(ev.timestamp_epoch_secs)}</span>
+                <span class="cr-badge">${esc(label)}</span>
+                <span class="cr-mono cr-muted-val">#${esc(ev.sequence)}</span>
               </div>
-              <div class="cr-trace-detail">${esc(ev.detail)}</div>
+              <div class="cr-trace-detail"><strong>${transition}</strong><br>${esc(ev.summary || "No event details recorded.")}</div>
+              ${ev.step_id ? `<div class="cr-tsource">Step: ${esc(ev.step_id)}</div>` : ""}
             </article>
-          `)
+          `;
+          })
           .join("");
       }
     }
@@ -732,19 +747,19 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       state.sseConnected = false;
       updateConnectionChip();
     };
-    src.onmessage = () => {
+    src.addEventListener("control_room_event", () => {
       state.sseConnected = true;
       updateConnectionChip();
       refreshTasks();
+      refreshHealth();
       refreshLogs();
-    };
-    ["task_created", "task_state_changed", "plan_attached", "approval_requested", "approval_resolved", "tool_step_completed", "artifact_available", "audit_event_appended"].forEach((ev) => {
-      src.addEventListener(ev, () => {
-        state.sseConnected = true;
-        updateConnectionChip();
-        refreshTasks();
-        refreshLogs();
-      });
+    });
+    src.addEventListener("connection_status", () => {
+      state.sseConnected = true;
+      updateConnectionChip();
+      refreshTasks();
+      refreshHealth();
+      refreshLogs();
     });
   }
 
@@ -1160,7 +1175,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     connectSse();
     window.setInterval(updateUptimeLoop, 1000);
     window.setInterval(() => {
-      if (!document.hidden) refreshTelemetry();
+      if (!document.hidden) Promise.all([refreshHealth(), refreshTelemetry()]);
     }, 2500);
     window.setInterval(() => {
       if (!document.hidden && !state.logsPaused) refreshLogs();

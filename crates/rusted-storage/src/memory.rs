@@ -139,6 +139,7 @@ impl TaskRepository for InMemoryTaskStore {
         task_id: &'a TaskId,
         new_state: TaskState,
         plan: Option<&'a TaskPlan>,
+        terminal_summary: Option<&'a str>,
         events: &'a [TaskAuditEvent],
     ) -> StorageFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
@@ -182,6 +183,9 @@ impl TaskRepository for InMemoryTaskStore {
             // All validations succeeded; commit state, plan, and audit events atomically.
             if let Some(task_mut) = guard.tasks.get_mut(key) {
                 task_mut.state = new_state;
+                if new_state.is_terminal() {
+                    task_mut.terminal_summary = terminal_summary.map(str::to_owned);
+                }
                 if let Some(p) = plan {
                     task_mut.plan = Some(p.clone());
                 }
@@ -645,7 +649,7 @@ mod tests {
             summary: "Transitioned to understanding".to_string(),
         };
         store
-            .update_task_state_and_audit(&task_id, TaskState::Understanding, None, &[event1])
+            .update_task_state_and_audit(&task_id, TaskState::Understanding, None, None, &[event1])
             .await?;
 
         // Attempt an illegal transition (Understanding -> Executing) with a valid event:
@@ -662,6 +666,7 @@ mod tests {
             .update_task_state_and_audit(
                 &task_id,
                 TaskState::Executing,
+                None,
                 None,
                 &[bad_transition_event],
             )
@@ -680,7 +685,13 @@ mod tests {
             summary: "Sequence gap should roll back".to_string(),
         };
         let gap_err = store
-            .update_task_state_and_audit(&task_id, TaskState::Planning, Some(&plan), &[gap_event])
+            .update_task_state_and_audit(
+                &task_id,
+                TaskState::Planning,
+                Some(&plan),
+                None,
+                &[gap_event],
+            )
             .await;
         assert!(matches!(gap_err, Err(StorageError::Conflict { .. })));
 
@@ -704,7 +715,13 @@ mod tests {
             summary: "Attached validated plan".to_string(),
         };
         store
-            .update_task_state_and_audit(&task_id, TaskState::Planning, Some(&plan), &[valid_event])
+            .update_task_state_and_audit(
+                &task_id,
+                TaskState::Planning,
+                Some(&plan),
+                None,
+                &[valid_event],
+            )
             .await?;
 
         let updated = store.get_task(&task_id).await?;

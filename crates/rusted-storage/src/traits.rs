@@ -41,6 +41,7 @@ pub trait TaskRepository: Send + Sync {
         task_id: &'a TaskId,
         new_state: TaskState,
         plan: Option<&'a TaskPlan>,
+        terminal_summary: Option<&'a str>,
         events: &'a [TaskAuditEvent],
     ) -> StorageFuture<'a, Result<(), StorageError>>;
 

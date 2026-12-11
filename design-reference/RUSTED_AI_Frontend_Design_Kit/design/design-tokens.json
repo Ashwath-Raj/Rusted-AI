@@ -1,0 +1,52 @@
+{
+  "product": "RUSTED AI",
+  "theme": "low-glare graphite and blue",
+  "colors": {
+    "appBackground": "#0B1118",
+    "panel": "#121C27",
+    "panelRaised": "#182532",
+    "panelInset": "#0D1721",
+    "panelHover": "#1D3041",
+    "border": "#33485B",
+    "borderStrong": "#50677A",
+    "textPrimary": "#E8F0F7",
+    "textSecondary": "#A9BAC9",
+    "textMuted": "#73889B",
+    "accent": "#149DF0",
+    "accentBright": "#26B8FF",
+    "accentMuted": "#164B73",
+    "success": "#35D47A",
+    "warning": "#E6B451",
+    "danger": "#F0646B",
+    "info": "#63BDF5"
+  },
+  "typography": {
+    "fontFamily": "Inter, Segoe UI, system-ui, sans-serif",
+    "monoFamily": "JetBrains Mono, Cascadia Mono, ui-monospace, monospace",
+    "baseSize": "13px",
+    "compactSize": "11px",
+    "sectionTitleSize": "14px",
+    "pageTitleSize": "20px",
+    "weightNormal": 400,
+    "weightMedium": 500,
+    "weightSemibold": 600
+  },
+  "spacing": {
+    "1": "4px", "2": "8px", "3": "12px", "4": "16px",
+    "5": "20px", "6": "24px", "8": "32px"
+  },
+  "radii": {
+    "small": "6px", "control": "8px", "panel": "11px", "large": "14px", "pill": "999px"
+  },
+  "effects": {
+    "panelShadow": "0 8px 24px rgba(0, 0, 0, 0.20)",
+    "focusRing": "0 0 0 2px rgba(38, 184, 255, 0.34)",
+    "blueGlow": "0 0 12px rgba(20, 157, 240, 0.16)",
+    "metallicTreatment": "subtle edge highlights only; no full-panel chrome textures or bright diagonal reflections"
+  },
+  "motion": {
+    "hoverMs": 120,
+    "panelMs": 160,
+    "reducedMotion": "respect prefers-reduced-motion; disable nonessential transitions"
+  }
+}

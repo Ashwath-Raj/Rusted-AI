@@ -55,6 +55,8 @@ pub enum InferenceRole {
     User,
     /// Assistant prior turn.
     Assistant,
+    /// Result returned by an externally authorized tool invocation.
+    Tool,
 }
 
 /// Supported encoded image formats for vision input.
@@ -111,6 +113,24 @@ pub struct InferenceMessage {
     /// Optional attached images (only valid for Gemma 4 multimodal user turns).
     #[serde(default)]
     pub images: Vec<ImageInput>,
+    /// Native tool calls attached to an assistant message.
+    #[serde(default)]
+    pub tool_calls: Vec<InferenceToolCall>,
+    /// Call identifier for a tool-result message.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+/// Runtime-neutral assistant tool-call message retained for the next inference turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceToolCall {
+    /// Tool call identifier returned by the inference runtime.
+    pub id: String,
+    /// Tool function name.
+    pub name: String,
+    /// Original JSON arguments string returned by the runtime.
+    pub arguments_json: String,
 }
 
 impl InferenceMessage {
@@ -121,6 +141,8 @@ impl InferenceMessage {
             role,
             content: content.into(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 
@@ -135,6 +157,35 @@ impl InferenceMessage {
             role,
             content: content.into(),
             images,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// Creates an assistant message containing native tool calls.
+    #[must_use]
+    pub fn assistant_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<InferenceToolCall>,
+    ) -> Self {
+        Self {
+            role: InferenceRole::Assistant,
+            content: content.into(),
+            images: Vec::new(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// Creates a tool-result message linked to the originating native tool call.
+    #[must_use]
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: InferenceRole::Tool,
+            content: content.into(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
         }
     }
 }
@@ -448,7 +499,50 @@ impl InferenceRequest {
             });
         }
         for message in &self.messages {
-            if message.content.trim().is_empty() && message.images.is_empty() {
+            match message.role {
+                InferenceRole::Tool => {
+                    if message
+                        .tool_call_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty())
+                        || !message.tool_calls.is_empty()
+                        || !message.images.is_empty()
+                    {
+                        return Err(DomainError::Invalid {
+                            message:
+                                "tool message must have a tool_call_id and no call/image metadata"
+                                    .to_string(),
+                        });
+                    }
+                }
+                InferenceRole::Assistant => {
+                    if message.tool_call_id.is_some()
+                        || message.tool_calls.iter().any(|call| {
+                            call.id.trim().is_empty()
+                                || call.name.trim().is_empty()
+                                || call.arguments_json.trim().is_empty()
+                        })
+                    {
+                        return Err(DomainError::Invalid {
+                            message: "assistant tool-call metadata is incomplete".to_string(),
+                        });
+                    }
+                }
+                InferenceRole::System | InferenceRole::User => {
+                    if message.tool_call_id.is_some() || !message.tool_calls.is_empty() {
+                        return Err(DomainError::Invalid {
+                            message: "tool-call metadata is only valid on assistant/tool messages"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            let empty_native_tool_call =
+                message.role == InferenceRole::Assistant && !message.tool_calls.is_empty();
+            if message.content.trim().is_empty()
+                && message.images.is_empty()
+                && !empty_native_tool_call
+            {
                 return Err(DomainError::Invalid {
                     message: "inference message must contain text or image input".to_string(),
                 });

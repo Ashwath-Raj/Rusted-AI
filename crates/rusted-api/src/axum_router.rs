@@ -1648,6 +1648,7 @@ mod tests {
                     .ok_or(ApiError::NotFound { resource: "task" })?;
                 let previous = summary.state;
                 summary.state = TaskState::Cancelled;
+                summary.terminal_summary = Some("cancelled by operator".to_string());
                 let updated = summary.clone();
                 let _ = self.events_tx.send(ControlRoomEvent::TaskStateChanged {
                     task_id: task_id.clone(),
@@ -1846,6 +1847,25 @@ mod tests {
             .body(Body::empty())?;
         let cancel_resp = app.clone().oneshot(cancel_req).await?;
         assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        let detail_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/tasks/task-axum-1")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {TEST_SESSION_TOKEN}"),
+            )
+            .body(Body::empty())?;
+        let detail_resp = app.clone().oneshot(detail_req).await?;
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_body = to_bytes(detail_resp.into_body(), 1024 * 64).await?;
+        let detail: VersionedContract<TaskDetailView> = serde_json::from_slice(&detail_body)?;
+        assert_eq!(detail.payload.summary.state, TaskState::Cancelled);
+        assert_eq!(
+            detail.payload.summary.terminal_summary.as_deref(),
+            Some("cancelled by operator")
+        );
 
         let artifact_req = Request::builder()
             .method(Method::GET)
