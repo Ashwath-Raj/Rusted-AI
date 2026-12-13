@@ -47,15 +47,21 @@ M1 (`rusted-inference`, `rusted-types`, `rusted-app`) reliability, tool-calling,
 - **End-to-end native tool calls:** `ToolDefinition`, `ToolChoiceMode`, `ToolCallDelta`, and `ToolCallStreamAccumulator` wired via `RequestBuilder::set_tools()` / `set_tool_choice()` without callbacks/shell/code execution/agentic loops.
 
 **M1 local verification evidence:**
-- **Base commit SHA:** `147823c9ee4357b3423172a3db09e983ae3e3f40` on `main` (plus uncommitted local changes)
-- **Rust toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` (`rust-toolchain.toml`)
-- **Pinned `mistral.rs` revision:** `mistralrs v0.9.5` (`https://github.com/EricLBuehler/mistral.rs.git`, `rev = "465191d0b0a7e2432d327b0de06204ab3f94d3a2"`)
+- **Current branch & local checkpoint commits:** `codex/control-room-repair-20261210-2147` (branched from `c1d9e51`, tag `rusted-ai-baseline-2026-12-14`)
 - **Workspace quality gates (all exited `0`, zero warnings):**
   - `cargo fmt --all -- --check`
   - `cargo check --workspace --all-targets --locked -j1`
   - `cargo clippy --workspace --all-targets --locked -j1 -- -D warnings`
-  - `cargo test --workspace --locked -j1`: **53 passed, 0 failed, 4 ignored** (`rusted-agent` 1, `rusted-api` 1, `rusted-app` 10, `rusted-inference` lib 23, `rusted-inference` `gemma4_smoke` 2 passed / 4 `#[ignore]`, `rusted-policy` 1, `rusted-storage` 1, `rusted-tools` 1, `rusted-types` 10, `rusted-ui` 1, `rusted-vm` 1, `rusted-workspace` 1).
-- **Host GPU / CUDA toolchain:** `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`sm_86`, 6144 MiB VRAM, driver `595.99.02`), `cuda-toolkit-13-3` (`nvcc 13.3.73`) at `/usr/local/cuda-13.3`.
+  - `cargo test --workspace --locked -j1`: all workspace unit, policy, storage, API, UI, VM, workspace, and E2E integration tests passed (`0` failed; `4` `#[ignore]` live Gemma tests and `1` `#[ignore]` live VM test).
+- **Autonomous browser image-search vertical slice (Implemented & unit/integration-tested):**
+  - Added typed `guest_browser_search_images` tool (`rusted-tools`), `GuestRuntimeClient::set_egress_state` (`rusted-vm`), `allow_network_egress_via_approval` gating (`rusted-policy`), `TaskEgressScopeGuard` task-scoped egress enable/revoke + `enable_thinking(false)` + approval-screenshot forwarding + prompt-injection hardening (`rusted-app`), and fixed `submit_approval` duplicate terminal-transition persistence.
+  - Covered by new unit/policy tests and `e2e_11_browser_image_search_approval_vision_and_egress_revocation` / `e2e_12_browser_search_rejection_and_prompt_injection_isolation` using deterministic scripted inference and fake guest clients.
+- **Live Gemma 4 E2B-it & live VM benchmark status on current boot (`BLOCKED` / partial):**
+  - `gemma4_smoke_text_generation` (CPU, `.with_enable_thinking(false)`, `max_tokens=4`): **PASSED** earlier (`OK`, `23,871 ms` load, `31,417 ms` gen).
+  - `gemma4_smoke_structured_tool_output` (CPU, `.with_enable_thinking(false)`, `timeout 120`): **FAILED/TIMED OUT** at `60s` during `stage=awaiting_first_token [prep_ms=1, submit_ms=0, chunks_emitted=0]` without active NVIDIA driver/CUDA.
+  - Live VM + Firefox benchmark: **BLOCKED** on current boot because `nvidia-smi` failed (`NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver`) and `rustedtap0` does not exist (`Device "rustedtap0" does not exist.`), with `1.4Gi` free swap.
+- **Host GPU / CUDA toolchain:** `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`sm_86`, 6144 MiB VRAM, driver `595.99.02` when active), `cuda-toolkit-13-3` / `cuda-toolkit-13-1` installed on host.
+- **Reproducible demo documentation:** Added `docs/DEMO_GUIDE.md`.
 - **Provisioned Gemma 4 E2B-it assets on disk (outside Git):**
   - `$HOME/models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf` (`3.2G`, SHA-256 `71e6e8cb64a76da1a734fb8f6ba389d2784950d9902f5e87244fca0a15190c94`, from `lmstudio-community/gemma-4-E2B-it-GGUF`)
   - `$HOME/models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf` (`942M`, SHA-256 `04125f8e2a1135824e48064c32157356704e6681a9f3af669af321a3c70c39d7`, from `lmstudio-community/gemma-4-E2B-it-GGUF`)
