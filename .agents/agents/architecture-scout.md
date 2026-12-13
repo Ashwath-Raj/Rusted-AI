@@ -1,4 +1,4 @@
----
+  ---
 name: architecture-scout
 description: Read-only RUSTED AI codebase and architecture reconnaissance. Use to map existing crates, files, dependencies, ADR constraints, or a milestone's implementation gap before edits.
 tools:
