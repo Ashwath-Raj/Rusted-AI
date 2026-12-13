@@ -53,6 +53,8 @@ pub const MAX_TOOL_TIMEOUT_SECS: u64 = 300;
 pub const MAX_PATH_LEN: usize = 1_024;
 /// Maximum length of an HTTPS URL in bytes.
 pub const MAX_URL_LEN: usize = 2_048;
+/// Maximum length of a guest browser image-search query in bytes.
+pub const MAX_SEARCH_QUERY_LEN: usize = 512;
 
 /// Shell interpreters and privilege-escalation binaries disallowed as `guest_shell` executables.
 const DISALLOWED_SHELL_BINARIES: &[&str] = &[
@@ -525,6 +527,86 @@ pub fn validate_shell_executable(command: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Supported image-search providers for `guest_browser_search_images`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSearchProvider {
+    /// DuckDuckGo Images (`https://duckduckgo.com/?q=...&iax=images&ia=images`).
+    #[default]
+    #[serde(alias = "duckduckgo")]
+    DuckDuckGo,
+    /// Google Images (`https://www.google.com/search?tbm=isch&q=...`).
+    Google,
+}
+
+impl ImageSearchProvider {
+    /// Stable provider identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "duck_duck_go",
+            Self::Google => "google",
+        }
+    }
+}
+
+/// Percent-encodes a search query per RFC 3986 unreserved characters.
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Validates a search query and constructs a safe HTTPS image-search URL.
+pub fn build_image_search_url(
+    provider: ImageSearchProvider,
+    query: &str,
+) -> Result<ValidatedHttpsUrl, ToolError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::Validation {
+            field: "query".to_string(),
+            reason: "search query must not be empty".to_string(),
+        });
+    }
+    if trimmed.len() > MAX_SEARCH_QUERY_LEN {
+        return Err(ToolError::Validation {
+            field: "query".to_string(),
+            reason: format!(
+                "search query length {} exceeds maximum of {MAX_SEARCH_QUERY_LEN} bytes",
+                trimmed.len()
+            ),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(ToolError::Validation {
+            field: "query".to_string(),
+            reason: "search query must not contain control or NUL characters".to_string(),
+        });
+    }
+    let encoded = percent_encode_query(trimmed);
+    let raw_url = match provider {
+        ImageSearchProvider::DuckDuckGo => {
+            format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images")
+        }
+        ImageSearchProvider::Google => {
+            format!("https://www.google.com/search?tbm=isch&q={encoded}")
+        }
+    };
+    ValidatedHttpsUrl::new(raw_url)
+}
+
 /// Typed, policy-validated guest tool request parsed from [`AuthorizedToolCall`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestToolRequest {
@@ -576,6 +658,15 @@ pub enum GuestToolRequest {
         /// Request deadline in seconds.
         timeout_secs: u64,
     },
+    /// Launch/navigate the guest browser to an image-search page (policy-gated egress).
+    GuestBrowserSearchImages {
+        /// Validated search query.
+        query: BoundedString<MAX_SEARCH_QUERY_LEN>,
+        /// Selected image-search provider.
+        provider: ImageSearchProvider,
+        /// Validated HTTPS search URL constructed deterministically by Rust.
+        url: ValidatedHttpsUrl,
+    },
     /// Stage a granted host workspace relative path into the guest workspace.
     WorkspaceStage {
         /// Workspace-relative path to stage.
@@ -609,6 +700,14 @@ const fn default_tool_timeout_secs() -> u64 {
 struct RawGuestScreenshot {
     #[serde(default = "default_max_screenshot_bytes")]
     max_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestBrowserSearchImages {
+    query: BoundedString<MAX_SEARCH_QUERY_LEN>,
+    #[serde(default)]
+    provider: ImageSearchProvider,
 }
 
 #[derive(Deserialize)]
@@ -774,6 +873,15 @@ impl GuestToolRequest {
                     timeout_secs: raw.timeout_secs,
                 }
             }
+            "guest_browser_search_images" => {
+                let raw: RawGuestBrowserSearchImages = parse_args(proposal_name, call)?;
+                let url = build_image_search_url(raw.provider, raw.query.as_str())?;
+                Self::GuestBrowserSearchImages {
+                    query: raw.query,
+                    provider: raw.provider,
+                    url,
+                }
+            }
             "workspace_stage" => {
                 let raw: RawWorkspacePath = parse_args(proposal_name, call)?;
                 Self::WorkspaceStage { path: raw.path }
@@ -803,6 +911,7 @@ impl GuestToolRequest {
             Self::GuestShell { .. } => "guest_shell",
             Self::GuestGuiAct { .. } => "guest_gui_act",
             Self::GuestNetworkRequest { .. } => "guest_network_request",
+            Self::GuestBrowserSearchImages { .. } => "guest_browser_search_images",
             Self::WorkspaceStage { .. } => "workspace_stage",
             Self::WorkspaceCopyBack { .. } => "workspace_copy_back",
         }
@@ -813,7 +922,10 @@ impl GuestToolRequest {
     pub const fn requires_post_action_observation(&self) -> bool {
         matches!(
             self,
-            Self::GuestGuiAct { .. } | Self::GuestShell { .. } | Self::GuestFsWrite { .. }
+            Self::GuestGuiAct { .. }
+                | Self::GuestShell { .. }
+                | Self::GuestFsWrite { .. }
+                | Self::GuestBrowserSearchImages { .. }
         )
     }
 
@@ -827,6 +939,7 @@ impl GuestToolRequest {
             | Self::GuestFsRead { .. }
             | Self::GuestFsWrite { .. }
             | Self::GuestGuiAct { .. }
+            | Self::GuestBrowserSearchImages { .. }
             | Self::WorkspaceStage { .. }
             | Self::WorkspaceCopyBack { .. } => Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
         }

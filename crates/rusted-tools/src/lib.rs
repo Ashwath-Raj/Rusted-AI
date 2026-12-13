@@ -23,11 +23,12 @@ use rusted_types::ScaffoldDescriptor;
 pub use schema::{
     BoundedString, DEFAULT_MAX_FS_READ_BYTES, DEFAULT_MAX_NETWORK_RESPONSE_BYTES,
     DEFAULT_MAX_SCREENSHOT_BYTES, DEFAULT_TOOL_TIMEOUT_SECS, GuestFileContents, GuestRelativePath,
-    GuestToolRequest, GuiAction, HttpMethod, MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES, MAX_GUI_COORD,
-    MAX_GUI_KEY_LEN, MAX_GUI_TEXT_LEN, MAX_NETWORK_RESPONSE_BYTES, MAX_PATH_LEN,
-    MAX_SCREENSHOT_BYTES, MAX_SHELL_ARG_LEN, MAX_SHELL_ARGS, MAX_SHELL_COMMAND_LEN,
-    MAX_SHELL_OUTPUT_BYTES, MAX_TOOL_TIMEOUT_SECS, MAX_URL_LEN, MouseButton, ValidatedHttpsUrl,
-    WorkspaceRelativePath, validate_shell_executable,
+    GuestToolRequest, GuiAction, HttpMethod, ImageSearchProvider, MAX_FS_READ_BYTES,
+    MAX_FS_WRITE_BYTES, MAX_GUI_COORD, MAX_GUI_KEY_LEN, MAX_GUI_TEXT_LEN,
+    MAX_NETWORK_RESPONSE_BYTES, MAX_PATH_LEN, MAX_SCREENSHOT_BYTES, MAX_SEARCH_QUERY_LEN,
+    MAX_SHELL_ARG_LEN, MAX_SHELL_ARGS, MAX_SHELL_COMMAND_LEN, MAX_SHELL_OUTPUT_BYTES,
+    MAX_TOOL_TIMEOUT_SECS, MAX_URL_LEN, MouseButton, ValidatedHttpsUrl, WorkspaceRelativePath,
+    build_image_search_url, validate_shell_executable,
 };
 pub use vm_backend::{
     DEFAULT_GUEST_WORKSPACE_ROOT, GuestManagementChannel, SshGuestManagementChannel,
@@ -888,6 +889,170 @@ mod tests {
         let res = executor.execute(&step_id, shell_call).await;
         assert_eq!(res.status, ToolExecutionStatus::TimedOut);
         assert_eq!(res.error_category, Some(ErrorCategory::Timeout));
+        Ok(())
+    }
+
+    #[test]
+    fn browser_search_url_builder_encodes_queries_and_validates_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ddg = build_image_search_url(
+            ImageSearchProvider::DuckDuckGo,
+            "honeybees violet flower red background",
+        )?;
+        assert_eq!(
+            ddg.as_str(),
+            "https://duckduckgo.com/?q=honeybees+violet+flower+red+background&iax=images&ia=images"
+        );
+
+        let google = build_image_search_url(ImageSearchProvider::Google, "bee & flower + red")?;
+        assert_eq!(
+            google.as_str(),
+            "https://www.google.com/search?tbm=isch&q=bee+%26+flower+%2B+red"
+        );
+
+        let mut ctx = PolicyContext::with_standard_guest_capabilities();
+        ctx.allow_network_egress_via_approval = true;
+        let task_id = TaskId::new("task-search-schema")?;
+        let step_id = PlanStepId::new("step-search-schema")?;
+
+        // Valid proposal parses cleanly into GuestBrowserSearchImages.
+        let valid_prop = make_proposal(
+            "guest_browser_search_images",
+            vec![
+                ("query", json!("honeybees purple flower")),
+                ("provider", json!("duckduckgo")),
+            ],
+        );
+        let PolicyDecision::RequiresApproval {
+            request,
+            classification,
+        } = PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &valid_prop, 100, "apr-s1")
+        else {
+            return Err("expected RequiresApproval".into());
+        };
+        let mut consumed = BTreeSet::new();
+        let authorized = PolicyEngine::apply_approval(
+            &request,
+            &task_id,
+            &step_id,
+            classification,
+            valid_prop,
+            ApprovalDecision::Approved,
+            105,
+            &mut consumed,
+        )?;
+        let parsed = GuestToolRequest::from_authorized_call(&authorized)?;
+        assert!(matches!(
+            parsed,
+            GuestToolRequest::GuestBrowserSearchImages {
+                provider: ImageSearchProvider::DuckDuckGo,
+                ..
+            }
+        ));
+
+        // Empty, control-char, and oversized queries are rejected by URL builder.
+        for bad_query in [
+            "   ".to_string(),
+            "bee\nrm -rf /".to_string(),
+            "a".repeat(MAX_SEARCH_QUERY_LEN + 1),
+        ] {
+            assert!(
+                build_image_search_url(ImageSearchProvider::DuckDuckGo, &bad_query).is_err(),
+                "expected query validation error for {bad_query:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vm_backend_browser_search_enforces_egress_and_captures_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = Arc::new(FakeGuestRuntimeClient::new(
+            rusted_vm::NetworkEgressState::Disabled,
+        ));
+        let channel = Arc::new(FakeManagementChannel::new());
+        let paths = VmWorkspacePaths::new(
+            std::path::PathBuf::from("/tmp/rusted-stage"),
+            std::path::PathBuf::from("/tmp/rusted-return"),
+            DEFAULT_GUEST_WORKSPACE_ROOT,
+        )?;
+        let backend = Arc::new(VmGuestRuntimeBackend::new(
+            Arc::clone(&client) as Arc<dyn rusted_vm::GuestRuntimeClient>,
+            Arc::clone(&channel) as Arc<dyn GuestManagementChannel>,
+            paths,
+        ));
+        let executor = GuestToolExecutor::new(backend);
+        let task_id = TaskId::new("task-browser-exec")?;
+        let step_id = PlanStepId::new("step-browser-exec")?;
+
+        let mut ctx = PolicyContext::with_standard_guest_capabilities();
+        ctx.allow_network_egress_via_approval = true;
+        let prop = make_proposal(
+            "guest_browser_search_images",
+            vec![("query", json!("honeybee violet flower red background"))],
+        );
+
+        let PolicyDecision::RequiresApproval {
+            request,
+            classification,
+        } = PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &prop, 100, "apr-b1")
+        else {
+            return Err("expected RequiresApproval".into());
+        };
+        let mut consumed = BTreeSet::new();
+        let authorized_denied = PolicyEngine::apply_approval(
+            &request,
+            &task_id,
+            &step_id,
+            classification.clone(),
+            prop.clone(),
+            ApprovalDecision::Approved,
+            105,
+            &mut consumed,
+        )?;
+
+        // With VM egress disabled, execution must be denied before launching Firefox.
+        let denied_out = executor
+            .execute_with_cancel(&step_id, authorized_denied, &CancellationToken::new())
+            .await;
+        assert_eq!(denied_out.result.status, ToolExecutionStatus::Failed);
+        assert_eq!(
+            denied_out.result.error_category,
+            Some(ErrorCategory::Denied)
+        );
+        assert_eq!(client.exec_calls.load(Ordering::SeqCst), 0);
+
+        // Enable VM egress and approve a fresh request.
+        if let Ok(mut guard) = client.egress.lock() {
+            *guard = rusted_vm::NetworkEgressState::Enabled {
+                profile_id: "task-scoped-egress".to_string(),
+            };
+        }
+        let PolicyDecision::RequiresApproval {
+            request: req2,
+            classification: class2,
+        } = PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &prop, 110, "apr-b2")
+        else {
+            return Err("expected RequiresApproval".into());
+        };
+        let authorized_ok = PolicyEngine::apply_approval(
+            &req2,
+            &task_id,
+            &step_id,
+            class2,
+            prop,
+            ApprovalDecision::Approved,
+            115,
+            &mut consumed,
+        )?;
+        let ok_out = executor
+            .execute_with_cancel(&step_id, authorized_ok, &CancellationToken::new())
+            .await;
+        assert_eq!(ok_out.result.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(client.exec_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.screenshots.load(Ordering::SeqCst), 1);
+        assert!(ok_out.screenshot.is_some());
         Ok(())
     }
 }

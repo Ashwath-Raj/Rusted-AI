@@ -294,6 +294,44 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
     fn egress_state(&self) -> NetworkEgressState {
         map_egress_state(self.client.egress_state())
     }
+
+    fn launch_guest_browser(
+        &self,
+        url: &crate::schema::ValidatedHttpsUrl,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), VmError>> {
+        let target_url = url.as_str().to_string();
+        Box::pin(async move {
+            if matches!(self.egress_state(), NetworkEgressState::Disabled) {
+                return Err(VmError::PolicyViolation {
+                    message: "guest external network egress is disabled by default policy"
+                        .to_string(),
+                });
+            }
+            let req = VmGuestExecRequest {
+                program: "setsid".to_string(),
+                args: vec![
+                    "-f".to_string(),
+                    "firefox".to_string(),
+                    "--display=:0".to_string(),
+                    target_url,
+                ],
+                working_dir: None,
+                max_output_bytes: 2048,
+            };
+            let resp = self.client.exec_guest_command(&req, timeout).await?;
+            if resp.exit_code != 0 {
+                return Err(VmError::GuestChannel {
+                    detail: format!(
+                        "guest browser launch failed (exit {}): {}",
+                        resp.exit_code,
+                        resp.stderr.trim()
+                    ),
+                });
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Concrete [`GuestManagementChannel`] backed by [`rusted_vm::SshGuestTransport`].

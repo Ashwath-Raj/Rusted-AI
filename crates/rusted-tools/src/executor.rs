@@ -5,7 +5,10 @@ use crate::backend::{
     GuestExecRequest, GuestNetworkExecRequest, GuestRuntimeBackend, NetworkEgressState,
 };
 use crate::error::ToolError;
-use crate::schema::{DEFAULT_MAX_SCREENSHOT_BYTES, GuestToolRequest, MAX_SHELL_OUTPUT_BYTES};
+use crate::schema::{
+    DEFAULT_MAX_SCREENSHOT_BYTES, GuestToolRequest, ImageSearchProvider, MAX_SHELL_OUTPUT_BYTES,
+    ValidatedHttpsUrl,
+};
 use rusted_policy::AuthorizedToolCall;
 use rusted_types::{
     ErrorCategory, ImageInput, PlanStepId, ToolExecutionResult, ToolExecutionStatus,
@@ -206,6 +209,21 @@ impl GuestToolExecutor {
                 };
                 self.run_network_request(step_id, &req, deadline, cancel)
                     .await
+            }
+            GuestToolRequest::GuestBrowserSearchImages {
+                query,
+                provider,
+                url,
+            } => {
+                self.run_browser_search_images(
+                    step_id,
+                    query.as_str(),
+                    provider,
+                    &url,
+                    deadline,
+                    cancel,
+                )
+                .await
             }
             GuestToolRequest::WorkspaceStage { path } => {
                 self.run_workspace_stage(step_id, &path, deadline, cancel)
@@ -506,6 +524,56 @@ impl GuestToolExecutor {
                     },
                     screenshot: None,
                 }
+            }
+        }
+    }
+
+    async fn run_browser_search_images(
+        &self,
+        step_id: &PlanStepId,
+        query: &str,
+        provider: ImageSearchProvider,
+        url: &ValidatedHttpsUrl,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_browser_search_images";
+        if matches!(self.backend.egress_state(), NetworkEgressState::Disabled) {
+            let err = ToolError::PolicyDenied {
+                reason: "guest network egress is disabled by default policy".to_string(),
+            };
+            return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
+        }
+
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.launch_guest_browser(url, deadline),
+        )
+        .await;
+
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(())) => {
+                // Allow the guest browser window a brief moment to map/render before post-action observation.
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                let summary = format!(
+                    "launched guest browser image search ({}) for '{}' ({})",
+                    provider.as_str(),
+                    query,
+                    url.as_str()
+                );
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    ToolExecutionStatus::Succeeded,
+                    None,
+                    summary,
+                    cancel,
+                )
+                .await
             }
         }
     }

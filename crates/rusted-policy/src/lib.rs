@@ -135,6 +135,10 @@ pub struct PolicyContext {
     pub workspace_copy_back_granted: bool,
     /// Whether high-risk actions require explicit human approval.
     pub require_approval_for_high_risk: bool,
+    /// When `true` and `network_egress_enabled` is `false`, proposals requiring
+    /// `GuestNetworkEgress` pause for explicit human approval instead of immediate denial.
+    #[serde(default)]
+    pub allow_network_egress_via_approval: bool,
     /// Time-to-live (in seconds) for newly issued [`ApprovalRequest`]s.
     #[serde(default = "default_approval_ttl_secs")]
     pub approval_ttl_secs: u64,
@@ -155,6 +159,7 @@ impl Default for PolicyContext {
             network_egress_enabled: false,
             workspace_copy_back_granted: false,
             require_approval_for_high_risk: true,
+            allow_network_egress_via_approval: false,
             approval_ttl_secs: DEFAULT_APPROVAL_TTL_SECS,
         }
     }
@@ -336,6 +341,19 @@ impl PolicyEngine {
                     requires_approval: true,
                 })
             }
+            "guest_browser_search_images" => {
+                require_non_empty_string(proposal, "query")?;
+                capabilities.insert(Capability::GuestGuiInput);
+                capabilities.insert(Capability::GuestGuiObserve);
+                capabilities.insert(Capability::GuestNetworkEgress);
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::High,
+                    idempotent: false,
+                    requires_approval: true,
+                })
+            }
             "workspace_copy_back" => {
                 require_non_empty_string(proposal, "path")?;
                 capabilities.insert(Capability::WorkspaceCopyBack);
@@ -399,11 +417,22 @@ impl PolicyEngine {
         if let Err(PolicyError::CapabilityDenied { reason }) =
             Self::verify_context_capabilities(context, &classification)
         {
-            return PolicyDecision::Denied {
-                reason,
-                category: ErrorCategory::Denied,
-                classification: Some(classification),
-            };
+            let only_awaiting_egress_approval = context.allow_network_egress_via_approval
+                && !context.network_egress_enabled
+                && classification
+                    .capabilities
+                    .contains(&Capability::GuestNetworkEgress)
+                && classification.capabilities.iter().all(|cap| {
+                    *cap == Capability::GuestNetworkEgress
+                        || context.granted_capabilities.contains(cap)
+                });
+            if !only_awaiting_egress_approval {
+                return PolicyDecision::Denied {
+                    reason,
+                    category: ErrorCategory::Denied,
+                    classification: Some(classification),
+                };
+            }
         }
 
         let needs_approval = classification.requires_approval
@@ -952,6 +981,77 @@ mod tests {
             }
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn policy_gates_guest_browser_search_images_behind_explicit_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let prop = proposal(
+            "guest_browser_search_images",
+            vec![("query", json!("honeybees on purple flower"))],
+        );
+        let class = PolicyEngine::classify(&prop)?;
+        assert_eq!(class.risk_tier, RiskTier::High);
+        assert!(class.requires_approval);
+        assert!(class.capabilities.contains(&Capability::GuestNetworkEgress));
+        assert!(class.capabilities.contains(&Capability::GuestGuiInput));
+        assert!(class.capabilities.contains(&Capability::GuestGuiObserve));
+
+        let task_id = TaskId::new("task-browser-policy")?;
+        let step_id = PlanStepId::new("step-browser-policy")?;
+
+        // Default context denies network egress.
+        let default_ctx = PolicyContext::with_standard_guest_capabilities();
+        assert!(matches!(
+            PolicyEngine::evaluate_at(&default_ctx, &task_id, &step_id, &prop, 200, "apr-deny"),
+            PolicyDecision::Denied {
+                category: ErrorCategory::Denied,
+                ..
+            }
+        ));
+
+        // When approval-mediated network egress is allowed, policy pauses for human approval.
+        let mut approval_ctx = PolicyContext::with_standard_guest_capabilities();
+        approval_ctx.allow_network_egress_via_approval = true;
+        let PolicyDecision::RequiresApproval {
+            request,
+            classification,
+        } = PolicyEngine::evaluate_at(&approval_ctx, &task_id, &step_id, &prop, 200, "apr-ask")
+        else {
+            return Err("expected RequiresApproval for guest_browser_search_images".into());
+        };
+        assert!(
+            request
+                .capabilities
+                .contains(&Capability::GuestNetworkEgress)
+        );
+
+        let mut consumed = BTreeSet::new();
+        assert!(
+            PolicyEngine::apply_approval(
+                &request,
+                &task_id,
+                &step_id,
+                classification.clone(),
+                prop.clone(),
+                ApprovalDecision::Rejected,
+                205,
+                &mut consumed,
+            )
+            .is_err()
+        );
+        let authorized = PolicyEngine::apply_approval(
+            &request,
+            &task_id,
+            &step_id,
+            classification,
+            prop,
+            ApprovalDecision::Approved,
+            205,
+            &mut consumed,
+        )?;
+        assert!(authorized.approved_by_human());
         Ok(())
     }
 }

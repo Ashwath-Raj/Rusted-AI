@@ -156,6 +156,19 @@ pub trait GuestRuntimeBackend: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'_, Result<WorkspaceTransferReceipt, VmError>>;
 
+    /// Launches the visible guest browser to a validated HTTPS URL when egress is enabled.
+    fn launch_guest_browser(
+        &self,
+        _url: &crate::schema::ValidatedHttpsUrl,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), VmError>> {
+        Box::pin(async {
+            Err(VmError::PolicyViolation {
+                message: "guest browser launch is not supported by this backend".to_string(),
+            })
+        })
+    }
+
     /// Returns the current guest outbound network egress state.
     fn egress_state(&self) -> NetworkEgressState;
 }

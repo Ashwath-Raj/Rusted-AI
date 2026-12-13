@@ -1018,6 +1018,10 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
     fn egress_state(&self) -> NetworkEgressState {
         self.transport.current_egress_state()
     }
+
+    fn set_egress_state(&self, state: NetworkEgressState) {
+        self.transport.set_egress_state(state);
+    }
 }
 
 fn collect_workspace_files(root: &Path) -> Result<Vec<WorkspaceTransferFile>, VmError> {

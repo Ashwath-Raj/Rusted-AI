@@ -148,4 +148,7 @@ pub trait GuestRuntimeClient: Send + Sync {
 
     /// Returns the guest's current external network egress state.
     fn egress_state(&self) -> NetworkEgressState;
+
+    /// Updates the task-scoped external network egress state (revoked on task termination).
+    fn set_egress_state(&self, _state: NetworkEgressState) {}
 }
