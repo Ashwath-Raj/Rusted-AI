@@ -457,6 +457,105 @@ async fn gemma4_smoke_structured_tool_output() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
+#[ignore = "requires local Gemma 4 Q4_K_M GGUF, BF16 mmproj, and local config.json/tokenizer.json"]
+async fn gemma4_smoke_native_browser_tool_call() -> Result<(), Box<dyn std::error::Error>> {
+    let config = hardware_config()?;
+    let timeout_secs = smoke_timeout_secs()?;
+    let backend = config.backend;
+    let sampling = SamplingProfile {
+        temperature: 0.0,
+        max_tokens: 128,
+        ..config.default_sampling.clone()
+    };
+    let engine = MistralRsEngine::new(config)?;
+    let load_start = Instant::now();
+    engine.load().await?;
+    let load_ms = load_start.elapsed().as_millis();
+
+    let browser_search_tool = ToolDefinition::new(
+        "guest_browser_search_images",
+        "Opens the isolated guest browser to search for images using a validated query and provider (requires internet approval).",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Image search query" },
+                "provider": { "type": "string", "enum": ["duck_duck_go", "google"], "description": "Image search provider" }
+            },
+            "required": ["query"]
+        }),
+    );
+
+    let req = InferenceRequest::new(
+        None,
+        vec![
+            InferenceMessage::text(
+                InferenceRole::System,
+                "You are RUSTED AI, an autonomous desktop operator. When the user asks to find or search for images, use the guest_browser_search_images tool instead of answering from memory.",
+            ),
+            InferenceMessage::text(
+                InferenceRole::User,
+                "Find images of honeybees on violet flowers with red in the background.",
+            ),
+        ],
+        sampling,
+    )
+    .with_tools(vec![browser_search_tool])
+    .with_tool_choice(ToolChoiceMode::Auto)
+    .with_enable_thinking(false)
+    .with_timeout_secs(timeout_secs);
+
+    let resp = engine.infer(req).await?;
+    println!(
+        "[M1:TOOL:RAW] backend={backend:?} load_ms={load_ms} latency_ms={} finish_reason={:?} usage={:?} raw_tool_calls={:?} parsed_proposals={:?} content_bytes={}",
+        resp.latency_ms,
+        resp.finish_reason,
+        resp.usage,
+        resp.raw_tool_calls,
+        resp.tool_proposals,
+        resp.content.len()
+    );
+
+    assert_eq!(resp.finish_reason, rusted_types::FinishReason::ToolCalls);
+    assert!(
+        !resp.raw_tool_calls.is_empty(),
+        "expected at least one native raw tool call from mistral.rs"
+    );
+    let raw_call = &resp.raw_tool_calls[0];
+    assert!(
+        raw_call
+            .id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty()),
+        "expected non-empty native tool call id, got {:?}",
+        raw_call.id
+    );
+    assert_eq!(raw_call.tool_name, "guest_browser_search_images");
+
+    let proposal = resp
+        .tool_proposals
+        .first()
+        .ok_or("expected validated ToolProposal converted from native call")?;
+    assert_eq!(proposal.tool_name, "guest_browser_search_images");
+    let query = proposal
+        .arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or("expected string 'query' argument in ToolProposal")?;
+    assert!(
+        !query.trim().is_empty(),
+        "expected non-empty 'query' argument"
+    );
+    if let Some(provider) = proposal.arguments.get("provider").and_then(|v| v.as_str()) {
+        assert!(
+            matches!(provider, "duck_duck_go" | "duckduckgo" | "google"),
+            "unexpected provider '{provider}'"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn gemma4_smoke_failure_handling_missing_assets() -> Result<(), Box<dyn std::error::Error>> {
     let missing_cfg = InferenceEngineConfig::with_defaults(
         PathBuf::from("/nonexistent/gemma4/model.gguf"),
