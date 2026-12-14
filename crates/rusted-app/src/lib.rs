@@ -82,7 +82,7 @@ pub fn startup(config_path: Option<&Path>) -> anyhow::Result<AppRuntime> {
         default_timeout_secs: config.limits.default_tool_timeout_secs,
         default_sampling: config.inference.sampling.clone(),
         max_num_seqs: 1,
-        gpu_layers: None,
+        gpu_layers: config.inference.gpu_layers,
     };
     let inference = Arc::new(MistralRsEngine::new(engine_config)?);
 

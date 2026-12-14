@@ -181,7 +181,8 @@ impl BackendLoader for GgufMistralLoader {
                 .with_max_model_len(config.context_length as usize)
                 .with_max_num_seqs(config.max_num_seqs)
                 .with_prefix_cache_n(None)
-                .with_tok_model_id(tok_str);
+                .with_tok_model_id(tok_str)
+                .with_logging();
 
             if config.backend == InferenceBackendKind::Cpu {
                 builder = builder.with_force_cpu();

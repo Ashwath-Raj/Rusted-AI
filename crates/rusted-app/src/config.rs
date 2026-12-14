@@ -71,6 +71,8 @@ pub struct InferenceConfig {
     pub max_decoded_image_bytes: u64,
     /// Bounded streaming output channel capacity.
     pub stream_channel_capacity: usize,
+    /// Optional explicit CUDA layer offload count (`None` uses automatic mapping).
+    pub gpu_layers: Option<usize>,
     /// Versioned sampling profile for inference requests.
     pub sampling: SamplingProfile,
 }
@@ -87,6 +89,7 @@ impl Default for InferenceConfig {
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
             max_decoded_image_bytes: DEFAULT_MAX_DECODED_IMAGE_BYTES,
             stream_channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
+            gpu_layers: None,
             sampling: SamplingProfile::default(),
         }
     }
@@ -417,6 +420,11 @@ impl AppConfig {
                 message: "inference.stream_channel_capacity must be at least 1".to_string(),
             });
         }
+        if self.inference.gpu_layers.is_some_and(|n| n > 256) {
+            return Err(DomainError::Invalid {
+                message: "inference.gpu_layers must be <= 256".to_string(),
+            });
+        }
         self.inference.sampling.validate()?;
 
         if self.vm.vm_id.trim().is_empty() {
@@ -662,6 +670,15 @@ temperature = 5.0
 "#;
         assert!(matches!(
             AppConfig::from_toml_str(bad_sampling),
+            Err(DomainError::Invalid { .. })
+        ));
+
+        let bad_gpu_layers = r#"
+[inference]
+gpu_layers = 999
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(bad_gpu_layers),
             Err(DomainError::Invalid { .. })
         ));
     }
