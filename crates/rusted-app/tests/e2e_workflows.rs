@@ -646,10 +646,15 @@ async fn e2e_11_browser_image_search_approval_vision_and_egress_revocation()
     assert_eq!(
         completed.summary.state,
         TaskState::Completed,
-        "terminal_summary={:?} invs={:?}",
+        "terminal_summary={:?} invs={:?} audits={:?}",
         completed.summary.terminal_summary,
         invs.iter()
             .map(|i| format!("{:?}:{}", i.result.status, i.result.summary))
+            .collect::<Vec<_>>(),
+        completed
+            .audit_events
+            .iter()
+            .map(|e| format!("{}:{:?}:{:?}:{}", e.sequence, e.state, e.kind, e.summary))
             .collect::<Vec<_>>()
     );
 
@@ -687,6 +692,14 @@ async fn e2e_11_browser_image_search_approval_vision_and_egress_revocation()
             .any(|t| t.name == "guest_browser_search_images")
     );
     assert!(reqs[1].messages.iter().any(|m| !m.images.is_empty()));
+    assert!(completed.audit_events.iter().any(|e| {
+        e.kind == rusted_types::TaskAuditEventKind::PolicyEvaluated
+            && e.summary.contains("egress enabled")
+    }));
+    assert!(completed.audit_events.iter().any(|e| {
+        e.kind == rusted_types::TaskAuditEventKind::PolicyEvaluated
+            && e.summary.contains("egress revoked")
+    }));
     Ok(())
 }
 

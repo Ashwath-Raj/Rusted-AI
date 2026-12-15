@@ -520,6 +520,14 @@ impl ApplicationRuntime {
                 Arc::new(transport),
                 runtime_dir.join("screendumps"),
             ));
+            if !config.vm.network_egress_enabled
+                && let Err(err) = client.enforce_default_denied_egress()
+            {
+                return Err(fail_stage(
+                    StartupStage::BootingGuest,
+                    format!("failed enforcing default-denied host guest egress firewall: {err}"),
+                ));
+            }
 
             let deadline = tokio::time::Instant::now()
                 + Duration::from_secs(config.vm.startup_timeout_secs.max(30));

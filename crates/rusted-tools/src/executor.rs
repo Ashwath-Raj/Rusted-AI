@@ -87,6 +87,7 @@ pub struct GuestToolExecutor {
     backend: Arc<dyn GuestRuntimeBackend>,
     observation_timeout: Duration,
     observation_max_bytes: usize,
+    browser_settle_delay: Duration,
 }
 
 impl GuestToolExecutor {
@@ -97,6 +98,7 @@ impl GuestToolExecutor {
             backend,
             observation_timeout: Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
             observation_max_bytes: DEFAULT_MAX_SCREENSHOT_BYTES,
+            browser_settle_delay: Duration::from_millis(750),
         }
     }
 
@@ -105,6 +107,14 @@ impl GuestToolExecutor {
     pub fn with_observation_config(mut self, timeout: Duration, max_bytes: usize) -> Self {
         self.observation_timeout = timeout;
         self.observation_max_bytes = max_bytes;
+        self
+    }
+
+    /// Overrides how long `guest_browser_search_images` waits after browser launch before
+    /// capturing the post-action observation screenshot.
+    #[must_use]
+    pub fn with_browser_settle_delay(mut self, delay: Duration) -> Self {
+        self.browser_settle_delay = delay;
         self
     }
 
@@ -557,8 +567,24 @@ impl GuestToolExecutor {
             RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
             RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
             RunControl::Completed(Ok(())) => {
-                // Allow the guest browser window a brief moment to map/render before post-action observation.
-                tokio::time::sleep(Duration::from_millis(750)).await;
+                // Allow the guest browser window time to map and load results before observing.
+                let settle_delay = self.browser_settle_delay;
+                if !settle_delay.is_zero() {
+                    match run_with_deadline_and_cancel(deadline, cancel, async move {
+                        tokio::time::sleep(settle_delay).await;
+                        Ok::<(), VmError>(())
+                    })
+                    .await
+                    {
+                        RunControl::Cancelled => {
+                            return cancelled_outcome(step_id, tool_name, "cancelled");
+                        }
+                        RunControl::TimedOut => {
+                            return timed_out_outcome(step_id, tool_name, deadline);
+                        }
+                        RunControl::Completed(Ok(())) | RunControl::Completed(Err(_)) => {}
+                    }
+                }
                 let summary = format!(
                     "launched guest browser image search ({}) for '{}' ({})",
                     provider.as_str(),

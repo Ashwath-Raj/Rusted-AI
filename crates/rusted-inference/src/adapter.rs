@@ -28,8 +28,8 @@ use crate::error::InferenceError;
 use crate::parser::{ToolCallStreamAccumulator, parse_native_tool_calls};
 use mistralrs::{
     CalledFunction, ChatCompletionResponse, DeviceLayerMapMetadata, DeviceMapMetadata, Function,
-    GgufModelBuilder, Model, MultimodalMessages, RequestBuilder, Response, SamplingParams,
-    TextMessageRole, Tool, ToolCallResponse, ToolCallType, ToolChoice, ToolType, Usage,
+    GgufModelBuilder, Model, RequestBuilder, Response, SamplingParams, TextMessageRole, Tool,
+    ToolCallResponse, ToolCallType, ToolChoice, ToolType, Usage,
 };
 use rusted_types::{
     CONTRACT_SCHEMA_VERSION, FinishReason, ImageFormat, ImageInput, InferenceBackendKind,
@@ -191,6 +191,31 @@ impl BackendLoader for GgufMistralLoader {
                     builder.with_device_mapping(DeviceMapMetadata::from_num_device_layers(vec![
                         DeviceLayerMapMetadata { ordinal: 0, layers },
                     ]));
+            }
+
+            // Bound CUDA activation memory on the 6 GiB RTX 3050.
+            if config.backend == InferenceBackendKind::Cuda {
+                let paged_attn = mistralrs::PagedAttentionConfig::new(
+                    None,
+                    mistralrs::MemoryGoal::Auto,
+                    mistralrs::PagedCacheType::Auto,
+                )
+                .and_then(|paged| {
+                    paged.with_execution_limits(
+                        mistralrs::core::ExecutionMemoryLimits {
+                            max_num_seqs: config.max_num_seqs,
+                            max_num_batched_tokens: 512,
+                            max_prefill_chunk_tokens: 128,
+                        },
+                    )
+                })
+                .map_err(|err| InferenceError::ModelLoadFailed {
+                    message: format!(
+                        "invalid CUDA execution memory limits: {err}"
+                    ),
+                })?;
+
+                builder = builder.with_paged_attn(paged_attn);
             }
 
             let model = builder
@@ -1098,9 +1123,7 @@ fn build_request(
     timeout_secs: u64,
     abort_flag: &AtomicBool,
 ) -> Result<RequestBuilder, InferenceError> {
-    let has_images = request.messages.iter().any(|msg| !msg.images.is_empty());
-    let mut text_builder = RequestBuilder::new();
-    let mut multimodal_messages = MultimodalMessages::new();
+    let mut builder = RequestBuilder::new();
 
     for msg in &request.messages {
         if abort_flag.load(Ordering::Acquire) {
@@ -1120,52 +1143,30 @@ fn build_request(
             InferenceRole::Tool => TextMessageRole::Tool,
         };
 
-        if !has_images {
-            if msg.role == InferenceRole::Tool {
-                let Some(tool_call_id) = msg.tool_call_id.as_deref() else {
-                    return Err(InferenceError::InvalidRequest {
-                        message: "tool-result message must include tool_call_id".to_string(),
-                    });
-                };
-                text_builder = text_builder.add_tool_message(&msg.content, tool_call_id);
-            } else if !msg.tool_calls.is_empty() {
-                let calls = msg
-                    .tool_calls
-                    .iter()
-                    .enumerate()
-                    .map(|(index, call)| ToolCallResponse {
-                        index,
-                        id: call.id.clone(),
-                        tp: ToolCallType::Function,
-                        function: CalledFunction {
-                            name: call.name.clone(),
-                            arguments: call.arguments_json.clone(),
-                        },
-                    })
-                    .collect();
-                text_builder = text_builder.add_message_with_tool_call(role, &msg.content, calls);
-            } else {
-                text_builder = text_builder.add_message(role, &msg.content);
-            }
-        } else if msg.role == InferenceRole::Tool {
-            let call_id = msg.tool_call_id.as_deref().unwrap_or("unknown-tool-call");
-            multimodal_messages = multimodal_messages.add_message(
-                TextMessageRole::User,
-                format!("Tool result for {call_id}: {}", msg.content),
-            );
+        if msg.role == InferenceRole::Tool {
+            let Some(tool_call_id) = msg.tool_call_id.as_deref() else {
+                return Err(InferenceError::InvalidRequest {
+                    message: "tool-result message must include tool_call_id".to_string(),
+                });
+            };
+            builder = builder.add_tool_message(&msg.content, tool_call_id);
         } else if !msg.tool_calls.is_empty() {
-            let calls = serde_json::to_string(&msg.tool_calls).map_err(|err| {
-                InferenceError::InvalidRequest {
-                    message: format!("failed to encode assistant tool calls: {err}"),
-                }
-            })?;
-            multimodal_messages = multimodal_messages.add_message(
-                TextMessageRole::Assistant,
-                format!("{}\nNative tool calls: {calls}", msg.content),
-            );
-        } else if msg.images.is_empty() {
-            multimodal_messages = multimodal_messages.add_message(role, msg.content.clone());
-        } else {
+            let calls = msg
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(index, call)| ToolCallResponse {
+                    index,
+                    id: call.id.clone(),
+                    tp: ToolCallType::Function,
+                    function: CalledFunction {
+                        name: call.name.clone(),
+                        arguments: call.arguments_json.clone(),
+                    },
+                })
+                .collect();
+            builder = builder.add_message_with_tool_call(role, &msg.content, calls);
+        } else if !msg.images.is_empty() {
             let mut decoded_images = Vec::with_capacity(msg.images.len());
             for img in &msg.images {
                 if abort_flag.load(Ordering::Acquire) {
@@ -1180,8 +1181,9 @@ fn build_request(
                 let dynamic_img = decode_image_with_limits(img, image_limits)?;
                 decoded_images.push(dynamic_img);
             }
-            multimodal_messages =
-                multimodal_messages.add_image_message(role, msg.content.clone(), decoded_images);
+            builder = builder.add_image_message(role, &msg.content, decoded_images);
+        } else {
+            builder = builder.add_message(role, &msg.content);
         }
     }
 
@@ -1194,12 +1196,7 @@ fn build_request(
     params.repetition_penalty = Some(sampling.repeat_penalty);
     params.max_len = Some(sampling.max_tokens);
 
-    let mut builder = if has_images {
-        RequestBuilder::from(multimodal_messages)
-    } else {
-        text_builder
-    }
-    .set_sampling(params);
+    builder = builder.set_sampling(params);
 
     // Security invariant: only pass declarative tool schemas and selection policy.
     // Never register callbacks, `with_max_tool_rounds`, `with_tool_dispatch_url`,
@@ -1870,6 +1867,77 @@ mod tests {
         })
         .await?;
         drop(stalled_rx);
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_preserves_native_tool_calls_and_results_alongside_images()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut png_bytes = Vec::new();
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([220, 20, 20, 255]),
+        ));
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+        let img_input = ImageInput::new(ImageFormat::Png, png_bytes, 1024 * 1024)?;
+
+        let req = InferenceRequest::new(
+            None,
+            vec![
+                InferenceMessage::text(InferenceRole::User, "Find honeybee images"),
+                InferenceMessage::assistant_tool_calls(
+                    "",
+                    vec![rusted_types::InferenceToolCall {
+                        id: "call-123".to_string(),
+                        name: "guest_browser_search_images".to_string(),
+                        arguments_json: r#"{"query":"honeybee"}"#.to_string(),
+                    }],
+                ),
+                InferenceMessage::tool_result("call-123", r#"{"status":"succeeded"}"#),
+                InferenceMessage::with_images(
+                    InferenceRole::User,
+                    "Inspect this guest screenshot",
+                    vec![img_input],
+                ),
+            ],
+            SamplingProfile::default(),
+        );
+        let mut builder = build_request(
+            &req,
+            ImageDecodeLimits {
+                max_width: 256,
+                max_height: 256,
+                max_decoded_bytes: 1024 * 1024,
+            },
+            TokioInstant::now() + Duration::from_secs(30),
+            30,
+            &AtomicBool::new(false),
+        )?;
+        use mistralrs::RequestLike;
+        let mistralrs::RequestMessage::MultimodalChat {
+            messages, images, ..
+        } = builder.take_messages()
+        else {
+            return Err("expected MultimodalChat RequestMessage when image is attached".into());
+        };
+        assert_eq!(images.len(), 1);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[1].get("role").and_then(|v| v.as_ref().left()),
+            Some(&"assistant".to_string())
+        );
+        assert!(messages[1].contains_key("tool_calls"));
+        assert_eq!(
+            messages[2].get("role").and_then(|v| v.as_ref().left()),
+            Some(&"tool".to_string())
+        );
+        assert_eq!(
+            messages[2]
+                .get("tool_call_id")
+                .and_then(|v| v.as_ref().left()),
+            Some(&"call-123".to_string())
+        );
         Ok(())
     }
 }

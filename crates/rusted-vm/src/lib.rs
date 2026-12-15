@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod error;
+pub mod firewall;
 pub mod guest;
 mod qmp;
 pub mod ssh_transport;
@@ -19,6 +20,9 @@ pub use config::{
     verify_no_tcp_qmp_in_argv,
 };
 pub use error::{VmError, VmLifecycleState};
+pub use firewall::{
+    DEFAULT_HOST_EGRESS_HELPER, HostEgressCommand, HostEgressFirewall, NftablesHostFirewall,
+};
 pub use guest::{
     GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction, MouseButton,
     NetworkEgressState, VmFuture,

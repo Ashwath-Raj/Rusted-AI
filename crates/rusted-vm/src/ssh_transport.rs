@@ -7,6 +7,7 @@
 
 use crate::config::validate_safe_path;
 use crate::error::VmError;
+use crate::firewall::{HostEgressFirewall, NftablesHostFirewall};
 use crate::guest::{
     GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction, NetworkEgressState,
     VmFuture,
@@ -785,21 +786,49 @@ pub struct QemuGuestRuntimeClient {
     supervisor: Arc<Mutex<VmSupervisor>>,
     transport: Arc<SshGuestTransport>,
     screenshot_scratch_dir: PathBuf,
+    host_firewall: Option<Arc<dyn HostEgressFirewall>>,
 }
 
 impl QemuGuestRuntimeClient {
-    /// Constructs a [`QemuGuestRuntimeClient`].
+    /// Constructs a [`QemuGuestRuntimeClient`] backed by the host-side `nftables` egress firewall.
     #[must_use]
     pub fn new(
         supervisor: Arc<Mutex<VmSupervisor>>,
         transport: Arc<SshGuestTransport>,
         screenshot_scratch_dir: PathBuf,
     ) -> Self {
+        Self::with_host_firewall(
+            supervisor,
+            transport,
+            screenshot_scratch_dir,
+            Some(Arc::new(NftablesHostFirewall::default())),
+        )
+    }
+
+    /// Constructs a [`QemuGuestRuntimeClient`] with an explicit host firewall implementation.
+    #[must_use]
+    pub fn with_host_firewall(
+        supervisor: Arc<Mutex<VmSupervisor>>,
+        transport: Arc<SshGuestTransport>,
+        screenshot_scratch_dir: PathBuf,
+        host_firewall: Option<Arc<dyn HostEgressFirewall>>,
+    ) -> Self {
         Self {
             supervisor,
             transport,
             screenshot_scratch_dir,
+            host_firewall,
         }
+    }
+
+    /// Ensures the host-side firewall starts in default-denied mode when attached.
+    pub fn enforce_default_denied_egress(&self) -> Result<(), VmError> {
+        if let Some(fw) = &self.host_firewall {
+            fw.enforce_default_denied()?;
+        }
+        self.transport
+            .set_egress_state(NetworkEgressState::Disabled);
+        Ok(())
     }
 
     /// Returns a reference to the underlying [`SshGuestTransport`].
@@ -1020,7 +1049,33 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
     }
 
     fn set_egress_state(&self, state: NetworkEgressState) {
-        self.transport.set_egress_state(state);
+        let _ = self.try_set_egress_state(state);
+    }
+
+    fn try_set_egress_state(&self, state: NetworkEgressState) -> Result<(), VmError> {
+        match state {
+            NetworkEgressState::Disabled => {
+                self.transport
+                    .set_egress_state(NetworkEgressState::Disabled);
+                if let Some(fw) = &self.host_firewall {
+                    fw.revoke_egress("task_scope_revoked")?;
+                }
+                Ok(())
+            }
+            NetworkEgressState::Enabled { ref profile_id } => {
+                if let Some(fw) = &self.host_firewall {
+                    fw.enable_task_egress(profile_id)?;
+                }
+                self.transport.set_egress_state(state);
+                Ok(())
+            }
+        }
+    }
+
+    fn is_host_firewall_enforced(&self) -> bool {
+        self.host_firewall
+            .as_ref()
+            .is_some_and(|fw| fw.is_host_enforced())
     }
 }
 
@@ -1331,6 +1386,147 @@ mod tests {
             sha256_hex: sha256_hex(b"bad"),
         }];
         assert!(write_workspace_files(&dst, &traversal).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    struct StubHostFirewall {
+        fail_allow: bool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HostEgressFirewall for StubHostFirewall {
+        fn enforce_default_denied(&self) -> Result<(), VmError> {
+            if let Ok(mut g) = self.calls.lock() {
+                g.push("deny-default".to_string());
+            }
+            Ok(())
+        }
+
+        fn enable_task_egress(&self, task_id: &str) -> Result<(), VmError> {
+            if let Ok(mut g) = self.calls.lock() {
+                g.push(format!("allow:{task_id}"));
+            }
+            if self.fail_allow {
+                return Err(VmError::PolicyViolation {
+                    message: "host firewall allow rejected".to_string(),
+                });
+            }
+            Ok(())
+        }
+
+        fn revoke_egress(&self, reason: &str) -> Result<(), VmError> {
+            if let Ok(mut g) = self.calls.lock() {
+                g.push(format!("revoke:{reason}"));
+            }
+            Ok(())
+        }
+
+        fn probe_status(&self) -> Result<String, VmError> {
+            Ok("deny".to_string())
+        }
+    }
+
+    #[test]
+    fn qemu_guest_client_fails_closed_when_host_firewall_denies_or_revokes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = std::env::temp_dir().join("rusted_vm_fw_fail_closed");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp)?;
+        let key_path = temp.join("id_ed25519");
+        let known_hosts = temp.join("known_hosts");
+        std::fs::write(&key_path, "dummy-key")?;
+        std::fs::write(
+            &known_hosts,
+            "169.254.42.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        let transport = Arc::new(SshGuestTransport::new(SshManagementConfig {
+            ssh_binary: PathBuf::from("/usr/bin/ssh"),
+            management_host: "169.254.42.2".to_string(),
+            management_port: 22,
+            guest_user: "rusted".to_string(),
+            private_key_path: key_path,
+            known_hosts_path: known_hosts,
+            guest_agent_command: "/usr/local/bin/rusted-guest-agent".to_string(),
+            connect_timeout_secs: 5,
+        })?);
+        let sup = Arc::new(tokio::sync::Mutex::new(VmSupervisor::new(
+            crate::config::VmConfig {
+                vm_id: "fw-test-vm".to_string(),
+                qemu_binary: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+                enable_kvm: true,
+                machine_type: "q35".to_string(),
+                cpu_model: "host".to_string(),
+                resources: crate::config::VmResourceLimits::default(),
+                disk: crate::config::VmDiskConfig {
+                    base_image: PathBuf::from("/var/lib/rusted/ubuntu-base.qcow2"),
+                    overlay_image: temp.join("overlay.qcow2"),
+                    interface: crate::config::DiskInterface::VirtioBlk,
+                    snapshot_mode: false,
+                },
+                qmp: crate::config::QmpSocketConfig::new(temp.join("qmp.sock")),
+                network: crate::config::VmNetworkConfig::default(),
+                runtime_dir: temp.clone(),
+                display: crate::config::VmDisplayConfig::None,
+                timeouts: crate::config::VmTimeouts::default(),
+            },
+        )?));
+
+        // 1. Failing host firewall keeps transport egress Disabled (fail closed).
+        let failing_fw = Arc::new(StubHostFirewall {
+            fail_allow: true,
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let client_fail = QemuGuestRuntimeClient::with_host_firewall(
+            Arc::clone(&sup),
+            Arc::clone(&transport),
+            temp.join("shots"),
+            Some(failing_fw),
+        );
+        assert!(client_fail.is_host_firewall_enforced());
+        assert!(
+            client_fail
+                .try_set_egress_state(NetworkEgressState::Enabled {
+                    profile_id: "task-1".to_string()
+                })
+                .is_err()
+        );
+        assert_eq!(client_fail.egress_state(), NetworkEgressState::Disabled);
+
+        // 2. Working host firewall transitions deny -> allow -> revoke cleanly.
+        let ok_fw = Arc::new(StubHostFirewall {
+            fail_allow: false,
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let client_ok = QemuGuestRuntimeClient::with_host_firewall(
+            sup,
+            transport,
+            temp.join("shots"),
+            Some(Arc::clone(&ok_fw) as Arc<dyn HostEgressFirewall>),
+        );
+        client_ok.enforce_default_denied_egress()?;
+        client_ok.try_set_egress_state(NetworkEgressState::Enabled {
+            profile_id: "task-2".to_string(),
+        })?;
+        assert!(matches!(
+            client_ok.egress_state(),
+            NetworkEgressState::Enabled { .. }
+        ));
+        client_ok.try_set_egress_state(NetworkEgressState::Disabled)?;
+        assert_eq!(client_ok.egress_state(), NetworkEgressState::Disabled);
+
+        let calls = ok_fw.calls.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(
+            *calls,
+            vec!["deny-default", "allow:task-2", "revoke:task_scope_revoked"]
+        );
 
         let _ = std::fs::remove_dir_all(&temp);
         Ok(())

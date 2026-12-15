@@ -151,4 +151,16 @@ pub trait GuestRuntimeClient: Send + Sync {
 
     /// Updates the task-scoped external network egress state (revoked on task termination).
     fn set_egress_state(&self, _state: NetworkEgressState) {}
+
+    /// Fallibly updates both the host-side network egress firewall (when attached) and
+    /// the guest transport egress state, failing closed if host enforcement fails.
+    fn try_set_egress_state(&self, state: NetworkEgressState) -> Result<(), VmError> {
+        self.set_egress_state(state);
+        Ok(())
+    }
+
+    /// Returns `true` when this runtime client enforces egress at the host firewall layer.
+    fn is_host_firewall_enforced(&self) -> bool {
+        false
+    }
 }
