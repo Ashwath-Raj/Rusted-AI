@@ -1,0 +1,69 @@
+#!/bin/sh
+# Narrow root helper for RUSTED AI host-side guest egress control.
+# Installed at /usr/local/sbin/rusted-ai-egress-ctl (0755 root:root).
+#
+# Preserves host Wi-Fi (wlp3s0), Tailscale (tailscale0), and host<->guest
+# management SSH (169.254.42.1 <-> 169.254.42.2 on rustedtap0), while
+# toggling forwarding/NAT ONLY for guest 169.254.42.2 on rustedtap0 -> wlp3s0.
+set -eu
+
+TAP_IF="${RUSTED_TAP_IF:-rustedtap0}"
+GUEST_IP="${RUSTED_GUEST_IP:-169.254.42.2}"
+WAN_IF="${RUSTED_WAN_IF:-wlp3s0}"
+NFT_TABLE="rusted_ai_egress"
+
+ensure_table() {
+    nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || nft add table inet "$NFT_TABLE"
+    nft list chain inet "$NFT_TABLE" forward >/dev/null 2>&1 || \
+        nft "add chain inet $NFT_TABLE forward { type filter hook forward priority filter - 10 ; policy accept ; }"
+    nft list chain inet "$NFT_TABLE" postrouting >/dev/null 2>&1 || \
+        nft "add chain inet $NFT_TABLE postrouting { type nat hook postrouting priority srcnat ; policy accept ; }"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    deny)
+        ensure_table
+        nft flush chain inet "$NFT_TABLE" forward
+        nft flush chain inet "$NFT_TABLE" postrouting
+        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" drop
+        nft add rule inet "$NFT_TABLE" forward oifname "\"$TAP_IF\"" drop
+        echo "deny"
+        ;;
+    allow)
+        ip link show "$TAP_IF" >/dev/null 2>&1 || {
+            echo "interface $TAP_IF does not exist" >&2
+            exit 2
+        }
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null
+        sysctl -w "net.ipv4.conf.$TAP_IF.forwarding=1" >/dev/null
+        sysctl -w "net.ipv4.conf.$WAN_IF.forwarding=1" >/dev/null
+        ensure_table
+        nft flush chain inet "$NFT_TABLE" forward
+        nft flush chain inet "$NFT_TABLE" postrouting
+        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" ip saddr "$GUEST_IP" oifname "\"$WAN_IF\"" accept
+        nft add rule inet "$NFT_TABLE" forward iifname "\"$WAN_IF\"" oifname "\"$TAP_IF\"" ip daddr "$GUEST_IP" ct state established,related accept
+        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" drop
+        nft add rule inet "$NFT_TABLE" forward oifname "\"$TAP_IF\"" drop
+        nft add rule inet "$NFT_TABLE" postrouting oifname "\"$WAN_IF\"" ip saddr "$GUEST_IP" masquerade
+        echo "allow"
+        ;;
+    status)
+        if ! ip link show "$TAP_IF" >/dev/null 2>&1; then
+            echo "missing_tap:$TAP_IF"
+            exit 3
+        fi
+        if nft list chain inet "$NFT_TABLE" forward 2>/dev/null | grep -q "oifname \"$WAN_IF\" accept"; then
+            echo "allow"
+        elif nft list chain inet "$NFT_TABLE" forward 2>/dev/null | grep -q "iifname \"$TAP_IF\" drop"; then
+            echo "deny"
+        else
+            echo "uninitialized"
+            exit 4
+        fi
+        ;;
+    *)
+        echo "usage: $0 {deny|allow|status}" >&2
+        exit 64
+        ;;
+esac
