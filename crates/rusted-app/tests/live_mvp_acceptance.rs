@@ -152,7 +152,7 @@ async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
     let db_path = test_root.join("rusted-ai.sqlite3");
     let art_dir = test_root.join("artifacts");
     let isolated_toml = format!(
-        "{base_toml}\n\n[storage]\ndatabase_path = {:?}\nartifact_dir = {:?}\n",
+        "{base_toml}\n\n[limits]\ndefault_tool_timeout_secs = 120\n\n[storage]\ndatabase_path = {:?}\nartifact_dir = {:?}\n",
         db_path.to_string_lossy(),
         art_dir.to_string_lossy()
     );
@@ -162,15 +162,74 @@ async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
     let runtime = ApplicationRuntime::start(Some(&config_path)).await?;
     let outcome = run_live_scenarios(&runtime).await;
     let shutdown_res = runtime.shutdown().await;
+    let (learn_task_id, skill_id) = match outcome {
+        Ok(ids) => {
+            shutdown_res?;
+            ids
+        }
+        Err(err) => {
+            let _ = shutdown_res;
+            let _ = std::fs::remove_dir_all(&test_root);
+            return Err(err);
+        }
+    };
+
+    // Scenario 5 — Restart persistence verification (SQLite + agent-memory + egress + Brave).
+    let runtime2 = ApplicationRuntime::start(Some(&config_path)).await?;
+    let restart_res = verify_restart_persistence(&runtime2, &learn_task_id, &skill_id).await;
+    let shutdown2_res = runtime2.shutdown().await;
     let _ = std::fs::remove_dir_all(&test_root);
-    outcome?;
-    shutdown_res?;
+    restart_res?;
+    shutdown2_res?;
+    Ok(())
+}
+
+async fn verify_restart_persistence(
+    runtime: &ApplicationRuntime,
+    learn_task_id: &rusted_types::TaskId,
+    skill_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let service = runtime.service();
+    let guest_client = runtime.guest_client();
+
+    let persisted_detail = service.get_task_detail(learn_task_id).await?;
+    assert_eq!(persisted_detail.summary.state, TaskState::Completed);
+    assert!(
+        !persisted_detail.subtasks.is_empty(),
+        "expected subtasks to survive restart"
+    );
+    assert!(
+        !persisted_detail.audit_events.is_empty(),
+        "expected audit events to survive restart"
+    );
+
+    let snap = service.get_learning_snapshot().await?;
+    assert!(
+        snap.reusable_skills.iter().any(|s| s.skill_id == skill_id),
+        "expected promoted skill '{skill_id}' to survive restart"
+    );
+    assert!(
+        !snap.temporary_lessons.is_empty(),
+        "expected temporary lessons to survive restart"
+    );
+    let brave_ver = guest_client
+        .probe_brave_version(Duration::from_secs(10))
+        .await?;
+    assert!(brave_ver.to_ascii_lowercase().contains("brave"));
+    assert_guest_outbound_allowed(guest_client.as_ref(), "post_restart").await?;
+    println!(
+        "[LIVE_MVP:RESTART_PERSISTENCE] task_id={} subtasks={} skills={} lessons={} brave={brave_ver}",
+        learn_task_id,
+        persisted_detail.subtasks.len(),
+        snap.reusable_skills.len(),
+        snap.temporary_lessons.len()
+    );
     Ok(())
 }
 
 async fn run_live_scenarios(
     runtime: &ApplicationRuntime,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(rusted_types::TaskId, String), Box<dyn std::error::Error>> {
     assert!(
         runtime.config().vm.network_egress_enabled,
         "prototype MVP acceptance expects vm.network_egress_enabled = true"
@@ -282,6 +341,56 @@ async fn run_live_scenarios(
     assert!(
         !learning_snap.reusable_skills.is_empty(),
         "expected Scenario A to promote at least one verified Brave skill into reusable_skills"
+    );
+    let promoted_skill_id = learning_snap.reusable_skills[0].skill_id.clone();
+
+    // Scenario 2 — Reuse learned Brave knowledge on a genuinely different task (Cargo --workspace docs).
+    let reuse_started = Instant::now();
+    let reuse_summary = service
+        .submit_task(SubmitTaskRequest {
+            objective: "Use Brave to open https://doc.rust-lang.org/cargo/commands/cargo-test.html with guest_browser_open, inspect the resulting screenshot, and explain what --workspace does when running tests along with the official https:// URL.".to_string(),
+            workspace_grant_id: None,
+            workspace_mode: None,
+        })
+        .await?;
+    let reuse_detail = wait_for_task_completion(
+        service.as_ref(),
+        &reuse_summary.task_id,
+        "SCENARIO_2_REUSE",
+        360,
+    )
+    .await?;
+    assert!(
+        reuse_detail
+            .audit_events
+            .iter()
+            .any(|e| e.summary.contains("relevant Brave skills:")),
+        "expected Scenario 2 to retrieve and record relevant Brave skills before planning"
+    );
+    let reuse_text = reuse_detail
+        .summary
+        .terminal_summary
+        .as_deref()
+        .unwrap_or("");
+    let opened_cargo_docs = reuse_detail.gui_actions.iter().any(|g| {
+        g.succeeded
+            && g.target_summary
+                .contains("doc.rust-lang.org/cargo/commands/cargo-test.html")
+    });
+    assert!(
+        reuse_text.contains("https://") || opened_cargo_docs,
+        "expected Scenario 2 grounded response or GUI audit to cite/open official https://doc.rust-lang.org/cargo/commands/cargo-test.html, got: {reuse_text:?}"
+    );
+    assert!(
+        reuse_text.contains("workspace"),
+        "expected Scenario 2 response to explain --workspace, got: {reuse_text:?}"
+    );
+    println!(
+        "[LIVE_MVP:SCENARIO_2_REUSE] task_id={} elapsed_ms={} artifacts={} gui_actions={}",
+        reuse_summary.task_id,
+        reuse_started.elapsed().as_millis(),
+        reuse_detail.artifacts.len(),
+        reuse_detail.gui_actions.len()
     );
 
     // Scenario B — Visual Honeybee Image Search in Brave Browser.
@@ -433,5 +542,87 @@ async fn run_live_scenarios(
         latest_bytes.bytes.len()
     );
 
+    Ok((learn_summary.task_id, promoted_skill_id))
+}
+
+#[tokio::test]
+#[ignore = "runs a 105-frame (~9m) live 5s QMP screenshot soak test against the isolated QEMU guest"]
+async fn live_mvp_105_frame_screenshot_soak() -> Result<(), Box<dyn std::error::Error>> {
+    let config_env = std::env::var("RUSTED_AI_CONFIG")
+        .map_err(|_| "set RUSTED_AI_CONFIG=state/vm-runtime/e2b-demo.toml")?;
+    let base_toml = std::fs::read_to_string(&config_env)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let test_root = PathBuf::from(format!("/tmp/rusted-live-soak-{ts}"));
+    let _ = std::fs::remove_dir_all(&test_root);
+    std::fs::create_dir_all(&test_root)?;
+    let isolated_toml = format!(
+        "{base_toml}\n\n[storage]\ndatabase_path = {:?}\nartifact_dir = {:?}\n",
+        test_root.join("rusted-soak.sqlite3").to_string_lossy(),
+        test_root.join("artifacts").to_string_lossy()
+    );
+    let config_path = test_root.join("runtime.toml");
+    std::fs::write(&config_path, isolated_toml)?;
+
+    let runtime = ApplicationRuntime::start(Some(&config_path)).await?;
+    let service = runtime.service();
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let started = Instant::now();
+    while seen_ids.len() < 105 && started.elapsed() < Duration::from_secs(660) {
+        let frames = service.list_vm_screenshots().await?;
+        for f in &frames {
+            seen_ids.insert(f.screenshot_id.clone());
+        }
+        assert!(
+            frames.len() <= 100,
+            "100-frame ring exceeded: {}",
+            frames.len()
+        );
+        if seen_ids.len() % 15 == 0 && !seen_ids.is_empty() {
+            println!(
+                "[LIVE_MVP:SOAK] unique_captures={} ring_len={} elapsed_s={}",
+                seen_ids.len(),
+                frames.len(),
+                started.elapsed().as_secs()
+            );
+        }
+        if seen_ids.len() >= 105 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    let final_frames = service.list_vm_screenshots().await?;
+    assert!(
+        seen_ids.len() >= 105,
+        "expected >=105 unique scheduled QMP captures, got {}",
+        seen_ids.len()
+    );
+    assert_eq!(
+        final_frames.len(),
+        100,
+        "expected ring buffer to retain latest 100 frames and evict oldest"
+    );
+    assert!(
+        !final_frames.iter().any(|f| f.screenshot_id == "shot-1"),
+        "expected oldest frame shot-1 to be evicted after 105 captures"
+    );
+
+    service.clear_vm_screenshots().await?;
+    assert!(service.list_vm_screenshots().await?.is_empty());
+    let manual = service.capture_vm_screenshot().await?;
+    assert!(manual.byte_len > 1_000);
+    println!(
+        "[LIVE_MVP:SOAK_DONE] unique_captures={} ring_after_clear=1 manual_bytes={}",
+        seen_ids.len(),
+        manual.byte_len
+    );
+
+    let shutdown_res = runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&test_root);
+    shutdown_res?;
     Ok(())
 }

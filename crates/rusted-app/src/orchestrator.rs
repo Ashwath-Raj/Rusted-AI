@@ -752,31 +752,30 @@ impl ComposedToolDispatcher {
                 .map(str::to_string)
         };
         let get_any = |keys: &[&str]| keys.iter().find_map(|k| get_str(k));
-        let (
-            Some(title),
-            Some(cat_str),
-            Some(observation),
-            Some(attempt),
-            Some(result),
-            Some(reusable_lesson),
-        ) = (
-            get_any(&["title", "name"]),
+        let (Some(cat_str), Some(observation), Some(attempt), Some(result), Some(reusable_lesson)) = (
             get_any(&["category", "skill_category"]),
             get_any(&["observation", "observed", "description"]),
             get_any(&["attempt", "action"]),
             get_any(&["result", "outcome", "summary"]),
             get_any(&["reusable_lesson", "lesson", "takeaway"]),
-        )
-        else {
+        ) else {
             return Ok(ToolExecutionResult {
                 step_id: step_id.clone(),
                 tool_name: "memory_record_lesson".to_string(),
                 status: ToolExecutionStatus::Failed,
                 error_category: Some(ErrorCategory::Invalid),
-                summary: "memory_record_lesson requires non-empty title, category, observation, attempt, result, and reusable_lesson".to_string(),
+                summary: "memory_record_lesson requires non-empty category, observation, attempt, result, and reusable_lesson".to_string(),
                 observed_state: None,
             });
         };
+        let title = get_any(&["title", "name"]).unwrap_or_else(|| {
+            reusable_lesson
+                .chars()
+                .take(48)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        });
         let normalized_cat = cat_str.to_ascii_lowercase().replace(['-', ' '], "_");
         let category = match serde_json::from_value::<SkillCategory>(serde_json::Value::String(
             normalized_cat.clone(),
@@ -4980,8 +4979,7 @@ fn compact_messages_for_2048_context(messages: &mut Vec<InferenceMessage>) {
                 }
                 for word in trimmed.split_whitespace() {
                     if word.starts_with("https://") && link_notes.len() < 3 {
-                        let clean = word
-                            .trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';'));
+                        let clean = word.trim_end_matches([')', ']', ',', '.', ';']);
                         if !link_notes.iter().any(|l| l == clean) {
                             link_notes.push(clean.to_string());
                         }
