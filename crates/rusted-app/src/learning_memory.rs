@@ -203,6 +203,26 @@ impl AgentLearningManager {
             )
             .map_err(|err| format!("failed writing interface-map.md: {err}"))?;
         }
+        for (stem, heading) in [
+            ("navigation", "Brave Navigation"),
+            ("tabs-and-windows", "Tabs and Windows"),
+            ("search", "Search"),
+            ("search-and-images", "Image Search"),
+            ("scrolling", "Scrolling"),
+            ("permissions-and-security", "Browser Permissions"),
+            ("error-recovery", "Error Recovery"),
+            ("download-safety", "Download Safety"),
+            ("visual-interaction", "Visual Interaction"),
+        ] {
+            let cat_file = brave_dir.join(format!("{stem}.md"));
+            if !cat_file.exists() {
+                fs::write(
+                    &cat_file,
+                    format!("# Brave Browser — {heading}\n\nNo promoted skills recorded yet.\n"),
+                )
+                .map_err(|err| format!("failed writing {stem}.md: {err}"))?;
+            }
+        }
         Ok(())
     }
 
@@ -330,6 +350,17 @@ impl AgentLearningManager {
         };
         fs::write(&abs_path, combined)
             .map_err(|err| format!("failed writing temporary-lessons.md: {err}"))?;
+
+        let obs_path = resolve_confined_memory_path(
+            &self.root_dir,
+            &format!("scratch/{session_seg}/current-observations.md"),
+        )?;
+        let obs_content = format!(
+            "# Current Session Observations (`{session_seg}`)\n\n- Latest lesson `{}`: {}\n",
+            lesson.lesson_id,
+            redact_secrets(&lesson.observation)
+        );
+        let _ = fs::write(&obs_path, obs_content);
 
         self.repo
             .upsert_lesson(&lesson)
@@ -593,14 +624,119 @@ impl AgentLearningManager {
     /// Loads validated reusable Brave skills for injection into future task prompts
     /// (bounded to `MAX_PROMPT_CONTEXT_CHARS` so 2048-token inference stays comfortable).
     pub async fn load_reusable_prompt_context(&self) -> String {
+        self.load_relevant_prompt_context("").await.0
+    }
+
+    /// Retrieves the top-K most relevant validated skills for a given objective/subtask query.
+    pub async fn retrieve_relevant_skills(
+        &self,
+        query: &str,
+        max_skills: usize,
+    ) -> Vec<(ReusableSkill, f32)> {
         let Ok(skills) = self.repo.list_skills().await else {
-            return String::new();
+            return Vec::new();
         };
         if skills.is_empty() {
-            return String::new();
+            return Vec::new();
         }
-        let mut out = String::from("Validated Brave Browser skills from prior tasks:\n");
-        for skill in skills.iter().take(8) {
+        let detected_ver = self.detected_browser_version.read().await.clone();
+        let lower_q = query.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower_q
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| {
+                t.len() >= 3
+                    && !matches!(
+                        *t,
+                        "the" | "and" | "for" | "with" | "use" | "from" | "that" | "this"
+                    )
+            })
+            .collect();
+
+        let mut scored: Vec<(ReusableSkill, f32)> = skills
+            .into_iter()
+            .map(|skill| {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    skill.title,
+                    skill.lesson,
+                    skill.category.label(),
+                    skill.category.file_stem()
+                )
+                .to_ascii_lowercase();
+                let mut overlap = 0.0_f32;
+                for tok in &tokens {
+                    if haystack.contains(tok) {
+                        overlap += 1.0;
+                    }
+                }
+                let cat_boost = match skill.category {
+                    SkillCategory::ImageSearch
+                        if lower_q.contains("image")
+                            || lower_q.contains("photo")
+                            || lower_q.contains("picture") =>
+                    {
+                        1.5
+                    }
+                    SkillCategory::Search
+                        if lower_q.contains("search")
+                            || lower_q.contains("find")
+                            || lower_q.contains("docs") =>
+                    {
+                        1.2
+                    }
+                    SkillCategory::Navigation
+                        if lower_q.contains("brave")
+                            || lower_q.contains("open")
+                            || lower_q.contains("url")
+                            || lower_q.contains("page") =>
+                    {
+                        1.0
+                    }
+                    SkillCategory::Scrolling if lower_q.contains("scroll") => 1.2,
+                    SkillCategory::TabsAndWindows if lower_q.contains("tab") => 1.2,
+                    SkillCategory::ErrorRecovery
+                        if lower_q.contains("recover")
+                            || lower_q.contains("error")
+                            || lower_q.contains("retry") =>
+                    {
+                        1.2
+                    }
+                    _ => 0.0,
+                };
+                let version_adj = match (&detected_ver, &skill.browser_version) {
+                    (Some(cur), Some(recorded)) if cur == recorded => 0.15,
+                    (Some(_), Some(_)) => -0.05,
+                    _ => 0.0,
+                };
+                let score = (overlap + cat_boost) * skill.confidence.max(0.1)
+                    + skill.confidence * 0.5
+                    + version_adj;
+                (skill, score)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.0.last_verified_epoch_secs
+                        .cmp(&a.0.last_verified_epoch_secs)
+                })
+        });
+        scored.truncate(max_skills.max(1));
+        scored
+    }
+
+    /// Retrieves relevant skills for `objective` within `MAX_PROMPT_CONTEXT_CHARS` and returns
+    /// `(formatted_prompt_context, loaded_skill_ids)`.
+    pub async fn load_relevant_prompt_context(&self, objective: &str) -> (String, Vec<String>) {
+        let ranked = self.retrieve_relevant_skills(objective, 5).await;
+        if ranked.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let mut out = String::from("Relevant validated Brave Browser skills:\n");
+        let mut loaded_ids = Vec::new();
+        for (skill, _score) in ranked {
             let line = format!(
                 "- [{}] {} (v{}, conf {:.2}): {}\n",
                 skill.category.label(),
@@ -613,8 +749,48 @@ impl AgentLearningManager {
                 break;
             }
             out.push_str(&line);
+            loaded_ids.push(skill.skill_id);
         }
-        out
+        if loaded_ids.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        (out, loaded_ids)
+    }
+
+    /// Applies post-task success/failure feedback to skills that were loaded for the task.
+    pub async fn record_skill_outcome(
+        &self,
+        task_id: &TaskId,
+        skill_ids: &[String],
+        succeeded: bool,
+    ) -> Result<(), String> {
+        let now = now_epoch_secs();
+        for skill_id in skill_ids {
+            let Some(mut skill) = self
+                .repo
+                .get_skill(skill_id)
+                .await
+                .map_err(|err| err.to_string())?
+            else {
+                continue;
+            };
+            if succeeded {
+                skill.confidence = (skill.confidence + 0.02).min(0.99);
+                skill.last_verified_epoch_secs = now;
+                if !skill.related_task_ids.contains(task_id) {
+                    skill.related_task_ids.push(task_id.clone());
+                }
+            } else {
+                skill.confidence = (skill.confidence - 0.05).max(0.20);
+            }
+            let cat = skill.category;
+            self.repo
+                .upsert_skill(&skill)
+                .await
+                .map_err(|err| err.to_string())?;
+            self.rewrite_category_markdown(cat).await?;
+        }
+        Ok(())
     }
 
     async fn rewrite_category_markdown(&self, category: SkillCategory) -> Result<(), String> {
@@ -800,6 +976,26 @@ mod tests {
         let rolled = mgr.rollback_skill(&skill_v2.skill_id, Some(1)).await?;
         assert_eq!(rolled.version, 3);
         assert_eq!(rolled.lesson, "Press Ctrl+L before typing URLs");
+
+        // Relevance retrieval & post-use feedback.
+        let (relevant_ctx, loaded_ids) = mgr
+            .load_relevant_prompt_context("Open Brave and focus the address bar")
+            .await;
+        assert!(relevant_ctx.contains("Focus Address Bar"));
+        assert_eq!(loaded_ids, vec![skill_v2.skill_id.clone()]);
+
+        let tid = TaskId::new("task-feedback-1")?;
+        mgr.record_skill_outcome(&tid, &loaded_ids, true).await?;
+        let updated = mgr
+            .snapshot()
+            .await?
+            .reusable_skills
+            .into_iter()
+            .find(|s| s.skill_id == skill_v2.skill_id)
+            .ok_or("missing updated skill")?;
+        assert!(updated.confidence >= 0.90);
+        assert!(updated.related_task_ids.contains(&tid));
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
