@@ -859,16 +859,21 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     if (!snap) return;
 
     const ov = snap.overview || {};
+    const activeLoaded = ((state.activeDetail && state.activeDetail.audit_events) || [])
+      .map((e) => String(e.summary || ""))
+      .filter((s) => s.includes("relevant Brave skills:"))
+      .slice(-1)[0] || "none";
     if (overviewEl) {
       overviewEl.innerHTML = `
         <div class="cr-tcard-head"><span>Brave Browser Learning Overview</span><span class="cr-badge cr-badge-ok">Visual Only</span></div>
-        <div class="cr-kv"><span>Browser Profile</span><strong>${esc(ov.brave_profile || "rusted-brave-isolated")}</strong></div>
+        <div class="cr-kv"><span>Browser Profile</span><strong>${esc(ov.browser_profile || ov.brave_profile || "Brave")}</strong></div>
         <div class="cr-kv"><span>Detected Brave</span><strong>${esc(ov.detected_browser_version || "Checking on VM session…")}</strong></div>
         <div class="cr-kv"><span>Validated Lessons</span><strong>${esc(ov.validated_lessons_count || 0)}</strong></div>
         <div class="cr-kv"><span>Temp Observations</span><strong>${esc(ov.temporary_observations_count || 0)}</strong></div>
         <div class="cr-kv"><span>Reusable Skills</span><strong>${esc(ov.reusable_skills_count || 0)}</strong></div>
-        <div class="cr-kv"><span>Active Session</span><strong>${esc(ov.active_session || "idle")}</strong></div>
-        <div class="cr-kv"><span>Last Updated</span><strong>${formatEpoch(ov.last_updated_epoch_secs)}</strong></div>
+        <div class="cr-kv"><span>Active Task Skills</span><strong>${esc(activeLoaded)}</strong></div>
+        <div class="cr-kv"><span>Active Session</span><strong>${esc(ov.active_learning_session || ov.active_session || "idle")}</strong></div>
+        <div class="cr-kv"><span>Last Updated</span><strong>${formatEpoch(ov.last_learning_update_epoch_secs || ov.last_updated_epoch_secs)}</strong></div>
       `;
     }
 
