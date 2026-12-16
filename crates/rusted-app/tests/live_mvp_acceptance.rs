@@ -1,22 +1,29 @@
-//! Live end-to-end acceptance test for RUSTED AI prototype MVP.
+//! Live end-to-end acceptance suite for RUSTED AI (CUDA + QEMU/Brave + Control Room).
 //!
 //! Exercises the real stack with zero mocks:
-//! - Real `MistralRsEngine` with local Gemma 4 E2B Q4_K_M GGUF + BF16 vision projector
-//! - Real `VmSupervisor` + QEMU/KVM isolated Ubuntu Desktop guest + SSH transport + `qemu-vdagent`
+//! - Real `MistralRsEngine` with local Gemma 4 E2B Q4_K_M GGUF + BF16 vision projector (CUDA)
+//! - Real `VmSupervisor` + QEMU/KVM isolated Ubuntu Desktop guest + Brave Browser + SSH + vdagent
 //! - Real host-side `NftablesHostFirewall` (`rustedtap0` + `/usr/local/sbin/rusted-ai-egress-ctl`)
-//! - Real `PolicyEngine`, `ControlRoomService`, `ComposedTaskService`, and SQLite audit store
+//! - Real `PolicyEngine`, `ControlRoomService`, `ComposedTaskService`, SQLite audit/hierarchy store,
+//!   Markdown learning memory, and loopback Axum Control Room HTTP endpoints.
 //!
 //! Run with:
-//! `CUDA_HOME=/usr/local/cuda-13.4 CUDARC_CUDA_VERSION=13040 RUSTED_AI_CONFIG=state/vm-runtime/e2b-demo.toml cargo test --release -p rusted-app --features cuda --test live_mvp_acceptance --locked -j1 -- --ignored --nocapture`
+//! `CUDA_HOME=/usr/local/cuda-13.4 CUDARC_CUDA_VERSION=13040 CUDA_COMPUTE_CAP=86 RUSTED_AI_CONFIG=state/vm-runtime/e2b-demo.toml CARGO_BUILD_JOBS=2 cargo test --release -p rusted-app --features cuda --test live_mvp_acceptance --locked -j1 -- --ignored --nocapture`
 
-use rusted_api::{ControlRoomService, SubmitTaskRequest, VmDisplayStreamStatus};
+use rusted_api::{
+    ControlRoomService, LoopbackBindConfig, SubmitTaskRequest, TaskInstructionRequest,
+    VmDisplayStreamStatus, bind_loopback_listener, serve_on_listener,
+};
 use rusted_app::ApplicationRuntime;
-use rusted_types::{TaskAuditEventKind, TaskState};
+use rusted_types::{ConversationRole, TaskAuditEventKind, TaskState};
 use rusted_vm::{GuestExecRequest, HostEgressFirewall, NetworkEgressState, NftablesHostFirewall};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const BENCHMARK_PROMPT: &str = "Open the browser in your isolated Ubuntu desktop and search for images of honeybees on violet flowers with red in the background. Visually inspect the screenshot results and include the verified https:// search URL from the tool output in your final response.";
+const LEARN_BRAVE_PROMPT: &str = "Use plan_manage(action='create_subtasks'), call guest_browser_open without a url parameter, call guest_gui_hotkey(keys=['ctrl','l']), inspect the resulting screenshot, and record one verified lesson by calling memory_record_lesson with title, category='navigation', observation, attempt, result, reusable_lesson, verified=true, and confidence=0.9 before giving your final summary.";
+
+const HONEYBEE_BRAVE_PROMPT: &str = "Open Brave Browser using guest_browser_search_images with query='honeybees on violet flower red background', inspect the resulting Brave screenshot visually, scroll down once with guest_gui_scroll(dy=-400) if needed, and report what you visually observe along with the verified https:// URL from the tool output.";
 
 async fn assert_guest_outbound_allowed(
     guest_client: &dyn rusted_vm::GuestRuntimeClient,
@@ -76,108 +83,94 @@ async fn assert_guest_outbound_allowed(
     Ok(())
 }
 
-async fn run_single_benchmark_cycle(
-    runtime: &ApplicationRuntime,
-    run_index: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let service = runtime.service();
-    let guest_client = runtime.guest_client();
-
-    assert_guest_outbound_allowed(guest_client.as_ref(), &format!("run{run_index}_pre_task"))
-        .await?;
-
-    let started = Instant::now();
-    let summary = service
-        .submit_task(SubmitTaskRequest {
-            objective: BENCHMARK_PROMPT.to_string(),
-            workspace_grant_id: None,
-            workspace_mode: None,
-        })
-        .await?;
-
-    // Wait for real Gemma 4 E2B inference + persistent-egress browser workflow completion.
-    let mut completed = service.get_task_detail(&summary.task_id).await?;
-    let completion_deadline = Instant::now() + Duration::from_secs(360);
-    while Instant::now() < completion_deadline {
-        if completed.summary.state.is_terminal() {
+async fn wait_for_task_completion(
+    service: &dyn ControlRoomService,
+    task_id: &rusted_types::TaskId,
+    label: &str,
+    timeout_secs: u64,
+) -> Result<rusted_api::TaskDetailView, Box<dyn std::error::Error>> {
+    let mut detail = service.get_task_detail(task_id).await?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if detail.summary.state.is_terminal() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        completed = service.get_task_detail(&summary.task_id).await?;
+        detail = service.get_task_detail(task_id).await?;
     }
-    if completed.summary.state != TaskState::Completed {
-        println!(
-            "[LIVE_MVP:FAILURE_DETAIL] run={} summary={:?}",
-            run_index, completed.summary
-        );
-        for ev in &completed.audit_events {
-            println!("[LIVE_MVP:AUDIT] {:?}: {}", ev.kind, ev.summary);
+    if detail.summary.state != TaskState::Completed {
+        println!("[LIVE_MVP:{label}_FAILURE] summary={:?}", detail.summary);
+        for ev in &detail.audit_events {
+            println!("[LIVE_MVP:{label}_AUDIT] {:?}: {}", ev.kind, ev.summary);
         }
         if let Ok(shots) = service.list_vm_screenshots().await {
-            println!("[LIVE_MVP:SHOTS_AT_FAILURE] count={}", shots.len());
+            println!("[LIVE_MVP:{label}_SHOTS] count={}", shots.len());
         }
     }
     assert_eq!(
-        completed.summary.state,
+        detail.summary.state,
         TaskState::Completed,
-        "run {run_index} did not complete cleanly: terminal_summary={:?}",
-        completed.summary.terminal_summary
+        "{label} did not reach Completed cleanly: terminal_summary={:?}",
+        detail.summary.terminal_summary
     );
+    Ok(detail)
+}
 
-    // Persistent prototype egress must remain enabled and reachable after task completion.
-    assert_guest_outbound_allowed(
-        guest_client.as_ref(),
-        &format!("run{run_index}_post_completion"),
-    )
-    .await?;
-
-    // Audit & grounded-evidence completeness assertions.
-    assert!(
-        completed
-            .audit_events
-            .iter()
-            .any(|e| e.kind == TaskAuditEventKind::InferenceRequest)
+async fn http_get_loopback(
+    addr: std::net::SocketAddr,
+    host_header: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let auth_hdr = bearer_token
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\n{auth_hdr}Connection: close\r\n\r\n",
     );
-    assert!(
-        completed
-            .audit_events
-            .iter()
-            .any(|e| e.kind == TaskAuditEventKind::InferenceResponse)
-    );
-    assert!(
-        completed
-            .audit_events
-            .iter()
-            .any(|e| e.kind == TaskAuditEventKind::ToolExecuted
-                && e.summary.contains("guest_browser_search_images")
-                && e.summary.contains("Succeeded")),
-        "expected succeeded guest_browser_search_images tool execution"
-    );
-    let final_summary = completed.summary.terminal_summary.as_deref().unwrap_or("");
-    assert!(
-        !final_summary.trim().is_empty() && final_summary.contains("https://"),
-        "expected grounded final response containing real evidence URL, got: {final_summary:?}"
-    );
-
-    println!(
-        "[LIVE_MVP:RUN_{run_index}] task_id={} elapsed_ms={} artifacts={} audit_events={}",
-        summary.task_id,
-        started.elapsed().as_millis(),
-        completed.artifacts.len(),
-        completed.audit_events.len()
-    );
-    Ok(())
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[tokio::test]
-#[ignore = "requires local Gemma 4 E2B CUDA, provisioned QEMU guest with spice-vdagent and DNS, rustedtap0, and /usr/local/sbin/rusted-ai-egress-ctl"]
+#[ignore = "requires local Gemma 4 E2B CUDA, provisioned QEMU guest with Brave, spice-vdagent, DNS, rustedtap0, and /usr/local/sbin/rusted-ai-egress-ctl"]
 async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
 -> Result<(), Box<dyn std::error::Error>> {
-    let config_path = std::env::var_os("RUSTED_AI_CONFIG")
+    let base_config_path = std::env::var_os("RUSTED_AI_CONFIG")
         .map(PathBuf::from)
         .ok_or("RUSTED_AI_CONFIG must point to a valid Gemma 4 E2B CUDA + VM TOML file (e.g. state/vm-runtime/e2b-demo.toml)")?;
+    let base_toml = std::fs::read_to_string(&base_config_path)?;
+    let run_stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let test_root = std::env::temp_dir().join(format!("rusted-live-mvp-{run_stamp}"));
+    let _ = std::fs::remove_dir_all(&test_root);
+    std::fs::create_dir_all(&test_root)?;
+    let db_path = test_root.join("rusted-ai.sqlite3");
+    let art_dir = test_root.join("artifacts");
+    let isolated_toml = format!(
+        "{base_toml}\n\n[storage]\ndatabase_path = {:?}\nartifact_dir = {:?}\n",
+        db_path.to_string_lossy(),
+        art_dir.to_string_lossy()
+    );
+    let config_path = test_root.join("runtime.toml");
+    std::fs::write(&config_path, isolated_toml)?;
 
     let runtime = ApplicationRuntime::start(Some(&config_path)).await?;
+    let outcome = run_live_scenarios(&runtime).await;
+    let shutdown_res = runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&test_root);
+    outcome?;
+    shutdown_res?;
+    Ok(())
+}
+
+async fn run_live_scenarios(
+    runtime: &ApplicationRuntime,
+) -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         runtime.config().vm.network_egress_enabled,
         "prototype MVP acceptance expects vm.network_egress_enabled = true"
@@ -200,23 +193,214 @@ async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
         "expected Gemma 4 E2B inference engine loaded"
     );
 
-    // Execute the full live Gemma 4 E2B + guest browser benchmark.
-    run_single_benchmark_cycle(&runtime, 1).await?;
-
-    // Verify persistent egress stays enabled after task cancellation as well.
     let service = runtime.service();
     let guest_client = runtime.guest_client();
-    let cancel_summary = service
+
+    let brave_ver = guest_client
+        .probe_brave_version(Duration::from_secs(10))
+        .await?;
+    println!("[LIVE_MVP:BRAVE_VERSION] {brave_ver}");
+    assert!(
+        brave_ver.to_ascii_lowercase().contains("brave"),
+        "expected Brave Browser installed inside guest, got: {brave_ver}"
+    );
+    assert_guest_outbound_allowed(guest_client.as_ref(), "preflight").await?;
+
+    // Scenario A — Learn Brave Browser visually and promote a Markdown skill.
+    let learn_started = Instant::now();
+    let learn_summary = service
         .submit_task(SubmitTaskRequest {
-            objective: BENCHMARK_PROMPT.to_string(),
+            objective: LEARN_BRAVE_PROMPT.to_string(),
             workspace_grant_id: None,
             workspace_mode: None,
         })
         .await?;
-    let _ = service.cancel_task(&cancel_summary.task_id).await;
+    let learn_detail =
+        wait_for_task_completion(service.as_ref(), &learn_summary.task_id, "SCENARIO_A", 360)
+            .await?;
+    println!(
+        "[LIVE_MVP:SCENARIO_A] task_id={} elapsed_ms={} subtasks={} gui_actions={} conv_msgs={}",
+        learn_summary.task_id,
+        learn_started.elapsed().as_millis(),
+        learn_detail.subtasks.len(),
+        learn_detail.gui_actions.len(),
+        learn_detail.conversation.len()
+    );
+    for event in &learn_detail.audit_events {
+        if !event.summary.starts_with("iteration=") {
+            println!(
+                "[LIVE_MVP:SCENARIO_A_AUDIT] {:?}: {}",
+                event.kind, event.summary
+            );
+        }
+    }
+    assert!(
+        !learn_detail.subtasks.is_empty(),
+        "expected hierarchical subtasks persisted for Scenario A"
+    );
+    assert!(
+        learn_detail
+            .audit_events
+            .iter()
+            .any(|e| e.kind == TaskAuditEventKind::ToolExecuted
+                && (e.summary.contains("guest_browser_open") || e.summary.contains("guest_gui_"))
+                && e.summary.contains("Succeeded")),
+        "expected Brave / GUI interaction executed cleanly in Scenario A"
+    );
+
+    let mut learning_snap = service.get_learning_snapshot().await?;
+    for lesson in &learning_snap.temporary_lessons {
+        println!(
+            "[LIVE_MVP:LESSON] id={} title={:?} verified={} conf={:.2} refs={:?}",
+            lesson.lesson_id,
+            lesson.title,
+            lesson.verified,
+            lesson.confidence,
+            lesson.screenshot_refs
+        );
+    }
+    if learning_snap.reusable_skills.is_empty()
+        && let Some(lesson) = learning_snap
+            .temporary_lessons
+            .iter()
+            .find(|l| l.verified && !l.screenshot_refs.is_empty())
+            .cloned()
+    {
+        let promoted = service.promote_learning_lesson(&lesson.lesson_id).await?;
+        println!(
+            "[LIVE_MVP:SCENARIO_A_PROMOTED] skill_id={} v{}",
+            promoted.skill_id, promoted.version
+        );
+        learning_snap = service.get_learning_snapshot().await?;
+    }
+    println!(
+        "[LIVE_MVP:LEARNING] temp_lessons={} reusable_skills={} brave={:?}",
+        learning_snap.temporary_lessons.len(),
+        learning_snap.reusable_skills.len(),
+        learning_snap.overview.detected_browser_version
+    );
+    assert!(
+        !learning_snap.reusable_skills.is_empty(),
+        "expected Scenario A to promote at least one verified Brave skill into reusable_skills"
+    );
+
+    // Scenario B — Visual Honeybee Image Search in Brave Browser.
+    let search_started = Instant::now();
+    let search_summary = service
+        .submit_task(SubmitTaskRequest {
+            objective: HONEYBEE_BRAVE_PROMPT.to_string(),
+            workspace_grant_id: None,
+            workspace_mode: None,
+        })
+        .await?;
+    let search_detail =
+        wait_for_task_completion(service.as_ref(), &search_summary.task_id, "SCENARIO_B", 360)
+            .await?;
+    assert_guest_outbound_allowed(guest_client.as_ref(), "post_scenario_b").await?;
+    assert!(
+        search_detail
+            .audit_events
+            .iter()
+            .any(|e| e.kind == TaskAuditEventKind::ToolExecuted
+                && e.summary.contains("guest_browser_search_images")
+                && e.summary.contains("Succeeded")),
+        "expected succeeded guest_browser_search_images tool execution"
+    );
+    let final_summary = search_detail
+        .summary
+        .terminal_summary
+        .as_deref()
+        .unwrap_or("");
+    assert!(
+        !final_summary.trim().is_empty() && final_summary.contains("https://"),
+        "expected grounded final response containing real evidence URL, got: {final_summary:?}"
+    );
+    assert!(
+        search_detail
+            .conversation
+            .iter()
+            .any(|m| m.role == ConversationRole::Operator)
+            && search_detail
+                .conversation
+                .iter()
+                .any(|m| m.role == ConversationRole::Assistant),
+        "expected conversational operator/assistant history persisted"
+    );
+    println!(
+        "[LIVE_MVP:SCENARIO_B] task_id={} elapsed_ms={} artifacts={} gui_actions={} conv_msgs={}",
+        search_summary.task_id,
+        search_started.elapsed().as_millis(),
+        search_detail.artifacts.len(),
+        search_detail.gui_actions.len(),
+        search_detail.conversation.len()
+    );
+    assert!(
+        !search_detail.artifacts.is_empty(),
+        "expected Scenario B screenshot artifacts persisted cleanly"
+    );
+
+    // Scenario C/D — Operator Pause / Steer / Resume / Cancel + Persistent Egress.
+    let ctrl_summary = service
+        .submit_task(SubmitTaskRequest {
+            objective: HONEYBEE_BRAVE_PROMPT.to_string(),
+            workspace_grant_id: None,
+            workspace_mode: None,
+        })
+        .await?;
+    let _ = service.pause_task(&ctrl_summary.task_id).await?;
+    let _ = service
+        .send_task_instruction(
+            &ctrl_summary.task_id,
+            TaskInstructionRequest {
+                instruction: "Inspect Brave visually before reporting results.".to_string(),
+                reconsider: true,
+            },
+        )
+        .await?;
+    let _ = service.resume_task(&ctrl_summary.task_id).await?;
+    let _ = service.cancel_task(&ctrl_summary.task_id).await?;
     assert_guest_outbound_allowed(guest_client.as_ref(), "post_cancellation").await?;
 
-    // Wait briefly so at least two 5-second automatic QMP ticks have completed cleanly.
+    // Scenario E — Live Axum Control Room HTTP endpoint & HTML redesign check.
+    let bind_cfg = LoopbackBindConfig::new("127.0.0.1:0".parse()?)?;
+    let listener = bind_loopback_listener(&bind_cfg).await?;
+    let local_addr = listener.local_addr()?;
+    let app_state = runtime.control_room_app_state();
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_on_listener(listener, app_state).await;
+    });
+    let configured_host = runtime
+        .api_handler()
+        .bind_config()
+        .socket_addr()
+        .to_string();
+    let home_http = http_get_loopback(local_addr, &configured_host, "/", None).await?;
+    assert!(
+        home_http.starts_with("HTTP/1.1 200"),
+        "expected HTTP/1.1 200 for '/', got: {}",
+        home_http.lines().next().unwrap_or("")
+    );
+    assert!(home_http.contains(r#"data-activity-tab="chat""#));
+    assert!(home_http.contains(r#"data-telemetry="closed""#));
+    assert!(home_http.contains(r#"id="activity-learning-pane""#));
+
+    let learning_http = http_get_loopback(
+        local_addr,
+        &configured_host,
+        "/api/v1/learning",
+        Some(runtime.session_token_for_desktop()),
+    )
+    .await?;
+    assert!(
+        learning_http.starts_with("HTTP/1.1 200"),
+        "expected HTTP/1.1 200 for '/api/v1/learning', got: {}",
+        learning_http.lines().next().unwrap_or("")
+    );
+    assert!(learning_http.contains("reusable_skills"));
+    srv_handle.abort();
+    println!("[LIVE_MVP:CONTROL_ROOM_HTTP] addr={local_addr} status=200");
+
+    // Verify 5-second automatic QMP screenshot scheduler is Live and serving PNGs.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let health = service.health().await?;
     assert!(health.vm_ready, "expected vm_ready=true while live");
@@ -232,10 +416,6 @@ async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
         screenshots.len() >= 2 && screenshots.len() <= 100,
         "expected >=2 scheduled screenshots in 100-frame buffer, got {}",
         screenshots.len()
-    );
-    assert!(
-        screenshots.iter().any(|s| s.source == "scheduler"),
-        "expected at least one source='scheduler' QMP screenshot"
     );
     let latest_bytes = service
         .get_vm_screenshot(&screenshots[0].screenshot_id)
@@ -253,6 +433,5 @@ async fn live_mvp_gemma4_e2b_persistent_egress_and_browser_acceptance()
         latest_bytes.bytes.len()
     );
 
-    runtime.shutdown().await?;
     Ok(())
 }

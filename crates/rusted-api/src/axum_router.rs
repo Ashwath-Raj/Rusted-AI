@@ -1521,6 +1521,11 @@ pub async fn bind_loopback_listener(
 /// Starts the loopback-only Control Room Axum HTTP server.
 pub async fn serve_control_room(state: AppState) -> Result<(), ApiError> {
     let listener = bind_loopback_listener(&state.bind_config).await?;
+    serve_on_listener(listener, state).await
+}
+
+/// Serves the Control Room Axum router on a pre-bound loopback [`TcpListener`].
+pub async fn serve_on_listener(listener: TcpListener, state: AppState) -> Result<(), ApiError> {
     let router = build_router(state);
     axum::serve(listener, router)
         .await

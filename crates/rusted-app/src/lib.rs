@@ -657,14 +657,21 @@ impl ApplicationRuntime {
         &self.csrf_token
     }
 
-    /// Serves the loopback-only Control Room Axum HTTP/SSE server until shutdown.
+    /// Builds the configured Control Room [`rusted_api::AppState`] with static UI assets.
     #[cfg(feature = "axum-server")]
-    pub async fn serve_control_room(&self) -> anyhow::Result<()> {
-        let state = rusted_api::AppState::new(Arc::clone(&self.api_handler))
+    #[must_use]
+    pub fn control_room_app_state(&self) -> rusted_api::AppState {
+        rusted_api::AppState::new(Arc::clone(&self.api_handler))
             .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
             .with_control_room_js(rusted_ui::CONTROL_ROOM_JS)
             .with_brand_mark_svg(rusted_ui::RUSTED_AI_MARK_SVG)
-            .with_browser_credentials(self.session_token.clone(), self.csrf_token.clone());
+            .with_browser_credentials(self.session_token.clone(), self.csrf_token.clone())
+    }
+
+    /// Serves the loopback-only Control Room Axum HTTP/SSE server until shutdown.
+    #[cfg(feature = "axum-server")]
+    pub async fn serve_control_room(&self) -> anyhow::Result<()> {
+        let state = self.control_room_app_state();
         rusted_api::serve_control_room(state)
             .await
             .map_err(|err| anyhow::anyhow!("control room server failed: {err}"))

@@ -15,6 +15,7 @@ pub mod service;
 #[cfg(feature = "axum-server")]
 pub use axum_router::{
     ApiRejection, AppState, bind_loopback_listener, build_router, serve_control_room,
+    serve_on_listener,
 };
 pub use contracts::{
     ArtifactPayload, ArtifactSummary, ControlRoomEvent, ControlRoomLogEntry, GpuTelemetry,

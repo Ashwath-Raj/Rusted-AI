@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_MARKDOWN_LEN: usize = 32 * 1024;
 const MIN_PROMOTION_CONFIDENCE: f32 = 0.6;
-const MAX_PROMPT_CONTEXT_CHARS: usize = 900;
+const MAX_PROMPT_CONTEXT_CHARS: usize = 480;
 
 const INJECTION_MARKERS: &[&str] = &[
     "ignore previous instructions",
