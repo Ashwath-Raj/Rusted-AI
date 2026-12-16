@@ -4963,10 +4963,31 @@ fn compact_messages_for_2048_context(messages: &mut Vec<InferenceMessage>) {
     }
     let middle = messages.drain(2..split_idx).collect::<Vec<_>>();
     let mut tool_count = 0usize;
+    let mut failure_notes = Vec::new();
+    let mut link_notes = Vec::new();
     let mut notes = Vec::new();
     for msg in middle {
         match msg.role {
-            InferenceRole::Tool => tool_count += 1,
+            InferenceRole::Tool => {
+                tool_count += 1;
+                let trimmed = msg.content.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if (lower.contains("failed") || lower.contains("error") || lower.contains("stale"))
+                    && failure_notes.len() < 2
+                {
+                    let snippet: String = trimmed.chars().take(120).collect();
+                    failure_notes.push(snippet);
+                }
+                for word in trimmed.split_whitespace() {
+                    if word.starts_with("https://") && link_notes.len() < 3 {
+                        let clean = word
+                            .trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';'));
+                        if !link_notes.iter().any(|l| l == clean) {
+                            link_notes.push(clean.to_string());
+                        }
+                    }
+                }
+            }
             InferenceRole::Assistant | InferenceRole::User => {
                 let trimmed = msg.content.trim();
                 if !trimmed.is_empty()
@@ -4980,14 +5001,19 @@ fn compact_messages_for_2048_context(messages: &mut Vec<InferenceMessage>) {
             InferenceRole::System => {}
         }
     }
-    let summary = if notes.is_empty() {
-        format!("Earlier context compacted ({tool_count} prior tool results completed).")
-    } else {
-        format!(
-            "Earlier context compacted ({tool_count} prior tool results): {}",
-            notes.join(" | ")
-        )
-    };
+    let mut parts = vec![format!(
+        "Earlier context compacted ({tool_count} prior tool results)"
+    )];
+    if !failure_notes.is_empty() {
+        parts.push(format!("Failures: {}", failure_notes.join(" | ")));
+    }
+    if !link_notes.is_empty() {
+        parts.push(format!("Links: {}", link_notes.join(", ")));
+    }
+    if !notes.is_empty() {
+        parts.push(format!("Notes: {}", notes.join(" | ")));
+    }
+    let summary = parts.join(" ; ");
     messages.insert(2, InferenceMessage::text(InferenceRole::User, summary));
 }
 
@@ -5256,7 +5282,7 @@ async fn run_task_loop_inner(
     };
 
     // 3. Adaptive hierarchical observe -> act -> reason loop.
-    let max_tool_steps = ctx.config.limits.max_task_steps;
+    let max_tool_steps = ctx.config.limits.max_task_steps.saturating_mul(2);
     let mut messages = vec![
         InferenceMessage::text(InferenceRole::System, system_prompt),
         InferenceMessage::text(InferenceRole::User, objective),
@@ -5589,11 +5615,7 @@ async fn run_task_loop_inner(
         }
 
         empty_response_streak = 0;
-        let remaining_budget = ctx
-            .config
-            .limits
-            .max_task_steps
-            .saturating_sub(global_step_counter);
+        let remaining_budget = max_tool_steps.saturating_sub(global_step_counter);
         if inf_resp.tool_proposals.len() > remaining_budget {
             let _ = transition_and_persist(
                 ctx,
@@ -8974,5 +8996,29 @@ mod tests {
         }));
         runtime.shutdown().await?;
         Ok(())
+    }
+
+    #[test]
+    fn phase_d_context_compaction_preserves_tool_pairs_and_failures() {
+        let mut messages = vec![
+            InferenceMessage::text(InferenceRole::System, "system"),
+            InferenceMessage::text(InferenceRole::User, "objective"),
+            InferenceMessage::text(InferenceRole::Assistant, "step 1"),
+            InferenceMessage::tool_result("call-1", "Failed: timeout on https://example.com/a"),
+            InferenceMessage::text(InferenceRole::Assistant, "step 2"),
+            InferenceMessage::tool_result("call-2", "ok 1"),
+            InferenceMessage::text(InferenceRole::Assistant, "step 3"),
+            InferenceMessage::tool_result("call-3", "ok 2"),
+            InferenceMessage::text(InferenceRole::Assistant, "step 4"),
+            InferenceMessage::tool_result("call-4", "ok 3"),
+        ];
+        compact_messages_for_2048_context(&mut messages);
+        assert_eq!(messages[0].role, InferenceRole::System);
+        assert_eq!(messages[1].role, InferenceRole::User);
+        assert!(messages[2].content.contains("Earlier context compacted"));
+        assert!(messages[2].content.contains("timeout"));
+        assert!(messages[2].content.contains("https://example.com/a"));
+        // Tail never starts with an orphaned Tool message without its Assistant turn.
+        assert_ne!(messages[3].role, InferenceRole::Tool);
     }
 }

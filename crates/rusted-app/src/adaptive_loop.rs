@@ -136,6 +136,7 @@ struct RawSubtaskSpec {
     priority: u8,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(default = "default_criteria")]
     completion_criteria: String,
     #[serde(default)]
     hypothesis: Option<String>,
@@ -143,6 +144,10 @@ struct RawSubtaskSpec {
 
 const fn default_priority() -> u8 {
     2
+}
+
+fn default_criteria() -> String {
+    "Verified via observed guest state".to_string()
 }
 
 #[derive(Deserialize)]
@@ -172,6 +177,17 @@ enum PlanManageCommand {
         skip_subtasks: Vec<String>,
         #[serde(default)]
         add_subtasks: Vec<RawSubtaskSpec>,
+    },
+    ReorderSubtasks {
+        #[serde(default)]
+        reason: Option<String>,
+        ordered_ids: Vec<String>,
+    },
+    SplitSubtask {
+        subtask_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+        children: Vec<RawSubtaskSpec>,
     },
 }
 
@@ -427,6 +443,105 @@ impl HierarchicalPlanState {
                         "Adapted plan (rev {}): {}",
                         self.revision, rev.adaptation_note
                     ),
+                    Some(rev),
+                    self.subtasks.clone(),
+                ))
+            }
+            PlanManageCommand::ReorderSubtasks {
+                reason,
+                ordered_ids,
+            } => {
+                if ordered_ids.is_empty() {
+                    return Err("reorder_subtasks requires at least one subtask ID".to_string());
+                }
+                self.revision = self.revision.saturating_add(1);
+                let mut reordered = Vec::with_capacity(self.subtasks.len());
+                let mut remaining = std::mem::take(&mut self.subtasks);
+                for raw_id in &ordered_ids {
+                    if let Some(pos) = remaining
+                        .iter()
+                        .position(|s| s.subtask_id.as_str() == raw_id)
+                    {
+                        let mut sub = remaining.remove(pos);
+                        sub.priority = (reordered.len() + 1).min(u8::MAX as usize) as u8;
+                        sub.revision = self.revision;
+                        reordered.push(sub);
+                    }
+                }
+                for mut sub in remaining {
+                    sub.priority = (reordered.len() + 1).min(u8::MAX as usize) as u8;
+                    reordered.push(sub);
+                }
+                self.subtasks = reordered;
+                self.refresh_ready_subtasks();
+                let rev = PlanRevisionRecord::new(
+                    task_id.clone(),
+                    self.revision,
+                    redact_secrets(reason.as_deref().unwrap_or("Subtask priority reordering")),
+                    format!("Reordered {} subtasks", ordered_ids.len()),
+                    now,
+                );
+                self.revisions.push(rev.clone());
+                Ok((
+                    format!("Reordered subtasks (rev {})", self.revision),
+                    Some(rev),
+                    self.subtasks.clone(),
+                ))
+            }
+            PlanManageCommand::SplitSubtask {
+                subtask_id,
+                reason,
+                children,
+            } => {
+                if children.is_empty() || children.len() > 12 {
+                    return Err("split_subtask requires 1..=12 child subtasks".to_string());
+                }
+                let parent_sid = SubtaskId::new(&subtask_id).map_err(|e| e.to_string())?;
+                let pos = self
+                    .subtasks
+                    .iter()
+                    .position(|s| s.subtask_id == parent_sid)
+                    .ok_or_else(|| format!("subtask '{subtask_id}' not found"))?;
+                self.revision = self.revision.saturating_add(1);
+                let parent_deps = self.subtasks[pos].dependencies.clone();
+                self.subtasks[pos].status = SubtaskStatus::Skipped;
+                self.subtasks[pos].completed_at_epoch_secs = Some(now);
+                self.subtasks[pos].revision = self.revision;
+
+                let mut added_ids = Vec::with_capacity(children.len());
+                let mut child_records = Vec::with_capacity(children.len());
+                for (idx, spec) in children.into_iter().enumerate() {
+                    let mut sub = build_subtask(task_id, spec, self.revision, now)?;
+                    if idx == 0 && sub.dependencies.is_empty() {
+                        sub.dependencies = parent_deps.clone();
+                    }
+                    added_ids.push(sub.subtask_id.clone());
+                    child_records.push(sub);
+                }
+                let insert_at = pos + 1;
+                for (offset, sub) in child_records.into_iter().enumerate() {
+                    self.subtasks.insert(insert_at + offset, sub);
+                }
+                self.refresh_ready_subtasks();
+                let mut rev = PlanRevisionRecord::new(
+                    task_id.clone(),
+                    self.revision,
+                    redact_secrets(
+                        reason
+                            .as_deref()
+                            .unwrap_or("Split subtask into finer steps"),
+                    ),
+                    format!(
+                        "Split '{subtask_id}' into {} child subtasks",
+                        added_ids.len()
+                    ),
+                    now,
+                );
+                rev.added_subtasks = added_ids;
+                rev.skipped_subtasks = vec![parent_sid];
+                self.revisions.push(rev.clone());
+                Ok((
+                    format!("Split subtask '{subtask_id}' (rev {})", self.revision),
                     Some(rev),
                     self.subtasks.clone(),
                 ))
@@ -769,6 +884,32 @@ mod tests {
                 .iter()
                 .any(|s| s.subtask_id.as_str() == "search-refined")
         );
+
+        let mut split_args = BTreeMap::new();
+        split_args.insert("action".to_string(), json!("split_subtask"));
+        split_args.insert("subtask_id".to_string(), json!("search-refined"));
+        split_args.insert(
+            "children".to_string(),
+            json!([
+                { "id": "search-refined-a", "title": "Inspect top row" },
+                { "id": "search-refined-b", "title": "Verify source URLs", "dependencies": ["search-refined-a"] }
+            ]),
+        );
+        let (_, rev3, _) = state.apply_plan_manage(&tid, &split_args, 40)?;
+        assert_eq!(rev3.map(|r| r.revision), Some(4));
+        assert!(state.subtasks.iter().any(
+            |s| s.subtask_id.as_str() == "search-refined" && s.status == SubtaskStatus::Skipped
+        ));
+
+        let mut reorder_args = BTreeMap::new();
+        reorder_args.insert("action".to_string(), json!("reorder_subtasks"));
+        reorder_args.insert(
+            "ordered_ids".to_string(),
+            json!(["search-refined-b", "search-refined-a"]),
+        );
+        let (_, rev4, _) = state.apply_plan_manage(&tid, &reorder_args, 50)?;
+        assert_eq!(rev4.map(|r| r.revision), Some(5));
+        assert_eq!(state.subtasks[0].subtask_id.as_str(), "search-refined-b");
         Ok(())
     }
 }
