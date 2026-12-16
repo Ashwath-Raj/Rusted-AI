@@ -314,4 +314,24 @@ mod tests {
         assert!(CONTROL_ROOM_CSS.contains("@media (prefers-reduced-motion: reduce)"));
         Ok(())
     }
+
+    #[test]
+    fn phase5_control_room_assets_wire_chat_default_learning_and_developer_details() {
+        assert!(CONTROL_ROOM_JS.contains(r#"activeActivityTab: "chat""#));
+        assert!(CONTROL_ROOM_JS.contains("telemetryOpen: false"));
+        assert!(CONTROL_ROOM_JS.contains("function renderSafeMarkdown(raw)"));
+        assert!(CONTROL_ROOM_JS.contains("const safe = esc(raw || \"\");"));
+        assert!(CONTROL_ROOM_JS.contains("/ui/api/learning"));
+        assert!(CONTROL_ROOM_JS.contains("/promote"));
+        assert!(CONTROL_ROOM_JS.contains("/reject"));
+        assert!(CONTROL_ROOM_JS.contains("/edit"));
+        assert!(CONTROL_ROOM_JS.contains("/delete"));
+        assert!(CONTROL_ROOM_JS.contains("/rollback"));
+        assert!(CONTROL_ROOM_JS.contains("/instruct"));
+        assert!(CONTROL_ROOM_JS.contains("conversation_appended"));
+        assert!(CONTROL_ROOM_CSS.contains(".cr-chat-feed"));
+        assert!(CONTROL_ROOM_CSS.contains(".cr-dev-details"));
+        assert!(CONTROL_ROOM_CSS.contains(".cr-lesson-card"));
+        assert!(CONTROL_ROOM_CSS.contains(r#".cr-grid[data-telemetry="closed"]"#));
+    }
 }

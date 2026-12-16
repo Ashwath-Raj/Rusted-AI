@@ -36,9 +36,14 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
   const state = {
     selectedTaskId: null,
     selectedStepId: null,
-    activeActivityTab: "trace",
+    selectedTaskPaused: false,
+    activeActivityTab: "chat",
     activeInspectorTab: "activity",
     activeNarrowTab: "vm",
+    telemetryOpen: false,
+    learning: null,
+    learningSearch: "",
+    learningCategory: "all",
     vmZoom: "fit",
     vmDetached: false,
     vmFullscreen: false,
@@ -73,6 +78,43 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     const d = document.createElement("div");
     d.textContent = str == null ? "" : String(str);
     return d.innerHTML;
+  }
+
+  function renderSafeMarkdown(raw) {
+    const safe = esc(raw || "");
+    const lines = safe.split(/\r?\n/);
+    let html = "";
+    let inList = false;
+    const formatInline = (line) => line
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(https:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (/^[-*]\s+/.test(line)) {
+        if (!inList) {
+          html += "<ul>";
+          inList = true;
+        }
+        html += `<li>${formatInline(line.replace(/^[-*]\s+/, ""))}</li>`;
+      } else {
+        if (inList) {
+          html += "</ul>";
+          inList = false;
+        }
+        if (/^###\s+/.test(line)) {
+          html += `<p><strong>${formatInline(line.replace(/^###\s+/, ""))}</strong></p>`;
+        } else if (/^##\s+/.test(line)) {
+          html += `<p><strong>${formatInline(line.replace(/^##\s+/, ""))}</strong></p>`;
+        } else if (/^#\s+/.test(line)) {
+          html += `<p><strong>${formatInline(line.replace(/^#\s+/, ""))}</strong></p>`;
+        } else if (line.trim() !== "") {
+          html += `<p>${formatInline(line)}</p>`;
+        }
+      }
+    }
+    if (inList) html += "</ul>";
+    return `<div class="cr-md-body">${html || "<p></p>"}</div>`;
   }
 
   function formatEpoch(secs) {
@@ -499,16 +541,54 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
 
   function renderTaskActivity(detail) {
     const approvalsBox = el("approvals-banner");
-    const tracePane = el("activity-trace-pane");
+    const chatFeed = el("chat-messages");
+    const steerForm = el("chat-steer-form");
+    const statePill = el("chat-task-state-pill");
+    const chatPauseBtn = el("chat-pause-btn");
+    const chatResumeBtn = el("chat-resume-btn");
+    const hdrPauseBtn = el("hdr-pause-btn");
+    const traceHier = el("trace-hierarchical-list");
+    const traceRaw = el("trace-raw-events");
     const planPane = el("activity-plan-pane");
-    const reasonPane = el("activity-reasoning-pane");
     if (!detail) {
+      state.selectedTaskPaused = false;
       if (approvalsBox) approvalsBox.innerHTML = "";
-      if (tracePane) tracePane.innerHTML = `<div class="cr-empty">Select or submit a task to view its execution trace.</div>`;
-      if (planPane) planPane.innerHTML = `<div class="cr-empty">No plan attached.</div>`;
-      if (reasonPane) reasonPane.innerHTML = `<div class="cr-empty">No reasoning summary available yet.</div>`;
+      if (statePill) {
+        statePill.textContent = "No task";
+        statePill.className = "cr-badge cr-badge-muted";
+      }
+      if (chatPauseBtn) chatPauseBtn.hidden = true;
+      if (chatResumeBtn) chatResumeBtn.hidden = true;
+      if (hdrPauseBtn) {
+        hdrPauseBtn.disabled = true;
+        hdrPauseBtn.textContent = "Pause Task";
+        hdrPauseBtn.title = "No active task to pause";
+      }
+      if (steerForm) steerForm.hidden = true;
+      if (chatFeed) chatFeed.innerHTML = `<div class="cr-empty">Submit an objective below to collaborate with RUSTED AI.</div>`;
+      if (traceHier) traceHier.innerHTML = `<div class="cr-empty">Select or submit a task to inspect its hierarchical trace.</div>`;
+      if (traceRaw) traceRaw.innerHTML = "";
+      if (planPane) planPane.innerHTML = `<div class="cr-empty">No structured plan attached yet.</div>`;
       return;
     }
+
+    const active = !isTerminalState(detail.summary.state);
+    const paused = Boolean(detail.controls && detail.controls.paused);
+    state.selectedTaskPaused = paused;
+    if (statePill) {
+      statePill.textContent = paused ? `${detail.summary.state} (Paused)` : detail.summary.state;
+      statePill.className = paused ? "cr-badge cr-badge-warn" : active ? "cr-badge cr-badge-ok" : "cr-badge";
+    }
+    if (chatPauseBtn) chatPauseBtn.hidden = !active || paused;
+    if (chatResumeBtn) chatResumeBtn.hidden = !active || !paused;
+    if (hdrPauseBtn) {
+      hdrPauseBtn.disabled = !active;
+      hdrPauseBtn.textContent = paused ? "Resume Task" : "Pause Task";
+      hdrPauseBtn.title = active
+        ? (paused ? `Resume ${detail.summary.task_id}` : `Pause ${detail.summary.task_id}`)
+        : "No active task to pause";
+    }
+    if (steerForm) steerForm.hidden = !active;
 
     const pending = (detail.approvals || []).filter((a) => !a.decision);
     if (approvalsBox) {
@@ -570,42 +650,96 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       }
     }
 
-    if (tracePane) {
-      const chronological = (detail.audit_events || [])
-        .slice()
-        .sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
-      let previousState = null;
-      const events = chronological.map((ev) => {
-        const fromState = ev.kind === "state_transition" ? previousState : null;
-        if (ev.kind === "state_transition") previousState = ev.state;
-        return { ...ev, fromState };
-      }).reverse();
-      if (!events.length) {
-        tracePane.innerHTML = `<div class="cr-empty">No audit events recorded yet.</div>`;
+    if (chatFeed) {
+      const messages = detail.conversation || [];
+      if (!messages.length) {
+        const summary = detail.summary.terminal_summary;
+        chatFeed.innerHTML = `
+          <article class="cr-chat-msg cr-role-operator">
+            <div class="cr-chat-head"><span>Operator</span><span>${formatEpoch(detail.summary.created_at_epoch_secs)}</span></div>
+            ${renderSafeMarkdown(detail.summary.objective)}
+          </article>
+          ${summary ? `<article class="cr-chat-msg cr-role-assistant"><div class="cr-chat-head"><span>Assistant</span><span>${esc(detail.summary.state)}</span></div>${renderSafeMarkdown(summary)}</article>` : ""}
+        `;
       } else {
-        tracePane.innerHTML = events
-          .map((ev) => {
-            const label = ev.kind === "state_transition" ? "State transition" : String(ev.kind).replaceAll("_", " ");
-            const transition = ev.kind === "state_transition"
-              ? `${ev.fromState ? esc(ev.fromState) + " → " : ""}${esc(ev.state)}`
-              : `State: ${esc(ev.state)}`;
+        const roleLabels = {
+          operator: "Operator",
+          assistant: "Assistant",
+          status: "Progress",
+          decision: "Decision",
+          adaptation: "Adaptation",
+          evidence: "Verified Evidence",
+        };
+        chatFeed.innerHTML = messages
+          .map((m) => {
+            const roleKey = String(m.role || "status").toLowerCase();
+            const thumbs = (m.screenshot_ids || [])
+              .filter((sid) => state.screenshots.some((s) => s.screenshot_id === sid) || /^art-/.test(sid))
+              .map((sid) => {
+                const isRingShot = state.screenshots.some((s) => s.screenshot_id === sid);
+                const imgUrl = isRingShot
+                  ? `/ui/api/vm/screenshots/${encodeURIComponent(sid)}`
+                  : `/api/v1/tasks/${encodeURIComponent(detail.summary.task_id)}/artifacts/${encodeURIComponent(sid)}`;
+                return `<button type="button" class="cr-chat-thumb" data-jump-shot="${esc(sid)}">${isRingShot ? `<img src="${imgUrl}" alt="${esc(sid)}">` : ""}<span>${esc(sid)}</span></button>`;
+              })
+              .join("");
             return `
-            <article class="cr-trace-item">
-              <div class="cr-trace-head">
-                <span class="cr-badge">${esc(label)}</span>
-                <span class="cr-mono cr-muted-val">#${esc(ev.sequence)}</span>
-              </div>
-              <div class="cr-trace-detail"><strong>${transition}</strong><br>${esc(ev.summary || "No event details recorded.")}</div>
-              ${ev.step_id ? `<div class="cr-tsource">Step: ${esc(ev.step_id)}</div>` : ""}
-            </article>
-          `;
+              <article class="cr-chat-msg cr-role-${esc(roleKey)}">
+                <div class="cr-chat-head">
+                  <span>${esc(roleLabels[roleKey] || roleKey)}${m.subtask_id ? ` · ${esc(m.subtask_id)}` : ""}</span>
+                  <span class="cr-mono">${formatEpoch(m.created_at_epoch_secs)}</span>
+                </div>
+                ${renderSafeMarkdown(m.markdown)}
+                ${thumbs ? `<div class="cr-chat-thumbs">${thumbs}</div>` : ""}
+              </article>
+            `;
           })
           .join("");
+        chatFeed.querySelectorAll("[data-jump-shot]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const sid = btn.getAttribute("data-jump-shot");
+            if (state.screenshots.some((s) => s.screenshot_id === sid)) {
+              state.followLive = false;
+              state.selectedScreenshotId = sid;
+              syncVmActionStates();
+              renderScreenshotView();
+            } else {
+              setStatusBanner(`Linked screenshot artifact: ${sid}`, false);
+            }
+          });
+        });
+        chatFeed.scrollTop = chatFeed.scrollHeight;
       }
     }
 
     if (planPane) {
-      if (!detail.plan || !detail.plan.steps || !detail.plan.steps.length) {
+      const subtasks = detail.subtasks || [];
+      const revs = detail.plan_revisions || [];
+      if (subtasks.length) {
+        planPane.innerHTML = `
+          <div class="cr-tcard">
+            <div class="cr-tcard-head"><span>Parent Objective</span><span class="cr-badge">${esc(detail.summary.state)}</span></div>
+            <div class="cr-trace-detail">${esc(detail.summary.objective)}</div>
+          </div>
+          ${subtasks.map((sub, idx) => `
+            <div class="cr-plan-step">
+              <div class="cr-trace-head">
+                <strong>${idx + 1}. ${esc(sub.title)}</strong>
+                <span class="cr-badge">${esc(sub.status)}</span>
+              </div>
+              <div class="cr-trace-detail">${esc(sub.description)}</div>
+              <div class="cr-tsource">Criteria: ${esc(sub.completion_criteria)} · Attempts: ${esc(sub.attempts)} · Rev ${esc(sub.revision)}</div>
+              ${sub.latest_observation ? `<div class="cr-tsource">Observed: ${esc(sub.latest_observation)}</div>` : ""}
+            </div>
+          `).join("")}
+          ${revs.length ? `
+            <div class="cr-tcard">
+              <div class="cr-tcard-head"><span>Plan Adaptations (${revs.length})</span></div>
+              ${revs.map((r) => `<div class="cr-trace-detail"><strong>Rev ${esc(r.revision)}:</strong> ${esc(r.reason)} — ${esc(r.adaptation_note)}</div>`).join("")}
+            </div>
+          ` : ""}
+        `;
+      } else if (!detail.plan || !detail.plan.steps || !detail.plan.steps.length) {
         planPane.innerHTML = `<div class="cr-empty">No structured plan attached yet.</div>`;
       } else {
         planPane.innerHTML = detail.plan.steps
@@ -632,23 +766,234 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       }
     }
 
-    if (reasonPane) {
-      const summary = detail.summary.terminal_summary;
-      const relevant = (detail.audit_events || []).filter((e) =>
-        ["plan_attached", "tool_proposed", "tool_authorized", "tool_observed", "task_completed", "task_failed"].includes(String(e.kind).toLowerCase())
-      );
-      reasonPane.innerHTML = `
-        <div class="cr-tcard">
-          <div class="cr-tcard-head"><span>Task State</span><span class="cr-badge">${esc(detail.summary.state)}</span></div>
-          <p class="cr-trace-detail">${summary ? esc(summary) : "No terminal summary yet. Only recorded proposals and observations are shown below."}</p>
-        </div>
-        ${relevant.length ? relevant.slice(-8).reverse().map((e) => `
+    if (traceHier) {
+      const subtasks = detail.subtasks || [];
+      const guiActions = detail.gui_actions || [];
+      const revs = detail.plan_revisions || [];
+      if (!subtasks.length && !guiActions.length) {
+        traceHier.innerHTML = `<div class="cr-empty">No hierarchical subtasks or GUI observations recorded yet.</div>`;
+      } else {
+        const orphanActions = guiActions.filter((a) => !a.subtask_id || !subtasks.some((s) => s.subtask_id === a.subtask_id));
+        const renderActionCard = (a) => `
           <div class="cr-trace-item">
-            <div class="cr-trace-head"><span class="cr-badge">${esc(e.kind)}</span><span class="cr-mono cr-muted-val">${formatEpoch(e.timestamp_epoch_secs)}</span></div>
-            <div class="cr-trace-detail">${esc(e.detail)}</div>
+            <div class="cr-trace-head">
+              <strong>${esc(a.action_type)} · ${esc(a.target_summary)}</strong>
+              <span class="cr-badge ${a.succeeded ? "cr-badge-ok" : "cr-badge-danger"}">${a.succeeded ? "ok" : "failed"}</span>
+            </div>
+            <div class="cr-trace-detail">${esc(a.purpose)} → ${esc(a.execution_result)}</div>
+            <div class="cr-tsource">Basis: ${esc(a.basis_screenshot_id)} · Follow-up: ${esc(a.followup_screenshot_id || "none")}</div>
           </div>
-        `).join("") : `<div class="cr-empty">No action proposals or observations recorded yet.</div>`}
+        `;
+        traceHier.innerHTML = `
+          <div class="cr-tcard">
+            <div class="cr-tcard-head"><span>Parent Task</span><span class="cr-mono">${esc(detail.summary.task_id)}</span></div>
+            <div class="cr-trace-detail">${esc(detail.summary.objective)}</div>
+          </div>
+          ${subtasks.map((sub) => {
+            const subActions = guiActions.filter((a) => a.subtask_id === sub.subtask_id);
+            return `
+              <details class="cr-subtask-card" open>
+                <summary>
+                  <span>${esc(sub.title)}</span>
+                  <span class="cr-badge">${esc(sub.status)} · ${esc(sub.attempts)} tries</span>
+                </summary>
+                <div class="cr-subtask-nested">
+                  <div class="cr-trace-detail">${esc(sub.description)}</div>
+                  ${sub.current_hypothesis ? `<div class="cr-tsource">Hypothesis: ${esc(sub.current_hypothesis)}</div>` : ""}
+                  ${sub.latest_observation ? `<div class="cr-tsource">Observation: ${esc(sub.latest_observation)}</div>` : ""}
+                  ${sub.failure_reason ? `<div class="cr-error">Failure preserved: ${esc(sub.failure_reason)}</div>` : ""}
+                  ${subActions.map(renderActionCard).join("")}
+                </div>
+              </details>
+            `;
+          }).join("")}
+          ${orphanActions.length ? `<details class="cr-subtask-card" open><summary><span>Task-level GUI Observations</span><span class="cr-badge">${orphanActions.length}</span></summary><div class="cr-subtask-nested">${orphanActions.map(renderActionCard).join("")}</div></details>` : ""}
+          ${revs.length ? `<div class="cr-tcard"><div class="cr-tcard-head"><span>Adaptations (${revs.length})</span></div>${revs.map((r) => `<div class="cr-tsource">Rev ${esc(r.revision)}: ${esc(r.reason)} — ${esc(r.adaptation_note)}</div>`).join("")}</div>` : ""}
+        `;
+      }
+    }
+
+    if (traceRaw) {
+      const chronological = (detail.audit_events || [])
+        .slice()
+        .sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
+      let previousState = null;
+      const events = chronological.map((ev) => {
+        const fromState = ev.kind === "state_transition" ? previousState : null;
+        if (ev.kind === "state_transition") previousState = ev.state;
+        return { ...ev, fromState };
+      }).reverse();
+      traceRaw.innerHTML = events.length
+        ? events.map((ev) => {
+            const label = ev.kind === "state_transition" ? "State transition" : String(ev.kind).replaceAll("_", " ");
+            const transition = ev.kind === "state_transition"
+              ? `${ev.fromState ? esc(ev.fromState) + " → " : ""}${esc(ev.state)}`
+              : `State: ${esc(ev.state)}`;
+            return `
+              <article class="cr-trace-item">
+                <div class="cr-trace-head">
+                  <span class="cr-badge">${esc(label)}</span>
+                  <span class="cr-mono cr-muted-val">#${esc(ev.sequence)}</span>
+                </div>
+                <div class="cr-trace-detail"><strong>${transition}</strong><br>${esc(ev.summary || "No event details recorded.")}</div>
+                ${ev.step_id ? `<div class="cr-tsource">Step: ${esc(ev.step_id)}</div>` : ""}
+              </article>
+            `;
+          }).join("")
+        : `<div class="cr-empty">No raw audit events recorded yet.</div>`;
+    }
+  }
+
+  async function refreshLearning() {
+    try {
+      state.learning = await apiGet("/ui/api/learning");
+      renderLearning();
+    } catch (_) {}
+  }
+
+  function renderLearning() {
+    const snap = state.learning;
+    const overviewEl = el("learning-overview-card");
+    const lessonsEl = el("learning-lessons-list");
+    const skillsEl = el("learning-skills-list");
+    if (!snap) return;
+
+    const ov = snap.overview || {};
+    if (overviewEl) {
+      overviewEl.innerHTML = `
+        <div class="cr-tcard-head"><span>Brave Browser Learning Overview</span><span class="cr-badge cr-badge-ok">Visual Only</span></div>
+        <div class="cr-kv"><span>Browser Profile</span><strong>${esc(ov.brave_profile || "rusted-brave-isolated")}</strong></div>
+        <div class="cr-kv"><span>Detected Brave</span><strong>${esc(ov.detected_browser_version || "Checking on VM session…")}</strong></div>
+        <div class="cr-kv"><span>Validated Lessons</span><strong>${esc(ov.validated_lessons_count || 0)}</strong></div>
+        <div class="cr-kv"><span>Temp Observations</span><strong>${esc(ov.temporary_observations_count || 0)}</strong></div>
+        <div class="cr-kv"><span>Reusable Skills</span><strong>${esc(ov.reusable_skills_count || 0)}</strong></div>
+        <div class="cr-kv"><span>Active Session</span><strong>${esc(ov.active_session || "idle")}</strong></div>
+        <div class="cr-kv"><span>Last Updated</span><strong>${formatEpoch(ov.last_updated_epoch_secs)}</strong></div>
       `;
+    }
+
+    const lessons = snap.temporary_lessons || [];
+    if (lessonsEl) {
+      if (!lessons.length) {
+        lessonsEl.innerHTML = `<div class="cr-empty">No temporary Brave notes recorded yet.</div>`;
+      } else {
+        lessonsEl.innerHTML = lessons.map((l) => `
+          <article class="cr-lesson-card" data-lesson-id="${esc(l.lesson_id)}">
+            <div class="cr-trace-head">
+              <strong>${esc(l.title)}</strong>
+              <span class="cr-badge ${l.status === "promoted" ? "cr-badge-ok" : l.status === "rejected" ? "cr-badge-danger" : "cr-badge-warn"}">${esc(l.status)}</span>
+            </div>
+            <div class="cr-tsource">Category: ${esc(l.category)} · Confidence: ${Math.round((l.confidence || 0) * 100)}% · Verified: ${l.verified ? "yes" : "no"}${l.task_id ? ` · Task ${esc(l.task_id)}` : ""}</div>
+            <div class="cr-md-preview">${renderSafeMarkdown(l.markdown_body || l.reusable_lesson)}</div>
+            <div class="cr-btn-row">
+              <button type="button" class="cr-btn cr-btn-primary cr-lesson-promote" data-lid="${esc(l.lesson_id)}">Promote</button>
+              <button type="button" class="cr-btn cr-lesson-edit" data-lid="${esc(l.lesson_id)}">Edit</button>
+              <button type="button" class="cr-btn cr-lesson-reject" data-lid="${esc(l.lesson_id)}">Reject</button>
+              <button type="button" class="cr-btn cr-btn-danger cr-lesson-delete" data-lid="${esc(l.lesson_id)}">Delete</button>
+            </div>
+          </article>
+        `).join("");
+
+        lessonsEl.querySelectorAll(".cr-lesson-promote").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiPost(`/ui/api/learning/lessons/${encodeURIComponent(btn.getAttribute("data-lid"))}/promote`, {});
+              setStatusBanner("Promoted temporary lesson to reusable Brave skill.", false);
+              await refreshLearning();
+            } catch (err) { setStatusBanner(`Promote failed: ${err.message}`, true); }
+          });
+        });
+        lessonsEl.querySelectorAll(".cr-lesson-reject").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiPost(`/ui/api/learning/lessons/${encodeURIComponent(btn.getAttribute("data-lid"))}/reject`, {});
+              setStatusBanner("Temporary lesson rejected.", false);
+              await refreshLearning();
+            } catch (err) { setStatusBanner(`Reject failed: ${err.message}`, true); }
+          });
+        });
+        lessonsEl.querySelectorAll(".cr-lesson-delete").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiPost(`/ui/api/learning/lessons/${encodeURIComponent(btn.getAttribute("data-lid"))}/delete`, {});
+              setStatusBanner("Temporary lesson deleted.", false);
+              await refreshLearning();
+            } catch (err) { setStatusBanner(`Delete failed: ${err.message}`, true); }
+          });
+        });
+        lessonsEl.querySelectorAll(".cr-lesson-edit").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const lid = btn.getAttribute("data-lid");
+            const lesson = (state.learning && state.learning.temporary_lessons || []).find((x) => x.lesson_id === lid);
+            if (!lesson) return;
+            if (el("edit-lesson-id")) el("edit-lesson-id").value = lesson.lesson_id;
+            if (el("edit-lesson-title")) el("edit-lesson-title").value = lesson.title || "";
+            if (el("edit-lesson-observation")) el("edit-lesson-observation").value = lesson.observation || "";
+            if (el("edit-lesson-attempt")) el("edit-lesson-attempt").value = lesson.attempt || "";
+            if (el("edit-lesson-result")) el("edit-lesson-result").value = lesson.result || "";
+            if (el("edit-lesson-reusable")) el("edit-lesson-reusable").value = lesson.reusable_lesson || "";
+            const m = el("lesson-edit-modal");
+            if (m) m.hidden = false;
+          });
+        });
+      }
+    }
+
+    if (skillsEl) {
+      const catNames = {
+        navigation: "Brave Navigation",
+        tabs_and_windows: "Tabs and Windows",
+        search: "Search",
+        image_search: "Image Search",
+        scrolling: "Scrolling",
+        permissions: "Browser Permissions",
+        error_recovery: "Error Recovery",
+        download_safety: "Download Safety",
+        visual_interaction: "Visual Interaction",
+      };
+      const needle = state.learningSearch.trim().toLowerCase();
+      const catFilter = state.learningCategory;
+      const filtered = (snap.reusable_skills || []).filter((sk) => {
+        const catOk = catFilter === "all" || sk.category === catFilter;
+        const textOk = !needle || `${sk.title} ${sk.lesson} ${sk.markdown_body}`.toLowerCase().includes(needle);
+        return catOk && textOk;
+      });
+      if (!filtered.length) {
+        skillsEl.innerHTML = `<div class="cr-empty">No reusable Brave skills match the current filter.</div>`;
+      } else {
+        const grouped = {};
+        for (const sk of filtered) {
+          grouped[sk.category] = grouped[sk.category] || [];
+          grouped[sk.category].push(sk);
+        }
+        skillsEl.innerHTML = Object.entries(grouped).map(([cat, list]) => `
+          <div class="cr-skill-group">
+            <div class="cr-skill-group-title">${esc(catNames[cat] || cat)}</div>
+            ${list.map((sk) => `
+              <article class="cr-skill-card">
+                <div class="cr-trace-head">
+                  <strong>${esc(sk.title)}</strong>
+                  <span class="cr-badge cr-badge-ok">v${esc(sk.version)}</span>
+                </div>
+                ${renderSafeMarkdown(sk.lesson)}
+                <div class="cr-trace-head">
+                  <span class="cr-tsource">Confidence: ${Math.round((sk.confidence || 0) * 100)}% · Verified ${formatEpoch(sk.last_verified_epoch_secs)}</span>
+                  ${(sk.version > 1 || (sk.history && sk.history.length)) ? `<button type="button" class="cr-btn cr-skill-rollback" data-sid="${esc(sk.skill_id)}">Rollback</button>` : ""}
+                </div>
+              </article>
+            `).join("")}
+          </div>
+        `).join("");
+        skillsEl.querySelectorAll(".cr-skill-rollback").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiPost(`/ui/api/learning/skills/${encodeURIComponent(btn.getAttribute("data-sid"))}/rollback`, { target_version: null });
+              setStatusBanner("Skill rolled back to prior verified version.", false);
+              await refreshLearning();
+            } catch (err) { setStatusBanner(`Rollback failed: ${err.message}`, true); }
+          });
+        });
+      }
     }
   }
 
@@ -906,6 +1251,15 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
           state.vmDisplayStatus = payload.data.status || "disconnected";
           syncVmActionStates();
           renderScreenshotView();
+          return;
+        }
+        if (payload && payload.event === "learning_updated") {
+          refreshLearning();
+          return;
+        }
+        if (payload && ["conversation_appended", "subtask_updated", "plan_adapted", "gui_action_logged", "task_pause_changed"].includes(payload.event)) {
+          refreshSelectedTask();
+          refreshTasks();
           return;
         }
       } catch (_) {}
@@ -1285,10 +1639,101 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       });
     }
 
+    const toggleSelectedPause = async () => {
+      if (!state.selectedTaskId) return;
+      try {
+        const endpoint = state.selectedTaskPaused ? "resume" : "pause";
+        await apiPost(`/ui/api/tasks/${encodeURIComponent(state.selectedTaskId)}/${endpoint}`, {});
+        setStatusBanner(state.selectedTaskPaused ? "Task resumed." : "Task paused.", false);
+        await refreshTasks();
+      } catch (err) {
+        setStatusBanner(`Pause/resume failed: ${err.message}`, true);
+      }
+    };
+    if (el("hdr-pause-btn")) el("hdr-pause-btn").addEventListener("click", toggleSelectedPause);
+    if (el("chat-pause-btn")) el("chat-pause-btn").addEventListener("click", toggleSelectedPause);
+    if (el("chat-resume-btn")) el("chat-resume-btn").addEventListener("click", toggleSelectedPause);
+
+    const telemetryToggleBtn = el("hdr-telemetry-btn");
+    if (telemetryToggleBtn) {
+      telemetryToggleBtn.addEventListener("click", () => {
+        state.telemetryOpen = !state.telemetryOpen;
+        const shell = el("cr-console-grid");
+        if (shell) shell.setAttribute("data-telemetry", state.telemetryOpen ? "open" : "closed");
+        telemetryToggleBtn.setAttribute("aria-expanded", state.telemetryOpen ? "true" : "false");
+        telemetryToggleBtn.classList.toggle("active", state.telemetryOpen);
+      });
+    }
+
+    const steerForm = el("chat-steer-form");
+    const steerInput = el("chat-steer-input");
+    const sendInstruction = async (reconsider) => {
+      if (!state.selectedTaskId || !steerInput) return;
+      const text = steerInput.value.trim();
+      if (!text) {
+        setStatusBanner("Enter guidance or reconsideration instructions first.", true);
+        steerInput.focus();
+        return;
+      }
+      try {
+        await apiPost(`/ui/api/tasks/${encodeURIComponent(state.selectedTaskId)}/instruct`, {
+          instruction: text,
+          reconsider,
+        });
+        steerInput.value = "";
+        setStatusBanner(reconsider ? "Reconsideration sent to agent." : "Guidance delivered to agent.", false);
+        await refreshSelectedTask();
+      } catch (err) {
+        setStatusBanner(`Instruction failed: ${err.message}`, true);
+      }
+    };
+    if (steerForm) {
+      steerForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        sendInstruction(false);
+      });
+    }
+    if (el("chat-reconsider-btn")) {
+      el("chat-reconsider-btn").addEventListener("click", () => sendInstruction(true));
+    }
+
+    if (el("learning-search")) {
+      el("learning-search").addEventListener("input", () => {
+        state.learningSearch = el("learning-search").value || "";
+        renderLearning();
+      });
+    }
+    if (el("learning-category-filter")) {
+      el("learning-category-filter").addEventListener("change", () => {
+        state.learningCategory = el("learning-category-filter").value || "all";
+        renderLearning();
+      });
+    }
+    if (el("edit-lesson-save")) {
+      el("edit-lesson-save").addEventListener("click", async () => {
+        const lid = el("edit-lesson-id") && el("edit-lesson-id").value;
+        if (!lid) return;
+        try {
+          await apiPost(`/ui/api/learning/lessons/${encodeURIComponent(lid)}/edit`, {
+            title: el("edit-lesson-title").value,
+            observation: el("edit-lesson-observation").value,
+            attempt: el("edit-lesson-attempt").value,
+            result: el("edit-lesson-result").value,
+            reusable_lesson: el("edit-lesson-reusable").value,
+          });
+          if (el("lesson-edit-modal")) el("lesson-edit-modal").hidden = true;
+          setStatusBanner("Temporary lesson updated.", false);
+          await refreshLearning();
+        } catch (err) {
+          setStatusBanner(`Save failed: ${err.message}`, true);
+        }
+      });
+    }
+
     const refreshBtn = el("hdr-refresh-btn");
     if (refreshBtn) {
       refreshBtn.addEventListener("click", async () => {
-        await Promise.all([refreshHealth(), refreshTelemetry(), refreshTasks(), refreshScreenshots(), refreshLogs(), refreshGuestFiles()]);
+        await Promise.all([refreshHealth(), refreshTelemetry(), refreshTasks(), refreshScreenshots(), refreshLogs(), refreshGuestFiles(), refreshLearning()]);
         setStatusBanner("Control Room refreshed.", false);
       });
     }
@@ -1333,6 +1778,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       refreshTasks(),
       refreshScreenshots(),
       refreshLogs(),
+      refreshLearning(),
     ]);
     await refreshGuestFiles();
     connectSse();

@@ -184,15 +184,19 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 .cr-badge-danger { color: var(--danger); border-color: rgba(240, 100, 107, 0.45); }
 .cr-badge-muted { color: var(--text-muted); }
 
-/* Main 4-column grid */
+/* Main grid: Telemetry collapsed by default so VM + Agent Chat breathe cleanly */
 .cr-grid {
   display: grid;
-  grid-template-columns: minmax(250px, 18fr) minmax(420px, 42fr) minmax(270px, 21fr) minmax(215px, 15fr);
+  grid-template-columns: minmax(235px, 19fr) minmax(420px, 43fr) minmax(340px, 38fr);
   gap: 10px;
   padding: 10px;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+.cr-grid[data-telemetry="closed"] .cr-telemetry-col { display: none; }
+.cr-grid[data-telemetry="open"] {
+  grid-template-columns: minmax(230px, 18fr) minmax(390px, 40fr) minmax(290px, 25fr) minmax(215px, 17fr);
 }
 
 .cr-col {
@@ -387,6 +391,86 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 .cr-plan-step.active { border-color: var(--accent); background: var(--accent-muted); }
 .cr-trace-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .cr-trace-detail { font-size: 12px; color: var(--text-secondary); word-break: break-word; }
+
+/* Conversational ChatGPT-like Agent Interface */
+.cr-chat-pane { display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto; min-height: 0; }
+.cr-chat-feed { display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 2px; }
+.cr-chat-msg {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cr-role-operator { background: rgba(20, 157, 240, 0.14); border-color: rgba(20, 157, 240, 0.5); align-self: flex-end; max-width: 92%; }
+.cr-role-assistant { background: rgba(53, 212, 122, 0.08); border-color: rgba(53, 212, 122, 0.42); }
+.cr-role-adaptation { background: rgba(230, 180, 81, 0.10); border-color: rgba(230, 180, 81, 0.48); }
+.cr-role-decision { background: rgba(99, 189, 245, 0.09); border-color: rgba(99, 189, 245, 0.4); }
+.cr-role-evidence { background: rgba(16, 185, 129, 0.08); border-color: rgba(16, 185, 129, 0.35); }
+.cr-role-status { background: var(--panel-inset); border-color: var(--border); opacity: 0.94; }
+.cr-chat-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.cr-md-body { font-size: 12.5px; color: var(--text-primary); line-height: 1.48; word-break: break-word; }
+.cr-md-body p { margin: 0 0 5px; }
+.cr-md-body p:last-child { margin-bottom: 0; }
+.cr-md-body ul { margin: 4px 0 4px 16px; padding: 0; }
+.cr-md-body code { font-family: var(--font-mono); font-size: 11px; padding: 1px 4px; border-radius: 4px; background: rgba(255,255,255,0.06); }
+.cr-md-body a { color: var(--accent-bright); text-decoration: underline; }
+.cr-chat-thumbs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.cr-chat-thumb { display: inline-flex; align-items: center; gap: 5px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text-secondary); cursor: pointer; font-size: 11px; }
+.cr-chat-thumb img { width: 42px; height: 28px; object-fit: cover; border-radius: 3px; }
+.cr-steer-form { display: flex; gap: 6px; align-items: center; padding-top: 4px; border-top: 1px solid var(--border); }
+.cr-steer-form .cr-input { flex: 1 1 auto; min-width: 0; }
+
+/* Hierarchical Trace & Collapsed Developer Details */
+.cr-subtask-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-inset);
+  padding: 6px 8px;
+}
+.cr-subtask-card summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.cr-subtask-nested { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); display: flex; flex-direction: column; gap: 6px; }
+.cr-dev-details {
+  margin-top: 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: rgba(11, 17, 24, 0.72);
+}
+.cr-dev-details summary { cursor: pointer; font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+
+/* Learning & Memory Panel */
+.cr-learning-notice {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(99, 189, 245, 0.35);
+  background: rgba(20, 157, 240, 0.08);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.cr-lesson-card, .cr-skill-card {
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cr-skill-group { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.cr-skill-group-title { font-size: 11px; font-weight: 700; color: var(--accent-bright); text-transform: uppercase; letter-spacing: 0.05em; }
+.cr-md-preview { padding: 6px 8px; border-radius: 6px; background: var(--app-bg); border: 1px solid rgba(51, 72, 91, 0.55); }
 
 .cr-logs-controls { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .cr-log-row {

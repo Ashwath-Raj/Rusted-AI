@@ -4,7 +4,8 @@
 //! enabled in workspace dependencies.
 
 use crate::contracts::{
-    ControlRoomEvent, QuickActionKind, SubmitApprovalRequest, SubmitTaskRequest, TaskListQuery,
+    ControlRoomEvent, LearningNoteEditRequest, QuickActionKind, SkillRollbackRequest,
+    SubmitApprovalRequest, SubmitTaskRequest, TaskInstructionRequest, TaskListQuery,
 };
 use crate::error::{ApiError, RedactedErrorResponse};
 use crate::security::{ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
@@ -146,6 +147,30 @@ pub fn build_router(state: AppState) -> Router {
             get(list_task_approvals_handler).post(submit_approval_handler),
         )
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task_handler))
+        .route("/api/v1/tasks/{id}/pause", post(pause_task_handler))
+        .route("/api/v1/tasks/{id}/resume", post(resume_task_handler))
+        .route("/api/v1/tasks/{id}/instruct", post(instruct_task_handler))
+        .route("/api/v1/learning", get(learning_snapshot_handler))
+        .route(
+            "/api/v1/learning/lessons/{id}/promote",
+            post(promote_lesson_handler),
+        )
+        .route(
+            "/api/v1/learning/lessons/{id}/reject",
+            post(reject_lesson_handler),
+        )
+        .route(
+            "/api/v1/learning/lessons/{id}/edit",
+            post(edit_lesson_handler),
+        )
+        .route(
+            "/api/v1/learning/lessons/{id}/delete",
+            post(delete_lesson_handler),
+        )
+        .route(
+            "/api/v1/learning/skills/{id}/rollback",
+            post(rollback_skill_handler),
+        )
         .route(
             "/api/v1/tasks/{id}/artifacts/{artifact_id}",
             get(get_artifact_handler),
@@ -180,6 +205,36 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/ui/api/tasks/{id}/cancel",
             post(ui_api_cancel_task_handler),
+        )
+        .route("/ui/api/tasks/{id}/pause", post(ui_api_pause_task_handler))
+        .route(
+            "/ui/api/tasks/{id}/resume",
+            post(ui_api_resume_task_handler),
+        )
+        .route(
+            "/ui/api/tasks/{id}/instruct",
+            post(ui_api_instruct_task_handler),
+        )
+        .route("/ui/api/learning", get(ui_api_learning_snapshot_handler))
+        .route(
+            "/ui/api/learning/lessons/{id}/promote",
+            post(ui_api_promote_lesson_handler),
+        )
+        .route(
+            "/ui/api/learning/lessons/{id}/reject",
+            post(ui_api_reject_lesson_handler),
+        )
+        .route(
+            "/ui/api/learning/lessons/{id}/edit",
+            post(ui_api_edit_lesson_handler),
+        )
+        .route(
+            "/ui/api/learning/lessons/{id}/delete",
+            post(ui_api_delete_lesson_handler),
+        )
+        .route(
+            "/ui/api/learning/skills/{id}/rollback",
+            post(ui_api_rollback_skill_handler),
         )
         .route(
             "/ui/api/tasks/{id}/approvals",
@@ -287,6 +342,23 @@ async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
       <div id="vm-history-strip" class="cr-history-strip" aria-label="Screenshot History"></div>
     </main>
   </div>
+  <!-- Edit Temporary Learning Note Modal -->
+  <div id="lesson-edit-modal" class="cr-modal-backdrop" hidden>
+    <div class="cr-modal cr-modal-sm" role="dialog" aria-modal="true" aria-label="Edit Temporary Learning Note">
+      <strong>Edit Temporary Brave Lesson</strong>
+      <input id="edit-lesson-id" type="hidden">
+      <label>Title <input id="edit-lesson-title" type="text" class="cr-input" maxlength="200"></label>
+      <label>Observation <textarea id="edit-lesson-observation" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Attempt <textarea id="edit-lesson-attempt" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Result <textarea id="edit-lesson-result" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Reusable Lesson <textarea id="edit-lesson-reusable" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <div class="cr-btn-row cr-btn-row-end">
+        <button type="button" class="cr-btn" data-close-modal="true">Cancel</button>
+        <button type="button" id="edit-lesson-save" class="cr-btn cr-btn-primary">Save Note</button>
+      </div>
+    </div>
+  </div>
+
   <div id="cr-toast" class="cr-toast" hidden></div>
 </body>
 </html>"##
@@ -532,7 +604,8 @@ fn render_control_room_page(
         <span class="cr-pill cr-mono" title="Control Room process uptime">Uptime <span id="hdr-uptime">00:00:00</span></span>
       </div>
       <div class="cr-header-actions">
-        <button type="button" class="cr-btn" disabled title="In progress: global orchestrator pause/resume is not yet exposed by ControlRoomService">Pause</button>
+        <button type="button" id="hdr-pause-btn" class="cr-btn" disabled title="No active task to pause">Pause Task</button>
+        <button type="button" id="hdr-telemetry-btn" class="cr-btn" aria-expanded="false" title="Show or hide System Telemetry drawer">System Telemetry</button>
         <button type="button" id="hdr-refresh-btn" class="cr-btn" title="Refresh all panels and telemetry">Refresh</button>
         <button type="button" id="hdr-settings-btn" class="cr-btn" aria-haspopup="true" title="Runtime settings">Settings</button>
         <button type="button" id="hdr-profile-btn" class="cr-btn" aria-haspopup="true" title="Operator profile">Profile</button>
@@ -560,7 +633,7 @@ fn render_control_room_page(
       <button type="button" class="cr-tab" data-narrow-tab="logs">Logs</button>
     </nav>
 
-    <main id="cr-console-grid" class="cr-grid" data-inspector="activity" data-narrow="vm">
+    <main id="cr-console-grid" class="cr-grid" data-inspector="activity" data-narrow="vm" data-telemetry="closed">
       <!-- Left Column: Tasks, VM Files, Quick Actions, System Health -->
       <aside class="cr-col cr-left-col" aria-label="Tasks and Guest Files">
         <section class="cr-section">
@@ -649,26 +722,78 @@ fn render_control_room_page(
         </div>
       </section>
 
-      <!-- Right Column: AI Activity & Logs -->
+      <!-- Right Column: Conversational Agent Workspace, Hierarchical Plan & Trace, Learning & Memory -->
       <section class="cr-col cr-activity-col" aria-label="AI Activity and Logs">
         <div class="cr-inspector-bar">
           <button type="button" class="cr-tab active" data-inspector-tab="activity">Activity</button>
           <button type="button" class="cr-tab" data-inspector-tab="telemetry">Telemetry</button>
         </div>
-        <div class="cr-panel-head"><span>AI Activity</span></div>
+        <div class="cr-panel-head">
+          <span>AI Activity</span>
+          <div class="cr-btn-row">
+            <span id="chat-task-state-pill" class="cr-badge cr-badge-muted">No task</span>
+            <button type="button" id="chat-pause-btn" class="cr-btn" hidden>Pause</button>
+            <button type="button" id="chat-resume-btn" class="cr-btn cr-btn-primary" hidden>Resume</button>
+          </div>
+        </div>
         <div class="cr-tabs" role="tablist">
-          <button type="button" class="cr-tab active" role="tab" aria-selected="true" data-activity-tab="trace">Trace</button>
+          <button type="button" class="cr-tab active" role="tab" aria-selected="true" data-activity-tab="chat">Chat</button>
           <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="plan">Plan</button>
-          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="reasoning">Reasoning</button>
+          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="trace">Trace</button>
+          <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="learning">Learning</button>
           <button type="button" class="cr-tab" role="tab" aria-selected="false" data-activity-tab="logs">Logs</button>
         </div>
 
         <div id="approvals-banner"></div>
 
         <div class="cr-activity-body">
-          <div id="activity-trace-pane" data-activity-pane="trace"></div>
+          <div id="activity-chat-pane" data-activity-pane="chat" class="cr-chat-pane">
+            <div id="chat-messages" class="cr-chat-feed">
+              <div class="cr-empty">Submit an objective below to collaborate with RUSTED AI.</div>
+            </div>
+            <form id="chat-steer-form" class="cr-steer-form" hidden>
+              <input id="chat-steer-input" type="text" class="cr-input" maxlength="4096" placeholder="Steer active task or ask the agent to reconsider…">
+              <div class="cr-btn-row">
+                <button type="submit" id="chat-steer-btn" class="cr-btn cr-btn-primary">Guide</button>
+                <button type="button" id="chat-reconsider-btn" class="cr-btn" title="Ask the agent to reconsider its current plan">Reconsider</button>
+              </div>
+            </form>
+          </div>
           <div id="activity-plan-pane" data-activity-pane="plan" hidden></div>
-          <div id="activity-reasoning-pane" data-activity-pane="reasoning" hidden></div>
+          <div id="activity-trace-pane" data-activity-pane="trace" hidden>
+            <div id="trace-hierarchical-list" class="cr-section">
+              <div class="cr-empty">Select or submit a task to inspect its hierarchical trace.</div>
+            </div>
+            <details id="developer-details-drawer" class="cr-dev-details">
+              <summary>Developer Details (Raw Audit &amp; Inference Envelopes)</summary>
+              <div id="trace-raw-events" class="cr-section"></div>
+            </details>
+          </div>
+          <div id="activity-learning-pane" data-activity-pane="learning" hidden>
+            <div id="learning-overview-card" class="cr-tcard">
+              <div class="cr-empty">Loading Brave learning memory…</div>
+            </div>
+            <div class="cr-learning-notice">Policy-immutable: saved learning notes cannot modify deterministic Rust policy rules, approvals, or capabilities.</div>
+            <div class="cr-panel-head"><span>Temporary Task Notes</span></div>
+            <div id="learning-lessons-list" class="cr-section"></div>
+            <div class="cr-panel-head"><span>Reusable Brave Skills</span></div>
+            <div class="cr-logs-controls">
+              <input id="learning-search" type="search" class="cr-input" placeholder="Search skills…" aria-label="Search reusable skills">
+              <select id="learning-category-filter" class="cr-select" aria-label="Filter skill category">
+                <option value="all">All Categories</option>
+                <option value="navigation">Brave Navigation</option>
+                <option value="tabs_and_windows">Tabs and Windows</option>
+                <option value="search">Search</option>
+                <option value="image_search">Image Search</option>
+                <option value="scrolling">Scrolling</option>
+                <option value="permissions">Browser Permissions</option>
+                <option value="error_recovery">Error Recovery</option>
+                <option value="download_safety">Download Safety</option>
+                <option value="visual_interaction">Visual Interaction</option>
+              </select>
+            </div>
+            <div id="learning-skills-list" class="cr-section"></div>
+          </div>
           <div id="activity-logs-pane" data-activity-pane="logs" hidden>
             <div class="cr-logs-controls">
               <input id="logs-search" type="search" class="cr-input" placeholder="Search logs…" aria-label="Search logs">
@@ -757,6 +882,23 @@ fn render_control_room_page(
       <div class="cr-btn-row cr-btn-row-end">
         <button type="button" class="cr-btn" data-close-modal="true">Keep Running</button>
         <button type="button" id="confirm-modal-ok" class="cr-btn cr-btn-danger">Cancel Task</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Temporary Learning Note Modal -->
+  <div id="lesson-edit-modal" class="cr-modal-backdrop" hidden>
+    <div class="cr-modal cr-modal-sm" role="dialog" aria-modal="true" aria-label="Edit Temporary Learning Note">
+      <strong>Edit Temporary Brave Lesson</strong>
+      <input id="edit-lesson-id" type="hidden">
+      <label>Title <input id="edit-lesson-title" type="text" class="cr-input" maxlength="200"></label>
+      <label>Observation <textarea id="edit-lesson-observation" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Attempt <textarea id="edit-lesson-attempt" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Result <textarea id="edit-lesson-result" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <label>Reusable Lesson <textarea id="edit-lesson-reusable" class="cr-composer-input" maxlength="4000"></textarea></label>
+      <div class="cr-btn-row cr-btn-row-end">
+        <button type="button" class="cr-btn" data-close-modal="true">Cancel</button>
+        <button type="button" id="edit-lesson-save" class="cr-btn cr-btn-primary">Save Note</button>
       </div>
     </div>
   </div>
@@ -1014,6 +1156,147 @@ async fn ui_api_cancel_task_handler(
     let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
     let summary = state.handler.service().cancel_task(&task_id).await?;
     Ok(Json(summary).into_response())
+}
+
+fn validate_learning_id(raw: &str, label: &str) -> Result<String, ApiRejection> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiRejection(ApiError::InvalidRequest {
+            message: format!("invalid {label} identifier"),
+        }));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn ui_api_pause_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state.handler.service().pause_task(&task_id).await?;
+    Ok(Json(summary).into_response())
+}
+
+async fn ui_api_resume_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state.handler.service().resume_task(&task_id).await?;
+    Ok(Json(summary).into_response())
+}
+
+async fn ui_api_instruct_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<TaskInstructionRequest>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    req.validate()?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state
+        .handler
+        .service()
+        .send_task_instruction(&task_id, req)
+        .await?;
+    Ok(Json(summary).into_response())
+}
+
+async fn ui_api_learning_snapshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let snap = state.handler.service().get_learning_snapshot().await?;
+    Ok(Json(snap).into_response())
+}
+
+async fn ui_api_promote_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let skill = state
+        .handler
+        .service()
+        .promote_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(skill).into_response())
+}
+
+async fn ui_api_reject_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let lesson = state
+        .handler
+        .service()
+        .reject_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(lesson).into_response())
+}
+
+async fn ui_api_edit_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<LearningNoteEditRequest>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    req.validate()?;
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let lesson = state
+        .handler
+        .service()
+        .edit_learning_lesson(&lesson_id, req)
+        .await?;
+    Ok(Json(lesson).into_response())
+}
+
+async fn ui_api_delete_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    state
+        .handler
+        .service()
+        .delete_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "deleted": lesson_id })).into_response())
+}
+
+async fn ui_api_rollback_skill_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SkillRollbackRequest>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    let skill_id = validate_learning_id(&raw_id, "skill_id")?;
+    let skill = state
+        .handler
+        .service()
+        .rollback_learning_skill(&skill_id, req)
+        .await?;
+    Ok(Json(skill).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1457,6 +1740,114 @@ async fn cancel_task_handler(
     let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
     let summary = state.handler.service().cancel_task(&task_id).await?;
     Ok(Json(VersionedContract::new(summary)))
+}
+
+async fn pause_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+) -> Result<Json<VersionedContract<crate::TaskSummary>>, ApiRejection> {
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state.handler.service().pause_task(&task_id).await?;
+    Ok(Json(VersionedContract::new(summary)))
+}
+
+async fn resume_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+) -> Result<Json<VersionedContract<crate::TaskSummary>>, ApiRejection> {
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state.handler.service().resume_task(&task_id).await?;
+    Ok(Json(VersionedContract::new(summary)))
+}
+
+async fn instruct_task_handler(
+    State(state): State<AppState>,
+    Path(raw_task_id): Path<String>,
+    Json(req): Json<TaskInstructionRequest>,
+) -> Result<Json<VersionedContract<crate::TaskSummary>>, ApiRejection> {
+    req.validate()?;
+    let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
+    let summary = state
+        .handler
+        .service()
+        .send_task_instruction(&task_id, req)
+        .await?;
+    Ok(Json(VersionedContract::new(summary)))
+}
+
+async fn learning_snapshot_handler(
+    State(state): State<AppState>,
+) -> Result<Json<VersionedContract<rusted_types::LearningMemorySnapshot>>, ApiRejection> {
+    let snap = state.handler.service().get_learning_snapshot().await?;
+    Ok(Json(VersionedContract::new(snap)))
+}
+
+async fn promote_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<VersionedContract<rusted_types::ReusableSkill>>, ApiRejection> {
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let skill = state
+        .handler
+        .service()
+        .promote_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(VersionedContract::new(skill)))
+}
+
+async fn reject_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<VersionedContract<rusted_types::TemporaryLesson>>, ApiRejection> {
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let lesson = state
+        .handler
+        .service()
+        .reject_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(VersionedContract::new(lesson)))
+}
+
+async fn edit_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<LearningNoteEditRequest>,
+) -> Result<Json<VersionedContract<rusted_types::TemporaryLesson>>, ApiRejection> {
+    req.validate()?;
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    let lesson = state
+        .handler
+        .service()
+        .edit_learning_lesson(&lesson_id, req)
+        .await?;
+    Ok(Json(VersionedContract::new(lesson)))
+}
+
+async fn delete_lesson_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<VersionedContract<bool>>, ApiRejection> {
+    let lesson_id = validate_learning_id(&raw_id, "lesson_id")?;
+    state
+        .handler
+        .service()
+        .delete_learning_lesson(&lesson_id)
+        .await?;
+    Ok(Json(VersionedContract::new(true)))
+}
+
+async fn rollback_skill_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<SkillRollbackRequest>,
+) -> Result<Json<VersionedContract<rusted_types::ReusableSkill>>, ApiRejection> {
+    let skill_id = validate_learning_id(&raw_id, "skill_id")?;
+    let skill = state
+        .handler
+        .service()
+        .rollback_learning_skill(&skill_id, req)
+        .await?;
+    Ok(Json(VersionedContract::new(skill)))
 }
 
 async fn get_artifact_handler(
@@ -2174,6 +2565,86 @@ mod tests {
         let status_json = serde_json::to_string(&VersionedContract::new(status_ev))?;
         assert!(status_json.contains("\"event\":\"vm_display_status_changed\""));
         assert!(status_json.contains("\"live\""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn phase5_control_room_exposes_chat_default_collapsed_telemetry_and_learning_routes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+
+        // 1. Default HTML shell opens Chat tab, collapses Developer Details and Telemetry drawer.
+        let home_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8484")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(home_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(home_resp.into_body(), 1024 * 1024).await?;
+        let html = String::from_utf8(body.to_vec())?;
+        assert!(html.contains(r#"data-activity-tab="chat""#));
+        assert!(html.contains(r#"data-telemetry="closed""#));
+        assert!(html.contains(r#"id="activity-chat-pane""#));
+        assert!(html.contains(r#"id="developer-details-drawer" class="cr-dev-details""#));
+        assert!(!html.contains(r#"id="developer-details-drawer" class="cr-dev-details" open"#));
+        assert!(html.contains(r#"id="activity-learning-pane""#));
+
+        // 2. Learning endpoint requires session auth for UI API and bearer for /api/v1.
+        let unauth_learning = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/ui/api/learning")
+                    .header(header::HOST, "127.0.0.1:8484")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(unauth_learning.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_learning = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/ui/api/learning")
+                    .header(header::HOST, "127.0.0.1:8484")
+                    .header(
+                        header::COOKIE,
+                        format!("rusted_session={TEST_SESSION_TOKEN}"),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(auth_learning.status(), StatusCode::OK);
+
+        // 3. Path traversal in learning lesson ID is rejected.
+        let marker = r#"<meta name="csrf-token" content=""#;
+        let start = html.find(marker).ok_or("missing csrf")? + marker.len();
+        let end = html[start..].find('"').ok_or("unterminated csrf")?;
+        let csrf = &html[start..start + end];
+
+        let bad_lesson = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/ui/api/learning/lessons/..%2Fetc/promote")
+                    .header(header::HOST, "127.0.0.1:8484")
+                    .header(header::ORIGIN, "http://127.0.0.1:8484")
+                    .header(
+                        header::COOKIE,
+                        format!("rusted_session={TEST_SESSION_TOKEN}"),
+                    )
+                    .header("x-csrf-token", csrf)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(bad_lesson.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 }
