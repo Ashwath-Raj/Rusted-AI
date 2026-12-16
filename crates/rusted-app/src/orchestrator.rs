@@ -34,9 +34,9 @@ use rusted_types::{
     ToolDefinition, ToolExecutionResult, ToolExecutionStatus, ToolProposal,
 };
 use rusted_vm::{
-    DisplayObserverEvent, DisplayStreamStatus, GuestExecRequest as VmGuestExecRequest,
-    GuestRuntimeClient, GuiAction as VmGuiAction, MouseButton as VmMouseButton,
-    NetworkEgressState as VmNetworkEgressState, VmError, VmFuture,
+    GuestExecRequest as VmGuestExecRequest, GuestRuntimeClient, GuiAction as VmGuiAction,
+    MouseButton as VmMouseButton, NetworkEgressState as VmNetworkEgressState,
+    PROTOTYPE_PERSISTENT_EGRESS_PROFILE, VmError, VmFuture,
 };
 use rusted_workspace::{
     CanonicalHostDir, ContentHash, GrantId, StagedWorkspace, StagingLimits, WorkspaceAccessMode,
@@ -780,26 +780,30 @@ struct ActiveTaskEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushScreenshotOutcome {
     Stored,
-    Duplicate,
     TooLarge,
 }
 
-/// Byte-bounded rolling screenshot ring buffer for the Control Room live view.
+/// Bounded rolling screenshot ring buffer for the Control Room live timeline.
+///
+/// Primary retention policy is `max_entries` (100 frames by default); `max_bytes`
+/// (512 MiB by default) and `max_frame_bytes` provide memory safety ceilings.
 #[derive(Debug)]
 struct ScreenshotRingBuffer {
     entries: VecDeque<(VmScreenshotEntry, Vec<u8>)>,
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
+    max_frame_bytes: usize,
 }
 
 impl ScreenshotRingBuffer {
-    fn new(max_bytes: usize, max_entries: usize) -> Self {
+    fn new(max_bytes: usize, max_entries: usize, max_frame_bytes: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
+            entries: VecDeque::with_capacity(max_entries.min(128)),
             total_bytes: 0,
             max_bytes,
             max_entries,
+            max_frame_bytes,
         }
     }
 
@@ -815,6 +819,7 @@ impl ScreenshotRingBuffer {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.total_bytes = 0;
     }
 
@@ -836,19 +841,16 @@ impl ScreenshotRingBuffer {
     }
 
     fn push_frame(&mut self, entry: VmScreenshotEntry, bytes: Vec<u8>) -> PushScreenshotOutcome {
-        if self
-            .entries
-            .front()
-            .is_some_and(|(_, prev)| prev.as_slice() == bytes.as_slice())
-        {
-            return PushScreenshotOutcome::Duplicate;
-        }
         let frame_len = bytes.len();
-        if self.max_bytes == 0 || self.max_entries == 0 || frame_len > self.max_bytes {
+        if self.max_bytes == 0
+            || self.max_entries == 0
+            || frame_len > self.max_frame_bytes
+            || frame_len > self.max_bytes
+        {
             return PushScreenshotOutcome::TooLarge;
         }
-        while self.total_bytes.saturating_add(frame_len) > self.max_bytes
-            || self.entries.len() >= self.max_entries
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(frame_len) > self.max_bytes
         {
             if let Some((_, evicted)) = self.entries.pop_back() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
@@ -859,16 +861,6 @@ impl ScreenshotRingBuffer {
         self.total_bytes = self.total_bytes.saturating_add(frame_len);
         self.entries.push_front((entry, bytes));
         PushScreenshotOutcome::Stored
-    }
-}
-
-const fn map_display_stream_status(status: DisplayStreamStatus) -> VmDisplayStreamStatus {
-    match status {
-        DisplayStreamStatus::Disconnected => VmDisplayStreamStatus::Disconnected,
-        DisplayStreamStatus::Connecting => VmDisplayStreamStatus::Connecting,
-        DisplayStreamStatus::Live => VmDisplayStreamStatus::Live,
-        DisplayStreamStatus::Reconnecting => VmDisplayStreamStatus::Reconnecting,
-        DisplayStreamStatus::Unavailable => VmDisplayStreamStatus::Unavailable,
     }
 }
 
@@ -902,7 +894,7 @@ fn store_screenshot_in_ring(
     screenshot_seq: &AtomicU64,
     shot: ImageInput,
     source: &str,
-) -> Option<(VmScreenshotEntry, bool)> {
+) -> Option<VmScreenshotEntry> {
     let entry = build_screenshot_entry(screenshot_seq, &shot, source);
     let outcome = if let Ok(mut guard) = ring.lock() {
         guard.push_frame(entry.clone(), shot.bytes)
@@ -910,8 +902,7 @@ fn store_screenshot_in_ring(
         return None;
     };
     match outcome {
-        PushScreenshotOutcome::Stored => Some((entry, true)),
-        PushScreenshotOutcome::Duplicate => Some((entry, false)),
+        PushScreenshotOutcome::Stored => Some(entry),
         PushScreenshotOutcome::TooLarge => None,
     }
 }
@@ -926,6 +917,84 @@ struct InferenceRunMetrics {
     last_completion_tokens: Option<u32>,
     last_load_ms: Option<u64>,
     last_run_epoch_secs: Option<u64>,
+}
+
+/// Serializes QMP screenshot captures across task tool execution, manual operator captures,
+/// and the 5-second background scheduler so QMP `screendump` calls never overlap.
+struct SerializedScreenshotGuestClient {
+    inner: Arc<dyn GuestRuntimeClient>,
+    qmp_capture_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl GuestRuntimeClient for SerializedScreenshotGuestClient {
+    fn capture_screenshot(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<ImageInput, VmError>> {
+        Box::pin(async move {
+            let _guard = self.qmp_capture_lock.lock().await;
+            self.inner.capture_screenshot(max_bytes, timeout).await
+        })
+    }
+
+    fn send_gui_action(
+        &self,
+        action: &VmGuiAction,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        self.inner.send_gui_action(action, timeout)
+    }
+
+    fn exec_guest_command(
+        &self,
+        req: &VmGuestExecRequest,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_vm::GuestExecResponse, VmError>> {
+        self.inner.exec_guest_command(req, timeout)
+    }
+
+    fn transfer_to_guest(
+        &self,
+        staging_dir: &Path,
+        guest_dest: &str,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        self.inner
+            .transfer_to_guest(staging_dir, guest_dest, timeout)
+    }
+
+    fn transfer_from_guest(
+        &self,
+        guest_src: &str,
+        return_dir: &Path,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        self.inner
+            .transfer_from_guest(guest_src, return_dir, timeout)
+    }
+
+    fn egress_state(&self) -> VmNetworkEgressState {
+        self.inner.egress_state()
+    }
+
+    fn set_egress_state(&self, state: VmNetworkEgressState) {
+        self.inner.set_egress_state(state);
+    }
+
+    fn try_set_egress_state(&self, state: VmNetworkEgressState) -> Result<(), VmError> {
+        self.inner.try_set_egress_state(state)
+    }
+
+    fn is_host_firewall_enforced(&self) -> bool {
+        self.inner.is_host_firewall_enforced()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CaptureScheduleTimes {
+    last_epoch_secs: Option<u64>,
+    next_epoch_secs: Option<u64>,
 }
 
 /// Composed Control Room application service implementing [`rusted_api::ControlRoomService`].
@@ -949,8 +1018,10 @@ pub struct ComposedTaskService {
     screenshots: Arc<Mutex<ScreenshotRingBuffer>>,
     screenshot_seq: Arc<AtomicU64>,
     display_stream_status: Arc<Mutex<VmDisplayStreamStatus>>,
-    observer_task: Mutex<Option<JoinHandle<()>>>,
-    observer_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    scheduler_task: Mutex<Option<JoinHandle<()>>>,
+    scheduler_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    qmp_capture_lock: Arc<tokio::sync::Mutex<()>>,
+    capture_schedule_times: Arc<Mutex<CaptureScheduleTimes>>,
     logs: Arc<Mutex<VecDeque<ControlRoomLogEntry>>>,
     log_seq: Arc<AtomicU64>,
     cpu_sample: Mutex<Option<(u64, u64)>>,
@@ -1015,8 +1086,20 @@ impl ComposedTaskService {
             ),
         );
 
+        if config.vm.network_egress_enabled
+            && !matches!(
+                guest_client.egress_state(),
+                VmNetworkEgressState::Enabled { .. }
+            )
+        {
+            let _ = guest_client.try_set_egress_state(VmNetworkEgressState::Enabled {
+                profile_id: PROTOTYPE_PERSISTENT_EGRESS_PROFILE.to_string(),
+            });
+        }
+
         let max_buf_bytes = config.control_room.max_screenshot_buffer_bytes;
         let max_buf_entries = config.control_room.max_screenshot_buffer_entries;
+        let max_frame_bytes = config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
         let service = Self {
             config,
             inference,
@@ -1037,18 +1120,21 @@ impl ComposedTaskService {
             screenshots: Arc::new(Mutex::new(ScreenshotRingBuffer::new(
                 max_buf_bytes,
                 max_buf_entries,
+                max_frame_bytes,
             ))),
             screenshot_seq: Arc::new(AtomicU64::new(1)),
             display_stream_status: Arc::new(Mutex::new(VmDisplayStreamStatus::Disconnected)),
-            observer_task: Mutex::new(None),
-            observer_cancel_tx: Mutex::new(None),
+            scheduler_task: Mutex::new(None),
+            scheduler_cancel_tx: Mutex::new(None),
+            qmp_capture_lock: Arc::new(tokio::sync::Mutex::new(())),
+            capture_schedule_times: Arc::new(Mutex::new(CaptureScheduleTimes::default())),
             logs,
             log_seq,
             cpu_sample: Mutex::new(read_proc_stat_sample()),
             inference_metrics: Arc::new(Mutex::new(InferenceRunMetrics::default())),
         };
         if vm_ready {
-            service.start_display_observer();
+            service.start_screenshot_scheduler();
         }
         Ok(service)
     }
@@ -1064,14 +1150,19 @@ impl ComposedTaskService {
     pub fn set_vm_ready(&self, ready: bool) {
         self.vm_ready.store(ready, Ordering::Release);
         if ready {
-            self.start_display_observer();
+            self.start_screenshot_scheduler();
         } else {
-            self.stop_display_observer(true);
+            self.stop_screenshot_scheduler(true);
         }
     }
 
-    fn start_display_observer(&self) {
-        self.stop_display_observer(false);
+    fn start_screenshot_scheduler(&self) {
+        if let Ok(guard) = self.scheduler_task.lock()
+            && guard.as_ref().is_some_and(|h| !h.is_finished())
+        {
+            // Keep single scheduler instance alive on repeated readiness notifications.
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -1090,80 +1181,134 @@ impl ComposedTaskService {
         let screenshots = Arc::clone(&self.screenshots);
         let screenshot_seq = Arc::clone(&self.screenshot_seq);
         let display_stream_status = Arc::clone(&self.display_stream_status);
+        let qmp_capture_lock = Arc::clone(&self.qmp_capture_lock);
+        let capture_schedule_times = Arc::clone(&self.capture_schedule_times);
         let events_tx = self.events_tx.clone();
+        let logs = Arc::clone(&self.logs);
+        let log_seq = Arc::clone(&self.log_seq);
         let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
+        let interval_secs = self.config.control_room.screenshot_interval_secs.max(1);
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        if let Ok(mut guard) = self.observer_cancel_tx.lock() {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        if let Ok(mut guard) = self.scheduler_cancel_tx.lock() {
             *guard = Some(cancel_tx);
         }
 
         let join = handle.spawn(async move {
-            let mut sub = match guest_client.subscribe_display_changes(cancel_rx).await {
-                Ok(sub) => sub,
-                Err(err) => {
-                    let detail = Some(err.to_string());
-                    if let Ok(mut guard) = display_stream_status.lock() {
-                        *guard = VmDisplayStreamStatus::Unavailable;
-                    }
-                    let _ = events_tx.send(ControlRoomEvent::VmDisplayStatusChanged {
-                        status: VmDisplayStreamStatus::Unavailable,
-                        detail,
-                    });
-                    return;
-                }
-            };
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            while let Some(ev) = sub.rx.recv().await {
-                if !vm_ready.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire) {
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                if !vm_ready.load(Ordering::Acquire)
+                    || shutting_down.load(Ordering::Acquire)
+                    || *cancel_rx.borrow()
+                {
                     break;
                 }
-                match ev {
-                    DisplayObserverEvent::Status { status, detail } => {
-                        let mapped = map_display_stream_status(status);
-                        if let Ok(mut guard) = display_stream_status.lock() {
-                            *guard = mapped;
-                        }
-                        let _ = events_tx.send(ControlRoomEvent::VmDisplayStatusChanged {
-                            status: mapped,
-                            detail,
-                        });
+
+                // Single-flight lock ensures scheduled and manual QMP captures never overlap.
+                let Ok(_cap_guard) = qmp_capture_lock.try_lock() else {
+                    let now = epoch_secs();
+                    if let Ok(mut tguard) = capture_schedule_times.lock() {
+                        tguard.next_epoch_secs = Some(now.saturating_add(interval_secs));
                     }
-                    DisplayObserverEvent::DisplayChanged(change) => {
-                        let shot = match guest_client
-                            .capture_screenshot(max_bytes, Duration::from_secs(5))
-                            .await
-                        {
-                            Ok(shot) => shot,
-                            Err(qmp_err) => {
-                                match capture_guest_xwd_screenshot(&*guest_client, max_bytes).await
-                                {
-                                    Ok(xwd) => xwd,
-                                    Err(xwd_err) => {
-                                        warn!(
-                                            seq = change.seq,
-                                            qmp_error = %qmp_err,
-                                            xwd_error = %xwd_err,
-                                            "event-driven display capture failed"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
-                        if let Some((entry, true)) = store_screenshot_in_ring(
+                    continue;
+                };
+
+                let qmp_timeout = Duration::from_secs(interval_secs.clamp(2, 5));
+                let cap_res = guest_client.capture_screenshot(max_bytes, qmp_timeout).await;
+                drop(_cap_guard);
+
+                if !vm_ready.load(Ordering::Acquire)
+                    || shutting_down.load(Ordering::Acquire)
+                    || *cancel_rx.borrow()
+                {
+                    break;
+                }
+
+                let now = epoch_secs();
+                match cap_res {
+                    Ok(shot) => {
+                        let stored = store_screenshot_in_ring(
                             &screenshots,
                             &screenshot_seq,
                             shot,
-                            "observer",
-                        ) {
+                            "scheduler",
+                        );
+                        if let Some(entry) = stored {
+                            let next_at = now.saturating_add(interval_secs);
+                            if let Ok(mut tguard) = capture_schedule_times.lock() {
+                                tguard.last_epoch_secs = Some(entry.captured_at_epoch_secs);
+                                tguard.next_epoch_secs = Some(next_at);
+                            }
+                            let changed_to_live = if let Ok(mut guard) = display_stream_status.lock()
+                            {
+                                let prev = *guard;
+                                *guard = VmDisplayStreamStatus::Live;
+                                prev != VmDisplayStreamStatus::Live
+                            } else {
+                                false
+                            };
+                            if changed_to_live {
+                                let _ = events_tx.send(ControlRoomEvent::VmDisplayStatusChanged {
+                                    status: VmDisplayStreamStatus::Live,
+                                    detail: None,
+                                });
+                            }
                             let _ = events_tx.send(ControlRoomEvent::VmScreenshotCaptured(entry));
+                        } else {
+                            let next_at = now.saturating_add(interval_secs);
+                            if let Ok(mut tguard) = capture_schedule_times.lock() {
+                                tguard.next_epoch_secs = Some(next_at);
+                            }
+                            if let Ok(mut guard) = display_stream_status.lock() {
+                                *guard = VmDisplayStreamStatus::CaptureFailed;
+                            }
+                            let detail = "scheduled screenshot exceeded configured frame/buffer size limit".to_string();
+                            push_log_entry(&logs, &log_seq, LogSeverity::Warn, "vm", None, detail.clone());
+                            let _ = events_tx.send(ControlRoomEvent::VmDisplayStatusChanged {
+                                status: VmDisplayStreamStatus::CaptureFailed,
+                                detail: Some(detail),
+                            });
                         }
+                    }
+                    Err(err) => {
+                        let next_at = now.saturating_add(interval_secs);
+                        if let Ok(mut tguard) = capture_schedule_times.lock() {
+                            tguard.next_epoch_secs = Some(next_at);
+                        }
+                        let detail = format!("scheduled QMP screenshot capture failed: {err}");
+                        warn!(error = %err, "scheduled QMP screenshot capture failed; retaining prior history and retrying on next tick");
+                        push_log_entry(
+                            &logs,
+                            &log_seq,
+                            LogSeverity::Warn,
+                            "vm",
+                            None,
+                            detail.clone(),
+                        );
+                        if let Ok(mut guard) = display_stream_status.lock() {
+                            *guard = VmDisplayStreamStatus::CaptureFailed;
+                        }
+                        let _ = events_tx.send(ControlRoomEvent::VmDisplayStatusChanged {
+                            status: VmDisplayStreamStatus::CaptureFailed,
+                            detail: Some(detail),
+                        });
                     }
                 }
             }
 
-            drop(sub);
+            if let Ok(mut tguard) = capture_schedule_times.lock() {
+                *tguard = CaptureScheduleTimes::default();
+            }
             if let Ok(mut guard) = display_stream_status.lock() {
                 *guard = VmDisplayStreamStatus::Disconnected;
             }
@@ -1173,21 +1318,24 @@ impl ComposedTaskService {
             });
         });
 
-        if let Ok(mut guard) = self.observer_task.lock() {
+        if let Ok(mut guard) = self.scheduler_task.lock() {
             *guard = Some(join);
         }
     }
 
-    fn stop_display_observer(&self, clear_screenshots: bool) {
-        if let Ok(mut guard) = self.observer_cancel_tx.lock()
+    fn stop_screenshot_scheduler(&self, clear_screenshots: bool) {
+        if let Ok(mut guard) = self.scheduler_cancel_tx.lock()
             && let Some(cancel_tx) = guard.take()
         {
             let _ = cancel_tx.send(true);
         }
-        if let Ok(mut guard) = self.observer_task.lock()
+        if let Ok(mut guard) = self.scheduler_task.lock()
             && let Some(handle) = guard.take()
         {
             handle.abort();
+        }
+        if let Ok(mut tguard) = self.capture_schedule_times.lock() {
+            *tguard = CaptureScheduleTimes::default();
         }
         if clear_screenshots && let Ok(mut guard) = self.screenshots.lock() {
             guard.clear();
@@ -1301,7 +1449,7 @@ impl ComposedTaskService {
     /// Cancels all active tasks and awaits bounded task completion for graceful shutdown.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), ApiError> {
         self.shutting_down.store(true, Ordering::Release);
-        self.stop_display_observer(true);
+        self.stop_screenshot_scheduler(true);
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
             let mut extracted = Vec::new();
@@ -1347,6 +1495,7 @@ impl ComposedTaskService {
         ctx.allow_network_egress_via_approval = true;
         if self.config.vm.network_egress_enabled {
             ctx.network_egress_enabled = true;
+            ctx.persistent_network_egress = true;
             ctx.granted_capabilities
                 .insert(Capability::GuestNetworkEgress);
         }
@@ -1525,8 +1674,13 @@ impl ControlRoomService for ComposedTaskService {
                 .map_err(map_storage_err)?;
 
             let policy_context = self.build_policy_context(grant.as_ref());
+            let serialized_guest: Arc<dyn GuestRuntimeClient> =
+                Arc::new(SerializedScreenshotGuestClient {
+                    inner: Arc::clone(&self.guest_client),
+                    qmp_capture_lock: Arc::clone(&self.qmp_capture_lock),
+                });
             let backend = Arc::new(VmGuestRuntimeBackend::new(
-                Arc::clone(&self.guest_client),
+                serialized_guest,
                 Arc::clone(&self.workspace_broker),
                 grant,
                 self.config.workspace.staging_dir.join(task_id.as_str()),
@@ -2215,6 +2369,11 @@ impl ControlRoomService for ComposedTaskService {
                 inference_ready,
             );
             report.display_stream_status = display_stream_status;
+            report.capture_interval_secs = self.config.control_room.screenshot_interval_secs;
+            if let Ok(tguard) = self.capture_schedule_times.lock() {
+                report.last_capture_epoch_secs = tguard.last_epoch_secs;
+                report.next_capture_epoch_secs = tguard.next_epoch_secs;
+            }
             Ok(report)
         })
     }
@@ -2297,20 +2456,25 @@ impl ControlRoomService for ComposedTaskService {
                 });
             }
             let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
-            let shot = match capture_guest_xwd_screenshot(&*self.guest_client, max_bytes).await {
-                Ok(xwd_shot) => xwd_shot,
-                Err(xwd_err) => {
-                    warn!(error = %xwd_err, "guest XWD screenshot failed; falling back to QMP screendump");
-                    self.guest_client
-                        .capture_screenshot(max_bytes, Duration::from_secs(5))
+            let _cap_guard = self.qmp_capture_lock.lock().await;
+            let shot = match self
+                .guest_client
+                .capture_screenshot(max_bytes, Duration::from_secs(5))
+                .await
+            {
+                Ok(qmp_shot) => qmp_shot,
+                Err(qmp_err) => {
+                    warn!(error = %qmp_err, "manual QMP screendump failed; trying XWD fallback");
+                    capture_guest_xwd_screenshot(&*self.guest_client, max_bytes)
                         .await
-                        .map_err(|err| ApiError::ServiceUnavailable {
+                        .map_err(|xwd_err| ApiError::ServiceUnavailable {
                             message: format!(
-                                "screenshot capture failed (xwd: {xwd_err}; qmp: {err})"
+                                "screenshot capture failed (qmp: {qmp_err}; xwd: {xwd_err})"
                             ),
                         })?
                 }
             };
+            drop(_cap_guard);
             let Some(entry) = self.store_screenshot(shot, "manual") else {
                 return Err(ApiError::ServiceUnavailable {
                     message: "screenshot exceeds rolling buffer limit".to_string(),
@@ -2453,13 +2617,11 @@ impl ControlRoomService for ComposedTaskService {
 
 impl ComposedTaskService {
     fn store_screenshot(&self, shot: ImageInput, source: &str) -> Option<VmScreenshotEntry> {
-        let (entry, stored) =
+        let entry =
             store_screenshot_in_ring(&self.screenshots, &self.screenshot_seq, shot, source)?;
-        if stored {
-            let _ = self
-                .events_tx
-                .send(ControlRoomEvent::VmScreenshotCaptured(entry.clone()));
-        }
+        let _ = self
+            .events_tx
+            .send(ControlRoomEvent::VmScreenshotCaptured(entry.clone()));
         Some(entry)
     }
 
@@ -3633,7 +3795,7 @@ async fn run_task_loop_inner(
                 let now = epoch_secs();
 
                 let settle_delay = if ctx.vm_ready.load(Ordering::Acquire) {
-                    Duration::from_millis(4_500)
+                    Duration::from_millis(6_500)
                 } else {
                     Duration::from_millis(10)
                 };
@@ -3911,13 +4073,40 @@ async fn run_task_loop_inner(
                 .unwrap_or_else(|err| format!("tool result serialization failed: {err}"));
             messages.push(InferenceMessage::tool_result(tool_call_id, result_json));
         }
-        for (step_id, screenshot) in screenshot_observations {
+        append_screenshot_observations(&mut messages, screenshot_observations);
+    }
+}
+
+/// Appends new screenshot observations to `messages` while pruning superseded
+/// prior images so accumulated vision tokens do not exceed the model's context
+/// window (`2048`) or `mistral.rs` `max_num_images` limit (`1`).
+fn append_screenshot_observations(
+    messages: &mut Vec<InferenceMessage>,
+    observations: Vec<(PlanStepId, ImageInput)>,
+) {
+    let total = observations.len();
+    if total == 0 {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        msg.images.clear();
+    }
+    for (idx, (step_id, screenshot)) in observations.into_iter().enumerate() {
+        let is_latest = idx + 1 == total;
+        if is_latest {
             messages.push(InferenceMessage::with_images(
                 InferenceRole::User,
                 format!(
                     "Guest screenshot observation after {step_id}; inspect the current guest state."
                 ),
                 vec![screenshot],
+            ));
+        } else {
+            messages.push(InferenceMessage::text(
+                InferenceRole::User,
+                format!(
+                    "Guest screenshot observation after {step_id} (superseded by newer frame)."
+                ),
             ));
         }
     }
@@ -5775,9 +5964,9 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_ring_buffer_evicts_oldest_under_byte_cap_and_dedups()
+    fn screenshot_ring_buffer_retains_100_evicts_101st_and_accounts_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut ring = ScreenshotRingBuffer::new(100, 10);
+        let mut ring = ScreenshotRingBuffer::new(512 * 1024 * 1024, 100, 1024);
         let make_entry = |id: &str, len: usize| VmScreenshotEntry {
             screenshot_id: id.to_string(),
             captured_at_epoch_secs: 1,
@@ -5785,53 +5974,277 @@ mod tests {
             width: Some(1),
             height: Some(1),
             byte_len: len as u64,
-            source: "observer".to_string(),
+            source: "scheduler".to_string(),
         };
 
+        // Insert 100 frames (40 bytes each) -> all 100 retained, exact byte accounting.
+        for i in 1..=100 {
+            assert_eq!(
+                ring.push_frame(make_entry(&format!("shot-{i}"), 40), vec![i as u8; 40]),
+                PushScreenshotOutcome::Stored
+            );
+        }
+        assert_eq!(ring.len(), 100);
+        assert_eq!(ring.total_bytes(), 4000);
+
+        // Oversized single frame is rejected safely without altering retained history.
         assert_eq!(
-            ring.push_frame(make_entry("shot-1", 40), vec![1_u8; 40]),
+            ring.push_frame(make_entry("shot-huge", 2048), vec![9_u8; 2048]),
+            PushScreenshotOutcome::TooLarge
+        );
+        assert_eq!(ring.len(), 100);
+        assert_eq!(ring.total_bytes(), 4000);
+
+        // 101st insert evicts exactly the oldest ("shot-1"), newest at front ("shot-101").
+        assert_eq!(
+            ring.push_frame(make_entry("shot-101", 40), vec![101_u8; 40]),
             PushScreenshotOutcome::Stored
         );
-        // Duplicate consecutive frame is skipped.
+        assert_eq!(ring.len(), 100);
+        assert_eq!(ring.total_bytes(), 4000);
+        let listed = ring.list();
         assert_eq!(
-            ring.push_frame(make_entry("shot-dup", 40), vec![1_u8; 40]),
-            PushScreenshotOutcome::Duplicate
+            listed.first().map(|e| e.screenshot_id.as_str()),
+            Some("shot-101")
         );
-        assert_eq!(ring.len(), 1);
-        assert_eq!(ring.total_bytes(), 40);
-
         assert_eq!(
-            ring.push_frame(make_entry("shot-2", 40), vec![2_u8; 40]),
-            PushScreenshotOutcome::Stored
+            listed.last().map(|e| e.screenshot_id.as_str()),
+            Some("shot-2")
         );
-        assert_eq!(ring.total_bytes(), 80);
+        assert!(ring.get("shot-1").is_none());
 
-        // Adding 40 more bytes exceeds 100-byte cap and evicts oldest ("shot-1").
-        assert_eq!(
-            ring.push_frame(make_entry("shot-3", 40), vec![3_u8; 40]),
-            PushScreenshotOutcome::Stored
-        );
-        assert_eq!(ring.total_bytes(), 80);
-        let listed: Vec<String> = ring.list().into_iter().map(|e| e.screenshot_id).collect();
-        assert_eq!(listed, vec!["shot-3", "shot-2"]);
-
+        // Clear releases retained memory cleanly.
         ring.clear();
         assert_eq!(ring.len(), 0);
         assert_eq!(ring.total_bytes(), 0);
+
+        // Secondary total-byte ceiling also evicts oldest when exceeded.
+        let mut small_cap = ScreenshotRingBuffer::new(100, 100, 100);
+        assert_eq!(
+            small_cap.push_frame(make_entry("b-1", 60), vec![1_u8; 60]),
+            PushScreenshotOutcome::Stored
+        );
+        assert_eq!(
+            small_cap.push_frame(make_entry("b-2", 60), vec![2_u8; 60]),
+            PushScreenshotOutcome::Stored
+        );
+        assert_eq!(small_cap.len(), 1);
+        assert_eq!(small_cap.total_bytes(), 60);
+        assert_eq!(small_cap.list()[0].screenshot_id, "b-2");
         Ok(())
     }
 
     #[tokio::test]
-    async fn display_observer_emits_sse_screenshots_and_clears_on_vm_offline()
+    async fn scheduler_captures_without_overlap_recovers_from_failure_and_clears_on_vm_offline()
     -> Result<(), Box<dyn std::error::Error>> {
-        use rusted_vm::display_observer::DisplayChangeReason;
-        use rusted_vm::{DisplayChangeNotification, DisplayObserverSubscription};
+        use std::sync::atomic::AtomicUsize;
 
-        struct ObserverMockGuest {
-            rx: Mutex<Option<tokio::sync::mpsc::Receiver<DisplayObserverEvent>>>,
+        struct SchedulerMockGuest {
+            calls: AtomicUsize,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            fail_next: AtomicBool,
+            delay_ms: AtomicU64,
         }
 
-        impl GuestRuntimeClient for ObserverMockGuest {
+        impl GuestRuntimeClient for SchedulerMockGuest {
+            fn capture_screenshot(
+                &self,
+                _max_bytes: usize,
+                _timeout: Duration,
+            ) -> VmFuture<'_, Result<ImageInput, VmError>> {
+                Box::pin(async {
+                    let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    let delay = self.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.fail_next.swap(false, Ordering::SeqCst) {
+                        return Err(VmError::GuestTimeout {
+                            operation: "capture_screenshot",
+                            timeout: Duration::from_secs(1),
+                        });
+                    }
+                    Ok(ImageInput {
+                        format: ImageFormat::Png,
+                        bytes: vec![0x89, b'P', b'N', b'G', idx as u8],
+                    })
+                })
+            }
+
+            fn send_gui_action(
+                &self,
+                _action: &VmGuiAction,
+                _timeout: Duration,
+            ) -> VmFuture<'_, Result<(), VmError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn exec_guest_command(
+                &self,
+                _request: &VmGuestExecRequest,
+                _timeout: Duration,
+            ) -> VmFuture<'_, Result<rusted_vm::GuestExecResponse, VmError>> {
+                Box::pin(async {
+                    Ok(rusted_vm::GuestExecResponse {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                    })
+                })
+            }
+
+            fn transfer_to_guest(
+                &self,
+                _staging_dir: &Path,
+                _guest_dest: &str,
+                _timeout: Duration,
+            ) -> VmFuture<'_, Result<(), VmError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn transfer_from_guest(
+                &self,
+                _guest_src: &str,
+                _return_dir: &Path,
+                _timeout: Duration,
+            ) -> VmFuture<'_, Result<(), VmError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn egress_state(&self) -> VmNetworkEgressState {
+                VmNetworkEgressState::Disabled
+            }
+        }
+
+        let guest = Arc::new(SchedulerMockGuest {
+            calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+            delay_ms: AtomicU64::new(30),
+        });
+        let mut config = AppConfig::default();
+        config.control_room.screenshot_interval_secs = 1;
+        let storage = StorageBundle::in_memory();
+        let inference: Arc<dyn InferenceEngine> =
+            Arc::new(rusted_inference::MockInferenceEngine::new(
+                rusted_inference::InferenceEngineConfig::with_defaults(
+                    PathBuf::from("m.gguf"),
+                    PathBuf::from("p.gguf"),
+                    PathBuf::from("tok"),
+                    rusted_types::InferenceBackendKind::Cpu,
+                ),
+                "ok",
+            ));
+        let service = ComposedTaskService::new(
+            config,
+            inference,
+            Arc::clone(&guest) as Arc<dyn GuestRuntimeClient>,
+            storage,
+            false,
+        )?;
+        let mut events = service.subscribe_events(None)?;
+
+        // Repeated readiness notifications must not spawn duplicate schedulers.
+        service.set_vm_ready(true);
+        service.set_vm_ready(true);
+
+        // Wait for initial immediate scheduled frame + VmDisplayStatusChanged::Live.
+        let mut saw_live = false;
+        let mut saw_shot = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && (!saw_live || !saw_shot) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(300), events.recv()).await
+            {
+                match ev {
+                    ControlRoomEvent::VmDisplayStatusChanged {
+                        status: VmDisplayStreamStatus::Live,
+                        ..
+                    } => saw_live = true,
+                    ControlRoomEvent::VmScreenshotCaptured(entry) => {
+                        assert_eq!(entry.source, "scheduler");
+                        saw_shot = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_live, "expected VmDisplayStatusChanged::Live event");
+        assert!(
+            saw_shot,
+            "expected initial scheduled VmScreenshotCaptured event"
+        );
+        let health = service.health().await?;
+        assert_eq!(health.display_stream_status, VmDisplayStreamStatus::Live);
+        assert_eq!(health.capture_interval_secs, 1);
+        assert!(health.last_capture_epoch_secs.is_some());
+        assert!(health.next_capture_epoch_secs.is_some());
+
+        // Trigger a manual capture concurrently with the running scheduler -> single-flight prevents overlap.
+        let manual = service.capture_vm_screenshot().await?;
+        assert_eq!(manual.source, "manual");
+        assert_eq!(guest.max_in_flight.load(Ordering::SeqCst), 1);
+
+        // Fail the next QMP capture -> prior frames preserved, CaptureFailed emitted, next tick recovers.
+        guest.fail_next.store(true, Ordering::SeqCst);
+        let mut saw_failed = false;
+        let mut saw_recovered = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline2 && (!saw_failed || !saw_recovered) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(400), events.recv()).await
+                && let ControlRoomEvent::VmDisplayStatusChanged { status, .. } = ev
+            {
+                if status == VmDisplayStreamStatus::CaptureFailed {
+                    saw_failed = true;
+                } else if saw_failed && status == VmDisplayStreamStatus::Live {
+                    saw_recovered = true;
+                }
+            }
+        }
+        assert!(
+            saw_failed,
+            "expected CaptureFailed event on transient QMP failure"
+        );
+        assert!(
+            saw_recovered,
+            "expected scheduler to recover to Live on next tick"
+        );
+        assert!(!service.list_vm_screenshots().await?.is_empty());
+
+        // Clear history must clear entries without stopping the scheduler.
+        service.clear_vm_screenshots().await?;
+        assert!(service.list_vm_screenshots().await?.is_empty());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!service.list_vm_screenshots().await?.is_empty());
+
+        // Going offline stops scheduler and clears rolling screenshot buffer.
+        service.set_vm_ready(false);
+        assert!(service.list_vm_screenshots().await?.is_empty());
+        assert_eq!(
+            service.health().await?.display_stream_status,
+            VmDisplayStreamStatus::Disconnected
+        );
+        service.shutdown(Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persistent_egress_stays_enabled_across_task_completion_failure_and_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct PersistentEgressMockGuest {
+            egress: Mutex<VmNetworkEgressState>,
+            revoke_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl GuestRuntimeClient for PersistentEgressMockGuest {
             fn capture_screenshot(
                 &self,
                 _max_bytes: usize,
@@ -5887,32 +6300,29 @@ mod tests {
             }
 
             fn egress_state(&self) -> VmNetworkEgressState {
-                VmNetworkEgressState::Disabled
+                self.egress
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or(VmNetworkEgressState::Disabled)
             }
 
-            fn subscribe_display_changes(
-                &self,
-                _cancel: watch::Receiver<bool>,
-            ) -> VmFuture<'_, Result<DisplayObserverSubscription, VmError>> {
-                Box::pin(async {
-                    let rx = self
-                        .rx
-                        .lock()
-                        .map_err(|_| VmError::NotImplemented)?
-                        .take()
-                        .ok_or(VmError::NotImplemented)?;
-                    let (cancel_tx, _cancel_rx) = watch::channel(false);
-                    let handle = tokio::spawn(async {});
-                    Ok(DisplayObserverSubscription::new(rx, cancel_tx, handle))
-                })
+            fn try_set_egress_state(&self, state: VmNetworkEgressState) -> Result<(), VmError> {
+                if matches!(state, VmNetworkEgressState::Disabled) {
+                    self.revoke_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Ok(mut g) = self.egress.lock() {
+                    *g = state;
+                }
+                Ok(())
             }
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let guest = Arc::new(ObserverMockGuest {
-            rx: Mutex::new(Some(rx)),
+        let guest = Arc::new(PersistentEgressMockGuest {
+            egress: Mutex::new(VmNetworkEgressState::Disabled),
+            revoke_calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let config = AppConfig::default();
+        let mut config = AppConfig::default();
+        config.vm.network_egress_enabled = true;
         let storage = StorageBundle::in_memory();
         let inference: Arc<dyn InferenceEngine> =
             Arc::new(rusted_inference::MockInferenceEngine::new(
@@ -5922,63 +6332,106 @@ mod tests {
                     PathBuf::from("tok"),
                     rusted_types::InferenceBackendKind::Cpu,
                 ),
-                "ok",
+                "done",
             ));
-        let service = ComposedTaskService::new(config, inference, guest, storage, false)?;
-        let mut events = service.subscribe_events(None)?;
-
-        service.set_vm_ready(true);
-        tx.send(DisplayObserverEvent::Status {
-            status: DisplayStreamStatus::Live,
-            detail: Some("DISPLAY=:0".to_string()),
-        })
-        .await?;
-        tx.send(DisplayObserverEvent::DisplayChanged(
-            DisplayChangeNotification {
-                seq: 1,
-                width: 1280,
-                height: 800,
-                reason: DisplayChangeReason::Damage,
-            },
-        ))
-        .await?;
-
-        let mut saw_live = false;
-        let mut saw_shot = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline && (!saw_live || !saw_shot) {
-            if let Ok(Ok(ev)) =
-                tokio::time::timeout(Duration::from_millis(300), events.recv()).await
-            {
-                match ev {
-                    ControlRoomEvent::VmDisplayStatusChanged {
-                        status: VmDisplayStreamStatus::Live,
-                        ..
-                    } => saw_live = true,
-                    ControlRoomEvent::VmScreenshotCaptured(entry) => {
-                        assert_eq!(entry.source, "observer");
-                        saw_shot = true;
-                    }
-                    _ => {}
-                }
+        let service = ComposedTaskService::new(
+            config,
+            inference,
+            Arc::clone(&guest) as Arc<dyn GuestRuntimeClient>,
+            storage,
+            false,
+        )?;
+        assert_eq!(
+            guest.egress_state(),
+            VmNetworkEgressState::Enabled {
+                profile_id: PROTOTYPE_PERSISTENT_EGRESS_PROFILE.to_string(),
             }
-        }
-        assert!(saw_live, "expected VmDisplayStatusChanged::Live event");
-        assert!(saw_shot, "expected VmScreenshotCaptured event");
-        assert_eq!(service.list_vm_screenshots().await?.len(), 1);
-        assert_eq!(
-            service.health().await?.display_stream_status,
-            VmDisplayStreamStatus::Live
         );
 
-        // Going offline stops observer and clears rolling screenshot buffer.
-        service.set_vm_ready(false);
-        assert!(service.list_vm_screenshots().await?.is_empty());
-        assert_eq!(
-            service.health().await?.display_stream_status,
-            VmDisplayStreamStatus::Disconnected
-        );
+        // Task 1: completes normally -> egress must stay enabled.
+        let t1 = service
+            .submit_task(SubmitTaskRequest {
+                objective: "complete task".to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        for _ in 0..40 {
+            let d = service.get_task_detail(&t1.task_id).await?;
+            if d.summary.state.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(guest.revoke_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            guest.egress_state(),
+            VmNetworkEgressState::Enabled { .. }
+        ));
+
+        // Task 2: cancelled -> egress must STILL stay enabled.
+        let t2 = service
+            .submit_task(SubmitTaskRequest {
+                objective: "cancel task".to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let _ = service.cancel_task(&t2.task_id).await;
+        assert_eq!(guest.revoke_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            guest.egress_state(),
+            VmNetworkEgressState::Enabled { .. }
+        ));
+
         service.shutdown(Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn append_screenshot_observations_retains_only_latest_image_within_context_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut messages = vec![
+            InferenceMessage::text(InferenceRole::System, "sys"),
+            InferenceMessage::text(InferenceRole::User, "obj"),
+        ];
+        let img1 = ImageInput::new(
+            rusted_types::ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G'],
+            1024,
+        )?;
+        let img2 = ImageInput::new(
+            rusted_types::ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G', 1],
+            1024,
+        )?;
+        let img3 = ImageInput::new(
+            rusted_types::ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G', 2],
+            1024,
+        )?;
+
+        append_screenshot_observations(&mut messages, vec![(PlanStepId::new("step-1")?, img1)]);
+        append_screenshot_observations(
+            &mut messages,
+            vec![
+                (PlanStepId::new("step-2")?, img2),
+                (PlanStepId::new("step-3")?, img3),
+            ],
+        );
+
+        let image_holders: Vec<&str> = messages
+            .iter()
+            .filter(|m| !m.images.is_empty())
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(image_holders.len(), 1);
+        assert!(image_holders[0].contains("step-3"));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.content.contains("step-2") && m.images.is_empty())
+        );
         Ok(())
     }
 }

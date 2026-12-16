@@ -34,10 +34,14 @@ pub use qmp::{QmpEvent, QmpTimestamp};
 pub use rusted_types::ScaffoldDescriptor;
 pub use ssh_transport::{
     GuestChannelEnvelope, GuestChannelResponse, GuestChannelResult, GuestManagementOp,
-    MAX_ENVELOPE_BYTES, MAX_SYNC_FILES, MAX_SYNC_TOTAL_BYTES, QemuGuestRuntimeClient,
-    SshGuestTransport, SshManagementConfig, WorkspaceTransferFile, sha256_hex,
+    MAX_ENVELOPE_BYTES, MAX_SYNC_FILES, MAX_SYNC_TOTAL_BYTES, PROTOTYPE_PERSISTENT_EGRESS_PROFILE,
+    QemuGuestRuntimeClient, SshGuestTransport, SshManagementConfig, WorkspaceTransferFile,
+    sha256_hex,
 };
-pub use supervisor::{QemuGuestStatus, ShutdownOutcome, VmRuntimeInfo, VmStatus, VmSupervisor};
+pub use supervisor::{
+    QemuGuestStatus, ShutdownOutcome, VmRuntimeInfo, VmStatus, VmSupervisor,
+    verify_qemu_clipboard_support,
+};
 
 /// M0 scaffolding metadata for `rusted-vm` (preserved for workspace compatibility).
 pub const SCAFFOLD: ScaffoldDescriptor = ScaffoldDescriptor {

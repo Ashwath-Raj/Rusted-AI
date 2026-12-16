@@ -782,6 +782,9 @@ fn ppm_p6_to_png(ppm_bytes: &[u8], max_dimension: u32) -> Result<Vec<u8>, VmErro
     Ok(cursor.into_inner())
 }
 
+/// Stable profile identifier used when persistent prototype egress is enabled at startup.
+pub const PROTOTYPE_PERSISTENT_EGRESS_PROFILE: &str = "prototype-unrestricted";
+
 /// Combined QEMU supervisor (QMP screenshot/input) + SSH private management transport
 /// implementing [`GuestRuntimeClient`].
 pub struct QemuGuestRuntimeClient {
@@ -830,6 +833,27 @@ impl QemuGuestRuntimeClient {
         }
         self.transport
             .set_egress_state(NetworkEgressState::Disabled);
+        Ok(())
+    }
+
+    /// Enables persistent unrestricted prototype egress at runtime startup and verifies
+    /// host firewall status before setting transport egress to `Enabled`.
+    pub fn enable_persistent_egress(&self, profile_id: &str) -> Result<(), VmError> {
+        if let Some(fw) = &self.host_firewall {
+            fw.enable_task_egress(profile_id)?;
+            let status = fw.probe_status()?;
+            if status != "allow" {
+                return Err(VmError::PolicyViolation {
+                    message: format!(
+                        "host egress firewall reported '{status}' after requesting 'allow'"
+                    ),
+                });
+            }
+        }
+        self.transport
+            .set_egress_state(NetworkEgressState::Enabled {
+                profile_id: profile_id.to_string(),
+            });
         Ok(())
     }
 
@@ -1614,7 +1638,17 @@ mod tests {
         }
 
         fn probe_status(&self) -> Result<String, VmError> {
-            Ok("deny".to_string())
+            let allowed = self
+                .calls
+                .lock()
+                .ok()
+                .and_then(|g| g.last().map(|s| s.starts_with("allow:")))
+                .unwrap_or(false);
+            Ok(if allowed && !self.fail_allow {
+                "allow".to_string()
+            } else {
+                "deny".to_string()
+            })
         }
     }
 
@@ -1716,6 +1750,15 @@ mod tests {
         assert_eq!(
             *calls,
             vec!["deny-default", "allow:task-2", "revoke:task_scope_revoked"]
+        );
+
+        drop(calls);
+        client_ok.enable_persistent_egress(PROTOTYPE_PERSISTENT_EGRESS_PROFILE)?;
+        assert_eq!(
+            client_ok.egress_state(),
+            NetworkEgressState::Enabled {
+                profile_id: PROTOTYPE_PERSISTENT_EGRESS_PROFILE.to_string(),
+            }
         );
 
         let _ = std::fs::remove_dir_all(&temp);

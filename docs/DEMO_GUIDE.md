@@ -8,9 +8,9 @@ This guide documents how to run the **RUSTED AI** local-first autonomous compute
 
 - **100% Rust first-party application logic** (`ADR-0001`).
 - **Single local neural model** (`ADR-0002`): `google/gemma-4-E2B-it` (`gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-BF16.gguf`) executed in-process via embedded `mistral.rs` (`ADR-0003`, no Ollama or HTTP inference server).
-- **Isolated Ubuntu Desktop VM** (`ADR-0004`): QEMU/KVM guest managed over a Unix-domain QMP socket and private SSH transport (`169.254.42.1/30` <-> `169.254.42.2/30` on `rustedtap0`). Live desktop updates in the Control Room are driven by `rusted-display-observer` using pure-Rust X11 DAMAGE + RandR events (`DISPLAY=:0`) over a single authenticated SSH stream — no periodic screenshot polling.
-- **Rolling 100 MiB Control Room Screenshot Buffer**: Live desktop captures are retained in a byte-bounded in-memory ring buffer (`100 MiB` default, configurable via `control_room.max_screenshot_buffer_bytes`) with consecutive-frame deduplication, oldest-first eviction, and automatic clearing on VM shutdown/offline. The Control Room and detached VM window support auto-follow live updates, **Pause Live** / **Resume Live**, and **Clear**.
-- **Default-denied network egress** (`ADR-0005`): Guest internet access is `NetworkEgressState::Disabled` by default. Proposing `guest_browser_search_images` pauses the task in `AwaitingApproval` (`RiskTier::High`, requiring `Capability::GuestNetworkEgress`). Only explicit human approval in the Control Room enables task-scoped egress, and `TaskEgressScopeGuard` revokes egress back to `Disabled` when the task completes, fails, or is cancelled.
+- **Isolated Ubuntu Desktop VM** (`ADR-0004`): QEMU/KVM guest managed over a Unix-domain QMP socket and private SSH transport (`169.254.42.1/30` <-> `169.254.42.2/30` on `rustedtap0`) with loopback VNC display (`127.0.0.1:5900`) and QEMU `qemu-vdagent` virtio-serial clipboard support (`clipboard=on,mouse=off` paired with guest `spice-vdagent`). Live desktop updates in the Control Room are driven by a single long-lived async Tokio 5-second QMP screenshot scheduler (`interval(5s)`, single-flight serialized with manual and task-tool QMP captures).
+- **100-Frame Rolling Control Room Screenshot History**: Automatic and manual desktop captures are retained in a rolling in-memory ring buffer (`100` entries primary retention ceiling, `512 MiB` secondary byte safety ceiling, newest at index `0`, oldest evicted once capacity is reached, cleared only on VM offline/shutdown, and never persisted as task artifacts). The Control Room displays a `"Next screenshot in Ns"` countdown, live-follow toggle, **Pause Live** / **Resume Live**, and **Clear**.
+- **Prototype Continuous Guest Internet vs. Release Policy**: When `vm.network_egress_enabled = true` (as in `state/vm-runtime/e2b-demo.toml`), `ApplicationRuntime` enables continuous unrestricted host egress (`rusted-ai-egress-ctl allow`) at startup, sets `NetworkEgressState::Enabled { profile_id: "prototype-unrestricted" }`, authorizes `GuestNetworkEgress` tools without repeated approvals or task-end revocation, and still enforces explicit human approval for other high-risk actions (such as `workspace_copy_back`). When `vm.network_egress_enabled = false`, `rusted-policy` preserves default-denied `AwaitingApproval` gating and task-scoped revocation (`ADR-0005`).
 - **Structured Guest Browser Runtime**: `guest_browser_search_images` runs through the typed `BrowserRuntime` abstraction (`VmBrowserRuntime`), which fails explicitly on launch errors, DNS/network errors, HTTP server errors, or missing candidate links (when using `agent-browser` structured automation), and treats all webpage text as untrusted data (`ADR-0006`).
 - **Untrusted model & webpage text** (`ADR-0006`): Model proposals and webpage contents cannot bypass `rusted-policy` or execute host commands.
 
@@ -30,9 +30,12 @@ cargo test --workspace --locked -j1
 Key autonomous browser-search tests included in the suite:
 - `rusted_tools::tests::browser_search_url_builder_encodes_queries_and_validates_bounds`
 - `rusted_tools::browser::tests::browser_runtime_failures_and_structured_candidates_are_enforced`
-- `rusted_vm::display_observer::tests::coalesces_rapid_damage_bursts_without_polling`
-- `rusted_vm::guest::tests::display_observer_subscription_cancels_on_drop`
+- `rusted_vm::supervisor::tests::supervisor_verifies_qemu_vdagent_clipboard_support_and_fails_when_unsupported`
+- `rusted_vm::config::tests::vnc_clipboard_adds_qemu_vdagent_and_preserves_isolation`
 - `rusted_policy::tests::policy_gates_guest_browser_search_images_behind_explicit_approval`
+- `rusted_policy::tests::persistent_network_egress_authorizes_network_tools_without_weakening_copy_back`
+- `rusted_app` `orchestrator::tests::screenshot_ring_buffer_retains_100_evicts_101st_and_accounts_bytes`
+- `rusted_app` `orchestrator::tests::scheduler_captures_without_overlap_recovers_from_failure_and_clears_on_vm_offline`
 - `rusted_app` `e2e_workflows::e2e_11_browser_image_search_approval_vision_and_egress_revocation`
 - `rusted_app` `e2e_workflows::e2e_12_browser_search_rejection_and_prompt_injection_isolation`
 
@@ -50,36 +53,38 @@ Key autonomous browser-search tests included in the suite:
      ```bash
      ip link show rustedtap0
      ```
-4. **NVIDIA GPU + CUDA 13.1 (`sm_86`)** (recommended for interactive inference speed):
+4. **NVIDIA GPU + CUDA (`sm_86`)** (recommended for interactive inference speed):
    - Verify driver communication before launching with CUDA:
      ```bash
      nvidia-smi
      ```
-   - Build with `--features cuda` using CUDA 13.1 when the NVIDIA driver is active (`docs/research/MODEL_COMPATIBILITY.md`).
+   - Build with `--features cuda` using CUDA 13.4+ (`CUDA_HOME=/usr/local/cuda-13.4 CUDARC_CUDA_VERSION=13040` on this workstation; see `docs/research/MODEL_COMPATIBILITY.md`).
 
 ---
 
 ## 4. Running the Live Control Room & Benchmark
 
-1. Point `RUSTED_AI_CONFIG` to your runtime TOML configuration (referencing `state/vm-runtime/` and `$HOME/models/gemma4-e2b/`):
+1. Point `RUSTED_AI_CONFIG` to `state/vm-runtime/e2b-demo.toml` (referencing `state/vm-runtime/` and `$HOME/models/gemma4-e2b/`, with `network_egress_enabled = true`, `snapshot_mode = true`, and 5-second automatic QMP screenshot capture):
 
    ```bash
-   export RUSTED_AI_CONFIG=/tmp/rusted_live_ui/runtime.toml
-   cargo run -p rusted-app --locked
+   export RUSTED_AI_CONFIG=state/vm-runtime/e2b-demo.toml
+   CUDA_HOME=/usr/local/cuda-13.4 CUDARC_CUDA_VERSION=13040 cargo run --release -p rusted-app --features cuda --locked
    ```
 
-2. The native Tao/Wry Control Room window opens (bound locally to `http://127.0.0.1:8484` with loopback-only enforcement, HttpOnly session cookie, and CSRF token).
+2. The native Tao/Wry Control Room window opens (bound locally to `http://127.0.0.1:8484` with loopback-only enforcement, HttpOnly session cookie, and CSRF token). You can also connect TigerVNC (`vncviewer 127.0.0.1:5900`) to test bidirectional host <-> guest clipboard via `qemu-vdagent` and `spice-vdagent`.
 
 3. Submit the benchmark prompt in the task composer:
 
    > Open the browser in your isolated Ubuntu desktop. Search for photographs showing honeybees on a violet or purple flower, with a clearly visible red background. Inspect the image-search results, open the best matching image at a useful size, visually verify that it contains the requested subject and background, and report the source page and image URL.
 
-4. **Observe & Approve:**
+4. **Observe Automatic Capture & Browser Execution:**
+   - The Control Room's `"Next screenshot in 5s"` countdown ticks continuously, updating the 100-frame horizontal thumbnail strip as QMP screenshots arrive.
    - The orchestrator runs Gemma 4 with `enable_thinking = Some(false)` and `allowed_tool_definitions()` including `guest_browser_search_images`.
-   - When Gemma proposes `guest_browser_search_images`, `rusted-policy` halts execution in `AwaitingApproval` (`GuestNetworkEgress`).
-   - Click **Approve** in the Control Room approval panel.
-   - `ComposedTaskService` enables task-scoped guest egress, launches `firefox` inside the guest on `:0`, captures a post-launch XWD/PNG screenshot artifact, and feeds that screenshot into the next Gemma 4 multimodal turn (`InferenceMessage::with_images`).
-   - Upon task completion (or cancellation/failure), `TaskEgressScopeGuard` automatically revokes guest egress back to `NetworkEgressState::Disabled`.
+   - With `network_egress_enabled = true` (prototype mode), `ComposedTaskService` enables continuous unrestricted egress (`prototype-unrestricted`) at startup and authorizes `guest_browser_search_images` without repeated approval prompts or task-end revocation, launching Firefox inside the guest on `:0`, capturing post-launch QMP PNG screenshots, and feeding them into Gemma 4 multimodal inspection turns (`InferenceMessage::with_images`).
 
-5. **Inspect Evidence:**
-   - Review the captured screenshots, tool invocations, audit trail, and final verified answer in the Control Room UI and SQLite persistence (`state/`).
+5. **Run Automated Live E2B MVP Acceptance Test:**
+   ```bash
+   CUDA_HOME=/usr/local/cuda-13.4 CUDARC_CUDA_VERSION=13040 \
+     RUSTED_AI_CONFIG=state/vm-runtime/e2b-demo.toml \
+     cargo test --release -p rusted-app --features cuda --test live_mvp_acceptance --locked -- --ignored --nocapture
+   ```

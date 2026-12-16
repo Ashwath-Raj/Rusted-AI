@@ -261,6 +261,7 @@ async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
       </div>
       <div class="cr-header-chips">
         <span id="vm-env-badge" class="cr-badge cr-badge-muted">Checking…</span>
+        <span id="vm-capture-countdown" class="cr-badge cr-badge-muted cr-mono" title="Automatic QMP screenshot schedule countdown">VM offline</span>
         <span id="vm-live-meta" class="cr-mono cr-muted-val">No screenshot loaded</span>
       </div>
       <div class="cr-header-actions">
@@ -615,6 +616,7 @@ fn render_control_room_page(
           <div class="cr-btn-row">
             <span class="cr-panel-head cr-panel-head-inline">Live Environment</span>
             <span id="vm-env-badge" class="cr-badge cr-badge-muted">Checking…</span>
+            <span id="vm-capture-countdown" class="cr-badge cr-badge-muted cr-mono" title="Automatic QMP screenshot schedule countdown">VM offline</span>
           </div>
           <div class="cr-btn-row">
             <select id="vm-zoom-select" class="cr-select" aria-label="VM zoom level">
@@ -2093,6 +2095,7 @@ mod tests {
             let html = String::from_utf8(body.to_vec())?;
             assert!(html.contains("vm-live-toggle-btn"));
             assert!(html.contains("vm-clear-history-btn"));
+            assert!(html.contains("vm-capture-countdown"));
             assert!(!html.contains("Guest Online (Screenshot Mode)"));
         }
 

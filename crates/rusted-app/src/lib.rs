@@ -460,7 +460,10 @@ impl ApplicationRuntime {
                     ..rusted_vm::VmNetworkConfig::default()
                 },
                 runtime_dir: runtime_dir.join("ephemeral"),
-                display: rusted_vm::VmDisplayConfig::VncLoopback { display_offset: 0 },
+                display: rusted_vm::VmDisplayConfig::VncLoopback {
+                    display_offset: 0,
+                    clipboard: true,
+                },
                 timeouts: rusted_vm::VmTimeouts {
                     startup_timeout: Duration::from_secs(config.vm.startup_timeout_secs),
                     qmp_command_timeout: Duration::from_secs(10),
@@ -520,9 +523,20 @@ impl ApplicationRuntime {
                 Arc::new(transport),
                 runtime_dir.join("screendumps"),
             ));
-            if !config.vm.network_egress_enabled
-                && let Err(err) = client.enforce_default_denied_egress()
-            {
+            if config.vm.network_egress_enabled {
+                if let Err(err) =
+                    client.enable_persistent_egress(rusted_vm::PROTOTYPE_PERSISTENT_EGRESS_PROFILE)
+                {
+                    let mut guard = supervisor.lock().await;
+                    let _ = guard.shutdown().await;
+                    return Err(fail_stage(
+                        StartupStage::BootingGuest,
+                        format!("failed enabling persistent guest egress firewall: {err}"),
+                    ));
+                }
+            } else if let Err(err) = client.enforce_default_denied_egress() {
+                let mut guard = supervisor.lock().await;
+                let _ = guard.shutdown().await;
                 return Err(fail_stage(
                     StartupStage::BootingGuest,
                     format!("failed enforcing default-denied host guest egress firewall: {err}"),

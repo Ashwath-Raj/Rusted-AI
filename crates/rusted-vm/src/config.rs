@@ -171,6 +171,9 @@ pub enum VmDisplayConfig {
     VncLoopback {
         /// VNC display number offset (port `5900 + display_offset`).
         display_offset: u16,
+        /// Enables QEMU `qemu-vdagent` bidirectional clipboard (`com.redhat.spice.0`).
+        #[serde(default)]
+        clipboard: bool,
     },
 }
 
@@ -374,7 +377,10 @@ impl VmConfig {
                 argv.push(OsString::from("-display"));
                 argv.push(OsString::from("none"));
             }
-            VmDisplayConfig::VncLoopback { display_offset } => {
+            VmDisplayConfig::VncLoopback {
+                display_offset,
+                clipboard,
+            } => {
                 argv.push(OsString::from("-device"));
                 argv.push(OsString::from("virtio-vga"));
                 argv.push(OsString::from("-device"));
@@ -383,6 +389,18 @@ impl VmConfig {
                 argv.push(OsString::from("usb-kbd"));
                 argv.push(OsString::from("-device"));
                 argv.push(OsString::from("usb-tablet"));
+                if clipboard {
+                    argv.push(OsString::from("-device"));
+                    argv.push(OsString::from("virtio-serial-pci,id=virtio-serial0"));
+                    argv.push(OsString::from("-chardev"));
+                    argv.push(OsString::from(
+                        "qemu-vdagent,id=vdagent0,clipboard=on,mouse=off",
+                    ));
+                    argv.push(OsString::from("-device"));
+                    argv.push(OsString::from(
+                        "virtserialport,bus=virtio-serial0.0,chardev=vdagent0,name=com.redhat.spice.0",
+                    ));
+                }
                 argv.push(OsString::from("-vnc"));
                 argv.push(OsString::from(format!("127.0.0.1:{display_offset}")));
             }
@@ -743,5 +761,42 @@ mod tests {
         let mut cfg = sample_valid_config();
         cfg.qmp.socket_path = PathBuf::from("/tmp/qmp=bad.sock");
         assert!(matches!(cfg.validate(), Err(VmError::InvalidConfig { .. })));
+    }
+
+    #[test]
+    fn vnc_clipboard_adds_qemu_vdagent_and_preserves_isolation() -> Result<(), VmError> {
+        let mut cfg = sample_valid_config();
+        cfg.network.management_net = PrivateManagementNetwork::PrivateTap {
+            netdev_id: "mgmt0".to_string(),
+            interface_name: "rustedtap0".to_string(),
+        };
+        cfg.display = VmDisplayConfig::VncLoopback {
+            display_offset: 0,
+            clipboard: true,
+        };
+        let argv = cfg.build_qemu_argv()?;
+        let joined: Vec<String> = argv
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == "virtio-serial-pci,id=virtio-serial0")
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == "qemu-vdagent,id=vdagent0,clipboard=on,mouse=off")
+        );
+        assert!(
+            joined.iter().any(|a| a
+                == "virtserialport,bus=virtio-serial0.0,chardev=vdagent0,name=com.redhat.spice.0")
+        );
+        assert!(joined.iter().any(|a| a == "127.0.0.1:0"));
+        assert!(!joined.iter().any(|a| a.contains("spice,port=")));
+        verify_no_tcp_qmp_in_argv(&argv)?;
+        Ok(())
     }
 }

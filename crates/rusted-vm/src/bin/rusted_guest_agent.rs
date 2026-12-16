@@ -77,6 +77,18 @@ fn validate_exec_program(program: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_guest_display_env(cmd: &mut Command) {
+    if std::env::var_os("DISPLAY").is_none() {
+        cmd.env("DISPLAY", ":0");
+    }
+    if std::env::var_os("XAUTHORITY").is_none() {
+        let default_xauth = Path::new("/home/rusted/.Xauthority");
+        if default_xauth.exists() {
+            cmd.env("XAUTHORITY", default_xauth);
+        }
+    }
+}
+
 fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
     let raw = args
         .first()
@@ -119,15 +131,7 @@ fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if std::env::var_os("DISPLAY").is_none() {
-        cmd.env("DISPLAY", ":0");
-    }
-    if std::env::var_os("XAUTHORITY").is_none() {
-        let default_xauth = Path::new("/home/rusted/.Xauthority");
-        if default_xauth.exists() {
-            cmd.env("XAUTHORITY", default_xauth);
-        }
-    }
+    apply_guest_display_env(&mut cmd);
     let output = cmd
         .output()
         .map_err(|err| format!("failed invoking xdotool: {err}"))?;
@@ -217,10 +221,16 @@ fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelRe
             }
             validate_exec_program(&req.program)?;
             let mut cmd = Command::new(&req.program);
-            cmd.args(&req.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            cmd.args(&req.args).stdin(Stdio::null());
+            // `setsid -f` detaches a background GUI session (e.g. Firefox or terminal);
+            // piping stdio would cause `read_to_end` to block for the entire child lifetime.
+            let detached_setsid = req.program == "setsid" && req.args.iter().any(|arg| arg == "-f");
+            if detached_setsid {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                apply_guest_display_env(&mut cmd);
+            } else {
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
             if let Some(dir) = &req.working_dir {
                 let confined_dir = resolve_confined_path(root, dir)?;
                 cmd.current_dir(confined_dir);
@@ -457,5 +467,36 @@ fn main() {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{encoded}");
         let _ = stdout.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusted_vm::GuestExecRequest;
+
+    #[test]
+    fn detached_setsid_exec_does_not_block_on_inherited_stdio() -> Result<(), String> {
+        let root = std::env::temp_dir();
+        let started = Instant::now();
+        let res = handle_operation(
+            &root,
+            GuestManagementOp::Exec(GuestExecRequest {
+                program: "setsid".to_string(),
+                args: vec!["-f".to_string(), "sleep".to_string(), "5".to_string()],
+                working_dir: None,
+                max_output_bytes: 1024,
+            }),
+        )?;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "detached setsid -f blocked on stdio: {:?}",
+            started.elapsed()
+        );
+        match res {
+            GuestChannelResult::Exec(exec) => assert_eq!(exec.exit_code, 0),
+            other => return Err(format!("unexpected result: {other:?}")),
+        }
+        Ok(())
     }
 }

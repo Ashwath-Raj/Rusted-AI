@@ -159,10 +159,17 @@ pub struct ControlRoomConfig {
     pub max_body_bytes: usize,
     /// Capacity of the broadcast channel for [`rusted_api::ControlRoomEvent`]s.
     pub event_channel_capacity: usize,
-    /// Maximum retained bytes in the rolling VM screenshot ring buffer (default 100 MiB).
+    /// Maximum retained bytes in the rolling VM screenshot ring buffer (default 512 MiB safety ceiling).
     pub max_screenshot_buffer_bytes: usize,
-    /// Secondary cap on maximum number of entries in the rolling VM screenshot ring buffer.
+    /// Primary cap on maximum number of entries in the rolling VM screenshot ring buffer (default 100).
     pub max_screenshot_buffer_entries: usize,
+    /// Automatic QMP screenshot capture interval in seconds while the VM is running (default 5s).
+    #[serde(default = "default_screenshot_interval_secs")]
+    pub screenshot_interval_secs: u64,
+}
+
+const fn default_screenshot_interval_secs() -> u64 {
+    5
 }
 
 impl Default for ControlRoomConfig {
@@ -172,8 +179,9 @@ impl Default for ControlRoomConfig {
             port: 8484,
             max_body_bytes: rusted_api::DEFAULT_MAX_BODY_BYTES,
             event_channel_capacity: 128,
-            max_screenshot_buffer_bytes: 100 * 1024 * 1024,
-            max_screenshot_buffer_entries: 512,
+            max_screenshot_buffer_bytes: 512 * 1024 * 1024,
+            max_screenshot_buffer_entries: 100,
+            screenshot_interval_secs: default_screenshot_interval_secs(),
         }
     }
 }
@@ -382,6 +390,12 @@ impl AppConfig {
         if self.control_room.max_screenshot_buffer_entries == 0 {
             return Err(DomainError::Invalid {
                 message: "control_room.max_screenshot_buffer_entries must be at least 1"
+                    .to_string(),
+            });
+        }
+        if !(1..=300).contains(&self.control_room.screenshot_interval_secs) {
+            return Err(DomainError::Invalid {
+                message: "control_room.screenshot_interval_secs must be between 1 and 300"
                     .to_string(),
             });
         }

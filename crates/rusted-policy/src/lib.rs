@@ -139,6 +139,10 @@ pub struct PolicyContext {
     /// `GuestNetworkEgress` pause for explicit human approval instead of immediate denial.
     #[serde(default)]
     pub allow_network_egress_via_approval: bool,
+    /// When `true` alongside `network_egress_enabled`, prototype persistent internet is active
+    /// so network-egress actions do not require repeated human approval.
+    #[serde(default)]
+    pub persistent_network_egress: bool,
     /// Time-to-live (in seconds) for newly issued [`ApprovalRequest`]s.
     #[serde(default = "default_approval_ttl_secs")]
     pub approval_ttl_secs: u64,
@@ -160,6 +164,7 @@ impl Default for PolicyContext {
             workspace_copy_back_granted: false,
             require_approval_for_high_risk: true,
             allow_network_egress_via_approval: false,
+            persistent_network_egress: false,
             approval_ttl_secs: DEFAULT_APPROVAL_TTL_SECS,
         }
     }
@@ -435,10 +440,23 @@ impl PolicyEngine {
             }
         }
 
-        let needs_approval = classification.requires_approval
-            || classification.risk_tier == RiskTier::Critical
-            || (context.require_approval_for_high_risk
-                && classification.risk_tier >= RiskTier::High);
+        let is_persistent_egress_exempt = context.persistent_network_egress
+            && context.network_egress_enabled
+            && context
+                .granted_capabilities
+                .contains(&Capability::GuestNetworkEgress)
+            && classification
+                .capabilities
+                .contains(&Capability::GuestNetworkEgress)
+            && !classification
+                .capabilities
+                .contains(&Capability::WorkspaceCopyBack);
+
+        let needs_approval = !is_persistent_egress_exempt
+            && (classification.requires_approval
+                || classification.risk_tier == RiskTier::Critical
+                || (context.require_approval_for_high_risk
+                    && classification.risk_tier >= RiskTier::High));
 
         if needs_approval {
             let raw_id = approval_id.into();
@@ -1052,6 +1070,48 @@ mod tests {
             &mut consumed,
         )?;
         assert!(authorized.approved_by_human());
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_network_egress_authorizes_network_tools_without_weakening_copy_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_id = TaskId::new("task-persist-net")?;
+        let step_id = PlanStepId::new("step-persist-net")?;
+
+        let mut ctx = PolicyContext::with_standard_guest_capabilities();
+        ctx.network_egress_enabled = true;
+        ctx.persistent_network_egress = true;
+        ctx.workspace_copy_back_granted = true;
+        ctx.granted_capabilities
+            .insert(Capability::GuestNetworkEgress);
+        ctx.granted_capabilities
+            .insert(Capability::WorkspaceCopyBack);
+
+        let browser_prop = proposal(
+            "guest_browser_search_images",
+            vec![("query", json!("honeybees violet flower red background"))],
+        );
+        assert!(matches!(
+            PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &browser_prop, 200, "p-1"),
+            PolicyDecision::Authorized(_)
+        ));
+
+        let net_prop = proposal(
+            "guest_network_request",
+            vec![("url", json!("https://duckduckgo.com"))],
+        );
+        assert!(matches!(
+            PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &net_prop, 200, "p-2"),
+            PolicyDecision::Authorized(_)
+        ));
+
+        // High-risk non-network tools must still require explicit human approval.
+        let copy_prop = proposal("workspace_copy_back", vec![("path", json!("out.txt"))]);
+        assert!(matches!(
+            PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &copy_prop, 200, "p-3"),
+            PolicyDecision::RequiresApproval { .. }
+        ));
         Ok(())
     }
 }

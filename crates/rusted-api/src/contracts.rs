@@ -260,9 +260,22 @@ pub struct HealthReport {
     pub vm_ready: bool,
     /// Whether the embedded mistral.rs inference runtime is ready.
     pub inference_ready: bool,
-    /// Live connection status of the event-driven guest display observer.
+    /// Live connection status of the automatic VM display capture scheduler.
     #[serde(default)]
     pub display_stream_status: VmDisplayStreamStatus,
+    /// Configured automatic VM screenshot interval in seconds.
+    #[serde(default = "default_capture_interval_secs")]
+    pub capture_interval_secs: u64,
+    /// Unix epoch timestamp (seconds) of the most recent successful scheduled capture.
+    #[serde(default)]
+    pub last_capture_epoch_secs: Option<u64>,
+    /// Unix epoch timestamp (seconds) of the next expected scheduled capture.
+    #[serde(default)]
+    pub next_capture_epoch_secs: Option<u64>,
+}
+
+const fn default_capture_interval_secs() -> u64 {
+    5
 }
 
 impl HealthReport {
@@ -284,24 +297,29 @@ impl HealthReport {
             vm_ready,
             inference_ready,
             display_stream_status: VmDisplayStreamStatus::Disconnected,
+            capture_interval_secs: default_capture_interval_secs(),
+            last_capture_epoch_secs: None,
+            next_capture_epoch_secs: None,
         }
     }
 }
 
-/// Live connection state of the event-driven guest display observer.
+/// Live connection state of the automatic VM display capture scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmDisplayStreamStatus {
-    /// Observer is disconnected or guest VM is offline.
+    /// Scheduler is disconnected or guest VM is offline.
     #[default]
     Disconnected,
-    /// Establishing the authenticated guest observer connection.
+    /// Starting the VM capture scheduler or awaiting initial frame.
     Connecting,
-    /// Actively receiving X11 DAMAGE display-change events.
+    /// Periodic QMP display capture scheduler is active.
     Live,
-    /// Reconnecting after an unexpected observer disconnect.
+    /// Most recent scheduled or manual screenshot capture failed; retrying on next tick.
+    CaptureFailed,
+    /// Reconnecting after an unexpected observer/scheduler interruption.
     Reconnecting,
-    /// Display observer binary or X11 DAMAGE extension is unavailable.
+    /// Display capture source is unavailable.
     Unavailable,
 }
 

@@ -3,7 +3,7 @@
 //! Owns the QEMU child process, private QMP Unix-domain client, and per-VM runtime
 //! directory. Raw QMP commands are never exposed outside `rusted-vm`.
 
-use crate::config::{VmConfig, validate_safe_path};
+use crate::config::{VmConfig, VmDisplayConfig, validate_safe_path};
 use crate::error::{VmError, VmLifecycleState};
 use crate::qmp::{QmpClient, QmpClientConfig, QmpEvent};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,19 @@ impl VmSupervisor {
                 return Err(err);
             }
         };
+
+        if matches!(
+            self.config.display,
+            VmDisplayConfig::VncLoopback {
+                clipboard: true,
+                ..
+            }
+        ) && let Err(err) = verify_qemu_clipboard_support(&self.config.qemu_binary).await
+        {
+            self.state = VmLifecycleState::Failed;
+            self.last_error = Some(err.to_string());
+            return Err(err);
+        }
 
         tracing::info!(
             vm_id = %self.config.vm_id,
@@ -551,6 +564,92 @@ fn unexpected_exit_error(status: ExitStatus) -> VmError {
     }
 }
 
+/// Probes `qemu_binary` for `qemu-vdagent` + `clipboard=on` support before launching a clipboard-enabled VM.
+pub async fn verify_qemu_clipboard_support(qemu_binary: &Path) -> Result<(), VmError> {
+    let help_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(qemu_binary)
+            .args(["-chardev", "help"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| VmError::InvalidConfig {
+        message: format!(
+            "timed out probing '{}' for available chardev backends",
+            qemu_binary.display()
+        ),
+    })?
+    .map_err(|err| VmError::ProcessSpawnFailed {
+        detail: format!(
+            "failed probing '{}' for available chardev backends: {err}",
+            qemu_binary.display()
+        ),
+    })?;
+
+    let help_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&help_output.stdout),
+        String::from_utf8_lossy(&help_output.stderr)
+    );
+    let has_backend = help_output.status.success()
+        && help_combined
+            .lines()
+            .any(|line| line.trim() == "qemu-vdagent");
+    if !has_backend {
+        return Err(VmError::InvalidConfig {
+            message: format!(
+                "QEMU binary '{}' does not list qemu-vdagent in '-chardev help' (SPICE vdagent support required): {}",
+                qemu_binary.display(),
+                help_combined.trim()
+            ),
+        });
+    }
+
+    let opts_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(qemu_binary)
+            .args(["-chardev", "qemu-vdagent,help"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| VmError::InvalidConfig {
+        message: format!(
+            "timed out probing '{}' for qemu-vdagent clipboard option",
+            qemu_binary.display()
+        ),
+    })?
+    .map_err(|err| VmError::ProcessSpawnFailed {
+        detail: format!(
+            "failed probing '{}' for qemu-vdagent clipboard option: {err}",
+            qemu_binary.display()
+        ),
+    })?;
+
+    // Note: QEMU 10.x prints chardev options including `clipboard=<bool (on/off)>`
+    // and returns exit status 1 for `-chardev <type>,help`.
+    let opts_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&opts_output.stdout),
+        String::from_utf8_lossy(&opts_output.stderr)
+    );
+    if !opts_combined.contains("clipboard=") {
+        return Err(VmError::InvalidConfig {
+            message: format!(
+                "QEMU binary '{}' does not support qemu-vdagent clipboard=on (SPICE vdagent support required): {}",
+                qemu_binary.display(),
+                opts_combined.trim()
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,6 +873,32 @@ mod tests {
         assert!(matches!(err_to, Err(VmError::StartupTimeout { .. })));
         assert_eq!(sup_to.state(), VmLifecycleState::Failed);
         assert!(!runtime_dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervisor_verifies_qemu_vdagent_clipboard_support_and_fails_when_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = TestWorkspace::new("vdagent-check")?;
+        let unsupported_bin = ws.write_fake_binary(
+            "fake-qemu-no-vdagent.sh",
+            "if [ \"$1\" = \"-chardev\" ]; then echo \"chardev 'qemu-vdagent' not found\" >&2; exit 1; fi\nsleep 5\n",
+        )?;
+        let mut cfg = ws.vm_config(unsupported_bin);
+        cfg.display = VmDisplayConfig::VncLoopback {
+            display_offset: 0,
+            clipboard: true,
+        };
+        let mut sup = VmSupervisor::new(cfg)?;
+        let err = sup.start().await;
+        assert!(matches!(err, Err(VmError::InvalidConfig { .. })));
+        assert_eq!(sup.state(), VmLifecycleState::Failed);
+
+        let ok_bin = ws.write_fake_binary(
+            "fake-qemu-vdagent.sh",
+            "if [ \"$1\" = \"-chardev\" ] && [ \"$2\" = \"help\" ]; then echo \"  qemu-vdagent\"; exit 0; fi\nif [ \"$1\" = \"-chardev\" ] && [ \"$2\" = \"qemu-vdagent,help\" ]; then echo \"clipboard=<bool (on/off)>\"; exit 1; fi\n",
+        )?;
+        verify_qemu_clipboard_support(&ok_bin).await?;
         Ok(())
     }
 }

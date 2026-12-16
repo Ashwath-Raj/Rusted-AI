@@ -44,6 +44,9 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     vmFullscreen: false,
     vmOnline: false,
     vmDisplayStatus: "disconnected",
+    captureIntervalSecs: 5,
+    lastCaptureAtMs: null,
+    nextCaptureAtMs: null,
     followLive: true,
     sseHadError: false,
     currentVmPath: "/home/rusted",
@@ -175,6 +178,23 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       } else if (!state.vmOnline) {
         state.vmDisplayStatus = "disconnected";
       }
+      if (typeof h.capture_interval_secs === "number" && h.capture_interval_secs > 0) {
+        state.captureIntervalSecs = h.capture_interval_secs;
+      }
+      if (typeof h.last_capture_epoch_secs === "number") {
+        const serverLastMs = h.last_capture_epoch_secs * 1000;
+        if (!state.lastCaptureAtMs || serverLastMs > state.lastCaptureAtMs) {
+          state.lastCaptureAtMs = serverLastMs;
+        }
+      }
+      if (typeof h.next_capture_epoch_secs === "number") {
+        const serverNextMs = h.next_capture_epoch_secs * 1000;
+        if (!state.nextCaptureAtMs || Math.abs(serverNextMs - state.nextCaptureAtMs) > 1500) {
+          state.nextCaptureAtMs = serverNextMs;
+        }
+      } else if (!state.vmOnline) {
+        state.nextCaptureAtMs = null;
+      }
       const vmChip = el("hdr-vm-chip");
       if (vmChip) {
         vmChip.textContent = h.vm_ready ? "VM: Ready" : "VM: Offline";
@@ -217,19 +237,22 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     const vmBadge = el("vm-env-badge");
     if (vmBadge) {
       if (!state.vmOnline) {
-        vmBadge.textContent = "Guest Offline";
+        vmBadge.textContent = "VM Offline";
         vmBadge.className = "cr-badge cr-badge-muted";
       } else if (state.vmDisplayStatus === "live") {
-        vmBadge.textContent = "Guest Live";
+        vmBadge.textContent = "Live Capture";
         vmBadge.className = "cr-badge cr-badge-ok";
       } else if (state.vmDisplayStatus === "connecting") {
-        vmBadge.textContent = "Connecting…";
+        vmBadge.textContent = "Scheduler Starting…";
         vmBadge.className = "cr-badge cr-badge-warn";
+      } else if (state.vmDisplayStatus === "capture_failed") {
+        vmBadge.textContent = "Capture Failed";
+        vmBadge.className = "cr-badge cr-badge-danger";
       } else if (state.vmDisplayStatus === "reconnecting") {
         vmBadge.textContent = "Reconnecting…";
         vmBadge.className = "cr-badge cr-badge-warn";
       } else if (state.vmDisplayStatus === "unavailable") {
-        vmBadge.textContent = "Observer Unavailable";
+        vmBadge.textContent = "Capture Unavailable";
         vmBadge.className = "cr-badge cr-badge-muted";
       } else {
         vmBadge.textContent = "Disconnected";
@@ -240,6 +263,46 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     if (liveToggleBtn) {
       liveToggleBtn.textContent = state.followLive ? "Pause Live" : "Resume Live";
     }
+    updateCaptureCountdown();
+  }
+
+  function updateCaptureCountdown() {
+    const node = el("vm-capture-countdown");
+    if (!node) return;
+    if (!state.vmOnline) {
+      node.textContent = "VM offline";
+      node.className = "cr-badge cr-badge-muted cr-mono";
+      return;
+    }
+    if (state.vmDisplayStatus === "connecting") {
+      node.textContent = "Scheduler starting…";
+      node.className = "cr-badge cr-badge-warn cr-mono";
+      return;
+    }
+    if (state.vmDisplayStatus === "capture_failed") {
+      const secs = state.nextCaptureAtMs
+        ? Math.max(1, Math.min(state.captureIntervalSecs, Math.ceil((state.nextCaptureAtMs - Date.now()) / 1000)))
+        : state.captureIntervalSecs;
+      node.textContent = `Retry in ${secs}s`;
+      node.className = "cr-badge cr-badge-danger cr-mono";
+      return;
+    }
+    if (state.vmDisplayStatus !== "live") {
+      node.textContent = "Scheduler disconnected";
+      node.className = "cr-badge cr-badge-danger cr-mono";
+      return;
+    }
+    if (!state.nextCaptureAtMs) {
+      state.nextCaptureAtMs = Date.now() + state.captureIntervalSecs * 1000;
+    }
+    const remainingMs = state.nextCaptureAtMs - Date.now();
+    if (remainingMs <= 0) {
+      node.textContent = "Capturing…";
+    } else {
+      const secs = Math.max(1, Math.min(state.captureIntervalSecs, Math.ceil(remainingMs / 1000)));
+      node.textContent = `Next screenshot in ${secs}s`;
+    }
+    node.className = "cr-badge cr-badge-ok cr-mono";
   }
 
   async function refreshTelemetry() {
@@ -647,10 +710,18 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     if (!entry || !entry.screenshot_id) return;
     if (!state.screenshots.some((s) => s.screenshot_id === entry.screenshot_id)) {
       state.screenshots.unshift(entry);
+      if (state.screenshots.length > 100) {
+        state.screenshots.length = 100;
+      }
     }
+    state.vmDisplayStatus = "live";
+    const nowMs = Date.now();
+    state.lastCaptureAtMs = nowMs;
+    state.nextCaptureAtMs = nowMs + state.captureIntervalSecs * 1000;
     if (state.followLive) {
       state.selectedScreenshotId = entry.screenshot_id;
     }
+    syncVmActionStates();
     renderScreenshotView();
   }
 
@@ -696,15 +767,15 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       if (meta) {
         const dims = current.width && current.height ? `${current.width}×${current.height} · ` : "";
         const liveLabel = state.followLive ? "Live" : "Paused";
-        meta.textContent = `${current.screenshot_id} · ${dims}${formatBytes(current.byte_len)} · ${liveLabel} · Observer: ${state.vmDisplayStatus} · ${formatEpoch(current.captured_at_epoch_secs)}`;
+        meta.textContent = `${current.screenshot_id} · ${dims}${formatBytes(current.byte_len)} · ${liveLabel} · Scheduler: ${state.vmDisplayStatus} · ${formatEpoch(current.captured_at_epoch_secs)}`;
       }
     } else if (img && empty) {
       img.hidden = true;
       empty.hidden = false;
       empty.textContent = state.vmOnline
-        ? `Guest display observer: ${state.vmDisplayStatus}. Waiting for display change or click Screenshot.`
+        ? `VM capture scheduler: ${state.vmDisplayStatus}. Waiting for next 5s frame or click Screenshot.`
         : "Guest VM is offline. Live display unavailable.";
-      if (meta) meta.textContent = `No screenshot loaded · Observer: ${state.vmDisplayStatus}`;
+      if (meta) meta.textContent = `No screenshot loaded · Scheduler: ${state.vmDisplayStatus}`;
     }
 
     if (strip) {
@@ -712,7 +783,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
         strip.innerHTML = `<div class="cr-empty">No captured screenshots yet.</div>`;
       } else {
         strip.innerHTML = state.screenshots
-          .slice(0, 8)
+          .slice(0, 100)
           .map((s) => {
             const active = current && s.screenshot_id === current.screenshot_id ? " active" : "";
             return `
@@ -1266,6 +1337,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     await refreshGuestFiles();
     connectSse();
     window.setInterval(updateUptimeLoop, 1000);
+    window.setInterval(updateCaptureCountdown, 250);
     window.setInterval(() => {
       if (!document.hidden) Promise.all([refreshHealth(), refreshTelemetry()]);
     }, 2500);

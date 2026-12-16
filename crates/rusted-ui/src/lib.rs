@@ -107,6 +107,11 @@ mod tests {
         assert!(CONTROL_ROOM_JS.contains("vm_display_status_changed"));
         assert!(CONTROL_ROOM_JS.contains("Pause Live"));
         assert!(CONTROL_ROOM_JS.contains("Resume Live"));
+        assert!(CONTROL_ROOM_JS.contains("Next screenshot in "));
+        assert!(CONTROL_ROOM_JS.contains(".slice(0, 100)"));
+        assert!(CONTROL_ROOM_JS.contains("capture_failed"));
+        assert!(CONTROL_ROOM_JS.contains("lastCaptureAtMs"));
+        assert!(CONTROL_ROOM_JS.contains("nextCaptureAtMs"));
         assert!(!CONTROL_ROOM_JS.contains("Guest Online (Screenshot Mode)"));
     }
 
