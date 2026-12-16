@@ -159,6 +159,10 @@ pub struct ControlRoomConfig {
     pub max_body_bytes: usize,
     /// Capacity of the broadcast channel for [`rusted_api::ControlRoomEvent`]s.
     pub event_channel_capacity: usize,
+    /// Maximum retained bytes in the rolling VM screenshot ring buffer (default 100 MiB).
+    pub max_screenshot_buffer_bytes: usize,
+    /// Secondary cap on maximum number of entries in the rolling VM screenshot ring buffer.
+    pub max_screenshot_buffer_entries: usize,
 }
 
 impl Default for ControlRoomConfig {
@@ -168,6 +172,8 @@ impl Default for ControlRoomConfig {
             port: 8484,
             max_body_bytes: rusted_api::DEFAULT_MAX_BODY_BYTES,
             event_channel_capacity: 128,
+            max_screenshot_buffer_bytes: 100 * 1024 * 1024,
+            max_screenshot_buffer_entries: 512,
         }
     }
 }
@@ -365,6 +371,18 @@ impl AppConfig {
         if self.control_room.event_channel_capacity == 0 {
             return Err(DomainError::Invalid {
                 message: "control_room.event_channel_capacity must be at least 1".to_string(),
+            });
+        }
+        if self.control_room.max_screenshot_buffer_bytes < 1024 * 1024 {
+            return Err(DomainError::Invalid {
+                message: "control_room.max_screenshot_buffer_bytes must be at least 1 MiB"
+                    .to_string(),
+            });
+        }
+        if self.control_room.max_screenshot_buffer_entries == 0 {
+            return Err(DomainError::Invalid {
+                message: "control_room.max_screenshot_buffer_entries must be at least 1"
+                    .to_string(),
             });
         }
 

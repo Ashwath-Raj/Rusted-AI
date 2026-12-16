@@ -201,18 +201,14 @@ impl BackendLoader for GgufMistralLoader {
                     mistralrs::PagedCacheType::Auto,
                 )
                 .and_then(|paged| {
-                    paged.with_execution_limits(
-                        mistralrs::core::ExecutionMemoryLimits {
-                            max_num_seqs: config.max_num_seqs,
-                            max_num_batched_tokens: 512,
-                            max_prefill_chunk_tokens: 128,
-                        },
-                    )
+                    paged.with_execution_limits(mistralrs::core::ExecutionMemoryLimits {
+                        max_num_seqs: config.max_num_seqs,
+                        max_num_batched_tokens: 512,
+                        max_prefill_chunk_tokens: 128,
+                    })
                 })
                 .map_err(|err| InferenceError::ModelLoadFailed {
-                    message: format!(
-                        "invalid CUDA execution memory limits: {err}"
-                    ),
+                    message: format!("invalid CUDA execution memory limits: {err}"),
                 })?;
 
                 builder = builder.with_paged_attn(paged_attn);

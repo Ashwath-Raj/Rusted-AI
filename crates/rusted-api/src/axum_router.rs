@@ -190,6 +190,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ui/api/vm/screenshots", get(ui_api_vm_screenshots_handler))
         .route("/ui/api/vm/screenshot", post(ui_api_vm_capture_handler))
         .route(
+            "/ui/api/vm/screenshots/clear",
+            post(ui_api_vm_clear_screenshots_handler),
+        )
+        .route(
             "/ui/api/vm/screenshots/{id}",
             get(ui_api_vm_screenshot_bytes_handler),
         )
@@ -268,6 +272,8 @@ async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
           <option value="150">150%</option>
         </select>
         <button type="button" id="vm-capture-btn" class="cr-btn" data-requires-vm="true" data-default-title="Capture live guest screenshot">Screenshot</button>
+        <button type="button" id="vm-live-toggle-btn" class="cr-btn" title="Pause or resume live display updates">Pause Live</button>
+        <button type="button" id="vm-clear-history-btn" class="cr-btn" title="Clear rolling screenshot history">Clear</button>
         <button type="button" id="vm-fullscreen-btn" class="cr-btn">Fullscreen</button>
         <button type="button" id="vm-restore-main-btn" class="cr-btn cr-btn-primary">Restore to Main Console</button>
       </div>
@@ -619,6 +625,8 @@ fn render_control_room_page(
               <option value="150">150%</option>
             </select>
             <button type="button" id="vm-capture-btn" class="cr-btn" data-requires-vm="true" data-default-title="Capture live guest screenshot">Screenshot</button>
+            <button type="button" id="vm-live-toggle-btn" class="cr-btn" title="Pause or resume live display updates">Pause Live</button>
+            <button type="button" id="vm-clear-history-btn" class="cr-btn" title="Clear rolling screenshot history">Clear</button>
             <button type="button" id="vm-detach-btn" class="cr-btn" title="Detach or dock VM pane">Detach</button>
             <button type="button" id="vm-fullscreen-btn" class="cr-btn" title="Toggle fullscreen (Esc to exit)">Fullscreen</button>
           </div>
@@ -1126,6 +1134,15 @@ async fn ui_api_vm_capture_handler(
     validate_browser_json_post(&state, &headers)?;
     let entry = state.handler.service().capture_vm_screenshot().await?;
     Ok(Json(entry).into_response())
+}
+
+async fn ui_api_vm_clear_screenshots_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiRejection> {
+    validate_browser_json_post(&state, &headers)?;
+    state.handler.service().clear_vm_screenshots().await?;
+    Ok(Json(serde_json::json!({ "cleared": true })).into_response())
 }
 
 async fn ui_api_vm_screenshot_bytes_handler(
@@ -2048,6 +2065,107 @@ mod tests {
             let r = app.clone().oneshot(req).await?;
             assert_eq!(r.status(), StatusCode::OK);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vm_live_controls_clear_route_and_sse_events_are_wired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{VmDisplayStreamStatus, VmScreenshotEntry};
+        use axum::body::to_bytes;
+
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+
+        // Main Control Room HTML and detached VM HTML include live toggle & clear history controls.
+        for path in ["/", "/vm-window"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8484")
+                .header(
+                    header::COOKIE,
+                    format!("rusted_session={TEST_SESSION_TOKEN}"),
+                )
+                .body(Body::empty())?;
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), 1024 * 1024).await?;
+            let html = String::from_utf8(body.to_vec())?;
+            assert!(html.contains("vm-live-toggle-btn"));
+            assert!(html.contains("vm-clear-history-btn"));
+            assert!(!html.contains("Guest Online (Screenshot Mode)"));
+        }
+
+        // Extract CSRF token from GET / to test POST /ui/api/vm/screenshots/clear.
+        let clear_no_csrf = Request::builder()
+            .method(Method::POST)
+            .uri("/ui/api/vm/screenshots/clear")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(clear_no_csrf).await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let home_req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .body(Body::empty())?;
+        let home_resp = app.clone().oneshot(home_req).await?;
+        let home_html =
+            String::from_utf8(to_bytes(home_resp.into_body(), 1024 * 1024).await?.to_vec())?;
+        let marker = "name=\"csrf-token\" content=\"";
+        let start = home_html
+            .find(marker)
+            .ok_or("missing csrf-token meta tag")?
+            + marker.len();
+        let end = home_html[start..]
+            .find('"')
+            .ok_or("unterminated csrf-token meta tag")?;
+        let csrf_token = &home_html[start..start + end];
+
+        let clear_ok = Request::builder()
+            .method(Method::POST)
+            .uri("/ui/api/vm/screenshots/clear")
+            .header(header::HOST, "127.0.0.1:8484")
+            .header(header::ORIGIN, "http://127.0.0.1:8484")
+            .header(
+                header::COOKIE,
+                format!("rusted_session={TEST_SESSION_TOKEN}"),
+            )
+            .header("x-csrf-token", csrf_token)
+            .body(Body::empty())?;
+        let resp = app.oneshot(clear_ok).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Verify SSE event contract serialization for new VM live events.
+        let shot_ev = ControlRoomEvent::VmScreenshotCaptured(VmScreenshotEntry {
+            screenshot_id: "shot-9".to_string(),
+            captured_at_epoch_secs: 1_700_000_000,
+            media_type: "image/png".to_string(),
+            width: Some(1280),
+            height: Some(800),
+            byte_len: 1234,
+            source: "observer".to_string(),
+        });
+        let shot_json = serde_json::to_string(&VersionedContract::new(shot_ev))?;
+        assert!(shot_json.contains("\"event\":\"vm_screenshot_captured\""));
+
+        let status_ev = ControlRoomEvent::VmDisplayStatusChanged {
+            status: VmDisplayStreamStatus::Live,
+            detail: Some("DISPLAY=:0".to_string()),
+        };
+        let status_json = serde_json::to_string(&VersionedContract::new(status_ev))?;
+        assert!(status_json.contains("\"event\":\"vm_display_status_changed\""));
+        assert!(status_json.contains("\"live\""));
         Ok(())
     }
 }

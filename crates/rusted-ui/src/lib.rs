@@ -103,6 +103,11 @@ mod tests {
         assert!(CONTROL_ROOM_JS.contains("ev.sequence"));
         assert!(CONTROL_ROOM_JS.contains("ev.state"));
         assert!(!CONTROL_ROOM_JS.contains("ev.detail"));
+        assert!(CONTROL_ROOM_JS.contains("vm_screenshot_captured"));
+        assert!(CONTROL_ROOM_JS.contains("vm_display_status_changed"));
+        assert!(CONTROL_ROOM_JS.contains("Pause Live"));
+        assert!(CONTROL_ROOM_JS.contains("Resume Live"));
+        assert!(!CONTROL_ROOM_JS.contains("Guest Online (Screenshot Mode)"));
     }
 
     #[test]

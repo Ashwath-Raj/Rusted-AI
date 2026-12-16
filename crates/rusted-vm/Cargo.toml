@@ -14,6 +14,10 @@ workspace = true
 name = "rusted-guest-agent"
 path = "src/bin/rusted_guest_agent.rs"
 
+[[bin]]
+name = "rusted-display-observer"
+path = "src/bin/rusted_display_observer.rs"
+
 [dependencies]
 image = { workspace = true }
 rusted-types = { workspace = true }
@@ -22,3 +26,4 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 tracing = { workspace = true }
+x11rb = { workspace = true }

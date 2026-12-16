@@ -116,6 +116,11 @@ pub trait ControlRoomService: Send + Sync {
         })
     }
 
+    /// Clears the rolling VM screenshot history buffer.
+    fn clear_vm_screenshots(&self) -> ApiFuture<'_, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Triggers a bounded operator quick action inside the guest VM.
     fn trigger_quick_action(
         &self,

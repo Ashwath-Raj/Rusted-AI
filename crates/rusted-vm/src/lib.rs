@@ -5,6 +5,7 @@
 //! **Must not own:** Model prompts, task planning, or raw QMP exposure to tools/models.
 
 pub mod config;
+pub mod display_observer;
 pub mod error;
 pub mod firewall;
 pub mod guest;
@@ -19,13 +20,15 @@ pub use config::{
     VmConfig, VmDiskConfig, VmDisplayConfig, VmNetworkConfig, VmResourceLimits, VmTimeouts,
     verify_no_tcp_qmp_in_argv,
 };
+pub use display_observer::{DisplayChangeReason, DisplayObserverConfig, DisplayObserverWireEvent};
 pub use error::{VmError, VmLifecycleState};
 pub use firewall::{
     DEFAULT_HOST_EGRESS_HELPER, HostEgressCommand, HostEgressFirewall, NftablesHostFirewall,
 };
 pub use guest::{
-    GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction, MouseButton,
-    NetworkEgressState, VmFuture,
+    DisplayChangeNotification, DisplayObserverEvent, DisplayObserverSubscription,
+    DisplayStreamStatus, GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction,
+    MouseButton, NetworkEgressState, VmFuture,
 };
 pub use qmp::{QmpEvent, QmpTimestamp};
 pub use rusted_types::ScaffoldDescriptor;

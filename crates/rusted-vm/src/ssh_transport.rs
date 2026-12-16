@@ -6,11 +6,13 @@
 //! envelopes correlated by monotonic `correlation_id`.
 
 use crate::config::validate_safe_path;
+use crate::display_observer::DisplayObserverWireEvent;
 use crate::error::VmError;
 use crate::firewall::{HostEgressFirewall, NftablesHostFirewall};
 use crate::guest::{
-    GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction, NetworkEgressState,
-    VmFuture,
+    DisplayChangeNotification, DisplayObserverEvent, DisplayObserverSubscription,
+    DisplayStreamStatus, GuestExecRequest, GuestExecResponse, GuestRuntimeClient, GuiAction,
+    NetworkEgressState, VmFuture,
 };
 use crate::supervisor::VmSupervisor;
 use rusted_types::{ImageFormat, ImageInput};
@@ -21,9 +23,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, watch};
 
 /// Maximum JSON response envelope size accepted from the guest management channel (8 MiB).
 pub const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
@@ -1077,6 +1079,194 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
             .as_ref()
             .is_some_and(|fw| fw.is_host_enforced())
     }
+
+    fn subscribe_display_changes(
+        &self,
+        mut external_cancel: watch::Receiver<bool>,
+    ) -> VmFuture<'_, Result<DisplayObserverSubscription, VmError>> {
+        Box::pin(async move {
+            let supervisor = Arc::clone(&self.supervisor);
+            let transport = Arc::clone(&self.transport);
+            let observer_cmd = std::env::var("RUSTED_DISPLAY_OBSERVER_CMD")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/usr/local/bin/rusted-display-observer".to_string());
+
+            let (tx, rx) = mpsc::channel::<DisplayObserverEvent>(64);
+            let (internal_cancel_tx, mut internal_cancel_rx) = watch::channel(false);
+
+            let task = tokio::spawn(async move {
+                let mut backoff_ms = 1_000_u64;
+                loop {
+                    if *external_cancel.borrow() || *internal_cancel_rx.borrow() || tx.is_closed() {
+                        break;
+                    }
+                    let _ = tx
+                        .send(DisplayObserverEvent::Status {
+                            status: DisplayStreamStatus::Connecting,
+                            detail: Some("connecting to guest X11 display observer".to_string()),
+                        })
+                        .await;
+
+                    let mut argv = transport.build_ssh_argv();
+                    argv.push(OsString::from("-o"));
+                    argv.push(OsString::from("ServerAliveInterval=10"));
+                    argv.push(OsString::from("-o"));
+                    argv.push(OsString::from("ServerAliveCountMax=2"));
+                    argv.push(OsString::from(format!(
+                        "{}@{}",
+                        transport.config.guest_user, transport.config.management_host
+                    )));
+                    argv.push(OsString::from(&observer_cmd));
+
+                    let mut cmd = Command::new(&transport.config.ssh_binary);
+                    cmd.args(&argv)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+
+                    let mut child = match cmd.spawn() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(DisplayObserverEvent::Status {
+                                    status: DisplayStreamStatus::Disconnected,
+                                    detail: Some(format!("failed spawning observer ssh: {err}")),
+                                })
+                                .await;
+                            break;
+                        }
+                    };
+
+                    let Some(stdout) = child.stdout.take() else {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break;
+                    };
+                    let mut lines = BufReader::new(stdout).lines();
+                    let disconnected_reason: Option<String>;
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = external_cancel.changed() => {
+                                if *external_cancel.borrow() {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    let _ = tx.send(DisplayObserverEvent::Status {
+                                        status: DisplayStreamStatus::Disconnected,
+                                        detail: Some("display observer stopped on shutdown".to_string()),
+                                    }).await;
+                                    return;
+                                }
+                            }
+                            _ = internal_cancel_rx.changed() => {
+                                if *internal_cancel_rx.borrow() {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    return;
+                                }
+                            }
+                            line_res = lines.next_line() => {
+                                match line_res {
+                                    Ok(Some(line)) => {
+                                        if line.trim().is_empty() {
+                                            continue;
+                                        }
+                                        match serde_json::from_str::<DisplayObserverWireEvent>(&line) {
+                                            Ok(DisplayObserverWireEvent::Connected { display, width, height }) => {
+                                                backoff_ms = 1_000;
+                                                let _ = tx.send(DisplayObserverEvent::Status {
+                                                    status: DisplayStreamStatus::Live,
+                                                    detail: Some(format!("{display} ({width}x{height})")),
+                                                }).await;
+                                            }
+                                            Ok(DisplayObserverWireEvent::Changed { seq, width, height, region_count: _, reason }) => {
+                                                if tx.send(DisplayObserverEvent::DisplayChanged(DisplayChangeNotification {
+                                                    seq,
+                                                    width,
+                                                    height,
+                                                    reason,
+                                                })).await.is_err() {
+                                                    let _ = child.kill().await;
+                                                    let _ = child.wait().await;
+                                                    return;
+                                                }
+                                            }
+                                            Ok(DisplayObserverWireEvent::Disconnected { reason }) => {
+                                                disconnected_reason = Some(reason);
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!("ignoring malformed display observer line: {err}");
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        disconnected_reason = Some("guest display observer stream closed".to_string());
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        disconnected_reason = Some(format!("observer read error: {err}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+
+                    if *external_cancel.borrow() || *internal_cancel_rx.borrow() || tx.is_closed() {
+                        break;
+                    }
+
+                    let healthy = {
+                        let mut guard = supervisor.lock().await;
+                        guard.health_check().await.is_ok()
+                    };
+                    if !healthy {
+                        let _ = tx
+                            .send(DisplayObserverEvent::Status {
+                                status: DisplayStreamStatus::Disconnected,
+                                detail: Some("VM offline or unhealthy".to_string()),
+                            })
+                            .await;
+                        break;
+                    }
+
+                    let _ = tx
+                        .send(DisplayObserverEvent::Status {
+                            status: DisplayStreamStatus::Reconnecting,
+                            detail: disconnected_reason,
+                        })
+                        .await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = external_cancel.changed() => {
+                            if *external_cancel.borrow() {
+                                break;
+                            }
+                        }
+                        _ = internal_cancel_rx.changed() => {
+                            if *internal_cancel_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    backoff_ms = (backoff_ms * 2).min(8_000);
+                }
+            });
+
+            Ok(DisplayObserverSubscription::new(
+                rx,
+                internal_cancel_tx,
+                task,
+            ))
+        })
+    }
 }
 
 fn collect_workspace_files(root: &Path) -> Result<Vec<WorkspaceTransferFile>, VmError> {
@@ -1526,6 +1716,181 @@ mod tests {
         assert_eq!(
             *calls,
             vec!["deny-default", "allow:task-2", "revoke:task_scope_revoked"]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn display_observer_subscription_streams_events_and_kills_child_on_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = std::env::temp_dir().join("rusted_vm_display_sub_test");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp)?;
+
+        let key_path = temp.join("id_ed25519");
+        let known_hosts = temp.join("known_hosts");
+        let fake_ssh = temp.join("fake_ssh.sh");
+        let pid_file = temp.join("child.pid");
+        std::fs::write(&key_path, "dummy-key")?;
+        std::fs::write(
+            &known_hosts,
+            "169.254.42.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n",
+        )?;
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\necho '{{\"type\":\"connected\",\"display\":\":0\",\"width\":1280,\"height\":800}}'\necho '{{\"type\":\"changed\",\"seq\":1,\"width\":1280,\"height\":800,\"region_count\":2,\"reason\":\"damage\"}}'\nsleep 30\n",
+                pid_file.display()
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        let transport = Arc::new(SshGuestTransport::new(SshManagementConfig {
+            ssh_binary: fake_ssh.clone(),
+            management_host: "169.254.42.2".to_string(),
+            management_port: 22,
+            guest_user: "rusted".to_string(),
+            private_key_path: key_path.clone(),
+            known_hosts_path: known_hosts.clone(),
+            guest_agent_command: "/usr/local/bin/rusted-guest-agent".to_string(),
+            connect_timeout_secs: 5,
+        })?);
+        let sup = Arc::new(tokio::sync::Mutex::new(VmSupervisor::new(
+            crate::config::VmConfig {
+                vm_id: "obs-test-vm".to_string(),
+                qemu_binary: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+                enable_kvm: true,
+                machine_type: "q35".to_string(),
+                cpu_model: "host".to_string(),
+                resources: crate::config::VmResourceLimits::default(),
+                disk: crate::config::VmDiskConfig {
+                    base_image: PathBuf::from("/var/lib/rusted/ubuntu-base.qcow2"),
+                    overlay_image: temp.join("overlay.qcow2"),
+                    interface: crate::config::DiskInterface::VirtioBlk,
+                    snapshot_mode: false,
+                },
+                qmp: crate::config::QmpSocketConfig::new(temp.join("qmp.sock")),
+                network: crate::config::VmNetworkConfig::default(),
+                runtime_dir: temp.clone(),
+                display: crate::config::VmDisplayConfig::None,
+                timeouts: crate::config::VmTimeouts::default(),
+            },
+        )?));
+
+        let client = QemuGuestRuntimeClient::with_host_firewall(
+            Arc::clone(&sup),
+            Arc::clone(&transport),
+            temp.join("shots"),
+            None,
+        );
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut sub = client.subscribe_display_changes(cancel_rx).await?;
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await?
+            .ok_or("expected Connecting")?;
+        assert!(matches!(
+            ev1,
+            DisplayObserverEvent::Status {
+                status: DisplayStreamStatus::Connecting,
+                ..
+            }
+        ));
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await?
+            .ok_or("expected Live")?;
+        assert!(matches!(
+            ev2,
+            DisplayObserverEvent::Status {
+                status: DisplayStreamStatus::Live,
+                ..
+            }
+        ));
+        let ev3 = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await?
+            .ok_or("expected DisplayChanged")?;
+        assert!(matches!(
+            ev3,
+            DisplayObserverEvent::DisplayChanged(DisplayChangeNotification {
+                seq: 1,
+                width: 1280,
+                height: 800,
+                ..
+            })
+        ));
+
+        let pid_str = std::fs::read_to_string(&pid_file)?;
+        let child_pid = pid_str.trim();
+        assert!(!child_pid.is_empty());
+
+        cancel_tx.send(true)?;
+        let ev4 = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await?
+            .ok_or("expected Disconnected on cancel")?;
+        assert!(matches!(
+            ev4,
+            DisplayObserverEvent::Status {
+                status: DisplayStreamStatus::Disconnected,
+                ..
+            }
+        ));
+        // Give kernel a brief moment to reap the killed child process.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !PathBuf::from(format!("/proc/{child_pid}")).exists(),
+            "child observer process {child_pid} leaked after cancellation"
+        );
+
+        // Dead observer when VM is stopped reports Disconnected cleanly.
+        let dead_ssh = temp.join("dead_ssh.sh");
+        std::fs::write(&dead_ssh, "#!/bin/sh\nexit 1\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dead_ssh, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let dead_transport = Arc::new(SshGuestTransport::new(SshManagementConfig {
+            ssh_binary: dead_ssh,
+            management_host: "169.254.42.2".to_string(),
+            management_port: 22,
+            guest_user: "rusted".to_string(),
+            private_key_path: key_path,
+            known_hosts_path: known_hosts,
+            guest_agent_command: "/usr/local/bin/rusted-guest-agent".to_string(),
+            connect_timeout_secs: 5,
+        })?);
+        let dead_client = QemuGuestRuntimeClient::with_host_firewall(
+            sup,
+            dead_transport,
+            temp.join("shots2"),
+            None,
+        );
+        let (_tx2, rx2) = watch::channel(false);
+        let mut sub2 = dead_client.subscribe_display_changes(rx2).await?;
+        let mut saw_disconnected = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(2), sub2.rx.recv()).await {
+                Ok(Some(DisplayObserverEvent::Status {
+                    status: DisplayStreamStatus::Disconnected,
+                    ..
+                })) => {
+                    saw_disconnected = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_disconnected,
+            "expected Disconnected when dead observer exits on offline VM"
         );
 
         let _ = std::fs::remove_dir_all(&temp);

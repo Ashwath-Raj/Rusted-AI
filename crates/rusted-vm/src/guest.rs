@@ -3,6 +3,7 @@
 //! Exposes high-level, bounded guest operations without leaking raw QMP commands,
 //! Unix socket paths, or SSH/management credentials.
 
+use crate::display_observer::DisplayChangeReason;
 use crate::error::VmError;
 use rusted_types::ImageInput;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
 /// Boxed `Send` future returned by [`GuestRuntimeClient`] methods.
 pub type VmFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -162,5 +164,95 @@ pub trait GuestRuntimeClient: Send + Sync {
     /// Returns `true` when this runtime client enforces egress at the host firewall layer.
     fn is_host_firewall_enforced(&self) -> bool {
         false
+    }
+
+    /// Starts a long-lived, authenticated guest display-change subscription cancelled by `cancel`.
+    fn subscribe_display_changes(
+        &self,
+        _cancel: watch::Receiver<bool>,
+    ) -> VmFuture<'_, Result<DisplayObserverSubscription, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+}
+
+/// Live connection state of the event-driven guest display observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayStreamStatus {
+    /// Observer is disconnected or VM is stopped.
+    Disconnected,
+    /// Establishing the authenticated guest observer stream.
+    Connecting,
+    /// Receiving live X11 DAMAGE notifications from the guest display.
+    Live,
+    /// Observer disconnected unexpectedly; attempting bounded reconnect while VM is healthy.
+    Reconnecting,
+    /// Guest display observer binary or X11 DAMAGE extension is unavailable.
+    Unavailable,
+}
+
+/// Compact typed notification emitted when the guest X11 display changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayChangeNotification {
+    /// Monotonic observer sequence number.
+    pub seq: u64,
+    /// Current guest display width in pixels.
+    pub width: u32,
+    /// Current guest display height in pixels.
+    pub height: u32,
+    /// Cause of the display change.
+    pub reason: DisplayChangeReason,
+}
+
+/// Events yielded by [`DisplayObserverSubscription`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayObserverEvent {
+    /// Observer stream status transition.
+    Status {
+        /// Current stream state.
+        status: DisplayStreamStatus,
+        /// Optional non-secret diagnostic detail.
+        detail: Option<String>,
+    },
+    /// Guest X11 display changed; host should capture a QMP screenshot.
+    DisplayChanged(DisplayChangeNotification),
+}
+
+/// Active guest display-change subscription. Dropping it cancels and aborts the
+/// underlying observer task cleanly without leaking child SSH processes.
+pub struct DisplayObserverSubscription {
+    /// Receiver for typed display-change and status events.
+    pub rx: mpsc::Receiver<DisplayObserverEvent>,
+    cancel_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DisplayObserverSubscription {
+    /// Constructs a [`DisplayObserverSubscription`] from its channel, cancel sender, and handle.
+    #[must_use]
+    pub fn new(
+        rx: mpsc::Receiver<DisplayObserverEvent>,
+        cancel_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            rx,
+            cancel_tx,
+            task: Some(task),
+        }
+    }
+
+    /// Gracefully signals cancellation and aborts the observer task if still running.
+    pub fn cancel(&mut self) {
+        let _ = self.cancel_tx.send(true);
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for DisplayObserverSubscription {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }

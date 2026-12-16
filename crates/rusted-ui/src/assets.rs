@@ -43,6 +43,9 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     vmDetached: false,
     vmFullscreen: false,
     vmOnline: false,
+    vmDisplayStatus: "disconnected",
+    followLive: true,
+    sseHadError: false,
     currentVmPath: "/home/rusted",
     screenshots: [],
     selectedScreenshotId: null,
@@ -167,6 +170,11 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       const h = await apiGet("/ui/api/health");
       state.lastHealthOkAt = Date.now();
       state.vmOnline = Boolean(h.vm_ready);
+      if (h.display_stream_status) {
+        state.vmDisplayStatus = h.display_stream_status;
+      } else if (!state.vmOnline) {
+        state.vmDisplayStatus = "disconnected";
+      }
       const vmChip = el("hdr-vm-chip");
       if (vmChip) {
         vmChip.textContent = h.vm_ready ? "VM: Ready" : "VM: Offline";
@@ -208,8 +216,29 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     });
     const vmBadge = el("vm-env-badge");
     if (vmBadge) {
-      vmBadge.textContent = state.vmOnline ? "Guest Online (Screenshot Mode)" : "Guest Offline";
-      vmBadge.className = state.vmOnline ? "cr-badge cr-badge-ok" : "cr-badge cr-badge-muted";
+      if (!state.vmOnline) {
+        vmBadge.textContent = "Guest Offline";
+        vmBadge.className = "cr-badge cr-badge-muted";
+      } else if (state.vmDisplayStatus === "live") {
+        vmBadge.textContent = "Guest Live";
+        vmBadge.className = "cr-badge cr-badge-ok";
+      } else if (state.vmDisplayStatus === "connecting") {
+        vmBadge.textContent = "Connecting…";
+        vmBadge.className = "cr-badge cr-badge-warn";
+      } else if (state.vmDisplayStatus === "reconnecting") {
+        vmBadge.textContent = "Reconnecting…";
+        vmBadge.className = "cr-badge cr-badge-warn";
+      } else if (state.vmDisplayStatus === "unavailable") {
+        vmBadge.textContent = "Observer Unavailable";
+        vmBadge.className = "cr-badge cr-badge-muted";
+      } else {
+        vmBadge.textContent = "Disconnected";
+        vmBadge.className = "cr-badge cr-badge-danger";
+      }
+    }
+    const liveToggleBtn = el("vm-live-toggle-btn");
+    if (liveToggleBtn) {
+      liveToggleBtn.textContent = state.followLive ? "Pause Live" : "Resume Live";
     }
   }
 
@@ -605,11 +634,45 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     try {
       const list = await apiGet("/ui/api/vm/screenshots");
       state.screenshots = list || [];
-      if (!state.selectedScreenshotId && state.screenshots.length) {
+      if (state.followLive && state.screenshots.length) {
+        state.selectedScreenshotId = state.screenshots[0].screenshot_id;
+      } else if (!state.selectedScreenshotId && state.screenshots.length) {
         state.selectedScreenshotId = state.screenshots[0].screenshot_id;
       }
       renderScreenshotView();
     } catch (_) {}
+  }
+
+  function applyLiveScreenshotEvent(entry) {
+    if (!entry || !entry.screenshot_id) return;
+    if (!state.screenshots.some((s) => s.screenshot_id === entry.screenshot_id)) {
+      state.screenshots.unshift(entry);
+    }
+    if (state.followLive) {
+      state.selectedScreenshotId = entry.screenshot_id;
+    }
+    renderScreenshotView();
+  }
+
+  function toggleFollowLive() {
+    state.followLive = !state.followLive;
+    if (state.followLive && state.screenshots.length) {
+      state.selectedScreenshotId = state.screenshots[0].screenshot_id;
+    }
+    syncVmActionStates();
+    renderScreenshotView();
+  }
+
+  async function clearScreenshotHistory() {
+    try {
+      await apiPost("/ui/api/vm/screenshots/clear", {});
+      state.screenshots = [];
+      state.selectedScreenshotId = null;
+      renderScreenshotView();
+      setStatusBanner("Screenshot history cleared", false);
+    } catch (err) {
+      setStatusBanner(`Clear history failed: ${err.message}`, true);
+    }
   }
 
   function renderScreenshotView() {
@@ -632,15 +695,16 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
       empty.hidden = true;
       if (meta) {
         const dims = current.width && current.height ? `${current.width}×${current.height} · ` : "";
-        meta.textContent = `${current.screenshot_id} · ${dims}${formatBytes(current.byte_len)} · Captured ${formatEpoch(current.captured_at_epoch_secs)}`;
+        const liveLabel = state.followLive ? "Live" : "Paused";
+        meta.textContent = `${current.screenshot_id} · ${dims}${formatBytes(current.byte_len)} · ${liveLabel} · Observer: ${state.vmDisplayStatus} · ${formatEpoch(current.captured_at_epoch_secs)}`;
       }
     } else if (img && empty) {
       img.hidden = true;
       empty.hidden = false;
       empty.textContent = state.vmOnline
-        ? "No screenshot captured yet. Click Screenshot to capture live guest display."
+        ? `Guest display observer: ${state.vmDisplayStatus}. Waiting for display change or click Screenshot.`
         : "Guest VM is offline. Live display unavailable.";
-      if (meta) meta.textContent = "No screenshot loaded";
+      if (meta) meta.textContent = `No screenshot loaded · Observer: ${state.vmDisplayStatus}`;
     }
 
     if (strip) {
@@ -661,7 +725,9 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
           .join("");
         strip.querySelectorAll(".cr-thumb").forEach((btn) => {
           btn.addEventListener("click", () => {
+            state.followLive = false;
             state.selectedScreenshotId = btn.getAttribute("data-shot-id");
+            syncVmActionStates();
             renderScreenshotView();
           });
         });
@@ -740,16 +806,38 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
   function connectSse() {
     const src = new EventSource("/ui/api/events");
     src.onopen = () => {
+      const reconnected = state.sseHadError;
+      state.sseHadError = false;
       state.sseConnected = true;
       updateConnectionChip();
+      if (reconnected) {
+        refreshScreenshots();
+        refreshHealth();
+        refreshTasks();
+      }
     };
     src.onerror = () => {
+      state.sseHadError = true;
       state.sseConnected = false;
       updateConnectionChip();
     };
-    src.addEventListener("control_room_event", () => {
+    src.addEventListener("control_room_event", (ev) => {
       state.sseConnected = true;
       updateConnectionChip();
+      try {
+        const envelope = JSON.parse(ev.data || "{}");
+        const payload = envelope && envelope.payload ? envelope.payload : envelope;
+        if (payload && payload.event === "vm_screenshot_captured" && payload.data) {
+          applyLiveScreenshotEvent(payload.data);
+          return;
+        }
+        if (payload && payload.event === "vm_display_status_changed" && payload.data) {
+          state.vmDisplayStatus = payload.data.status || "disconnected";
+          syncVmActionStates();
+          renderScreenshotView();
+          return;
+        }
+      } catch (_) {}
       refreshTasks();
       refreshHealth();
       refreshLogs();
@@ -969,6 +1057,10 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     if (zoomSel) zoomSel.addEventListener("change", () => applyVmZoom(zoomSel.value));
     const shotBtn = el("vm-capture-btn");
     if (shotBtn) shotBtn.addEventListener("click", captureScreenshotNow);
+    const liveToggleBtn = el("vm-live-toggle-btn");
+    if (liveToggleBtn) liveToggleBtn.addEventListener("click", toggleFollowLive);
+    const clearHistBtn = el("vm-clear-history-btn");
+    if (clearHistBtn) clearHistBtn.addEventListener("click", clearScreenshotHistory);
     const fsBtn = el("vm-fullscreen-btn");
     if (fsBtn) fsBtn.addEventListener("click", () => toggleFullscreen(false));
     const detachBtn = el("vm-detach-btn");

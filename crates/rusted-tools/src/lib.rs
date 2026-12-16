@@ -6,6 +6,7 @@
 //! **Must not own:** Unrestricted host filesystem, host shell, or policy bypass.
 
 pub mod backend;
+pub mod browser;
 pub mod error;
 pub mod executor;
 pub mod schema;
@@ -14,6 +15,12 @@ pub mod vm_backend;
 pub use backend::{
     BoxFuture, GuestExecRequest, GuestExecResponse, GuestNetworkExecRequest, GuestNetworkResponse,
     GuestRuntimeBackend, GuestWriteReceipt, NetworkEgressState, WorkspaceTransferReceipt,
+};
+pub use browser::{
+    BrowserAccessibilitySnapshot, BrowserCandidateResult, BrowserElementRef, BrowserInteraction,
+    BrowserPageMetadata, BrowserRuntime, BrowserRuntimeError, BrowserSearchEvidence,
+    BrowserSearchSession, BrowserSessionMode, UntrustedPageText, VmBrowserRuntime,
+    classify_page_metadata_error, extract_candidate_results,
 };
 pub use error::ToolError;
 pub use executor::{

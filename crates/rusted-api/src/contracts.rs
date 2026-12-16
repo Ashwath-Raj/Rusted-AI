@@ -260,6 +260,9 @@ pub struct HealthReport {
     pub vm_ready: bool,
     /// Whether the embedded mistral.rs inference runtime is ready.
     pub inference_ready: bool,
+    /// Live connection status of the event-driven guest display observer.
+    #[serde(default)]
+    pub display_stream_status: VmDisplayStreamStatus,
 }
 
 impl HealthReport {
@@ -280,8 +283,26 @@ impl HealthReport {
             pending_approvals,
             vm_ready,
             inference_ready,
+            display_stream_status: VmDisplayStreamStatus::Disconnected,
         }
     }
+}
+
+/// Live connection state of the event-driven guest display observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmDisplayStreamStatus {
+    /// Observer is disconnected or guest VM is offline.
+    #[default]
+    Disconnected,
+    /// Establishing the authenticated guest observer connection.
+    Connecting,
+    /// Actively receiving X11 DAMAGE display-change events.
+    Live,
+    /// Reconnecting after an unexpected observer disconnect.
+    Reconnecting,
+    /// Display observer binary or X11 DAMAGE extension is unavailable.
+    Unavailable,
 }
 
 /// Live events broadcast from the Control Room API to subscribed UI clients.
@@ -326,6 +347,15 @@ pub enum ControlRoomEvent {
     },
     /// A new audit event was appended to the task log.
     AuditEventAppended(TaskAuditEvent),
+    /// A new VM display screenshot was captured into the rolling buffer.
+    VmScreenshotCaptured(VmScreenshotEntry),
+    /// Guest display-observer connection status changed.
+    VmDisplayStatusChanged {
+        /// Current observer connection status.
+        status: VmDisplayStreamStatus,
+        /// Optional non-secret status detail.
+        detail: Option<String>,
+    },
     /// Event stream connection/lag status notification.
     ConnectionStatus {
         /// Whether the event stream is connected.

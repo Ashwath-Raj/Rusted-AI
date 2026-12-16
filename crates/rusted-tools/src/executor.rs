@@ -4,6 +4,10 @@
 use crate::backend::{
     GuestExecRequest, GuestNetworkExecRequest, GuestRuntimeBackend, NetworkEgressState,
 };
+use crate::browser::{
+    BrowserRuntime, BrowserRuntimeError, BrowserSearchEvidence, BrowserSessionMode,
+    VmBrowserRuntime, classify_page_metadata_error, extract_candidate_results,
+};
 use crate::error::ToolError;
 use crate::schema::{
     DEFAULT_MAX_SCREENSHOT_BYTES, GuestToolRequest, ImageSearchProvider, MAX_SHELL_OUTPUT_BYTES,
@@ -85,6 +89,7 @@ pub struct ToolExecutionOutcome {
 /// delegates guest operations to a narrow [`GuestRuntimeBackend`].
 pub struct GuestToolExecutor {
     backend: Arc<dyn GuestRuntimeBackend>,
+    browser_runtime: Arc<dyn BrowserRuntime>,
     observation_timeout: Duration,
     observation_max_bytes: usize,
     browser_settle_delay: Duration,
@@ -94,12 +99,21 @@ impl GuestToolExecutor {
     /// Creates a new [`GuestToolExecutor`] backed by `backend`.
     #[must_use]
     pub fn new(backend: Arc<dyn GuestRuntimeBackend>) -> Self {
+        let browser_runtime = Arc::new(VmBrowserRuntime::new(Arc::clone(&backend)));
         Self {
             backend,
+            browser_runtime,
             observation_timeout: Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
             observation_max_bytes: DEFAULT_MAX_SCREENSHOT_BYTES,
             browser_settle_delay: Duration::from_millis(750),
         }
+    }
+
+    /// Overrides the [`BrowserRuntime`] used by `guest_browser_search_images`.
+    #[must_use]
+    pub fn with_browser_runtime(mut self, browser_runtime: Arc<dyn BrowserRuntime>) -> Self {
+        self.browser_runtime = browser_runtime;
+        self
     }
 
     /// Overrides the timeout and byte ceiling used for post-action observation screenshots.
@@ -555,52 +569,214 @@ impl GuestToolExecutor {
             return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
         }
 
-        let res = run_with_deadline_and_cancel(
+        let open_res = run_with_deadline_and_cancel(
             deadline,
             cancel,
-            self.backend.launch_guest_browser(url, deadline),
+            self.browser_runtime.open_and_search(url, deadline),
         )
         .await;
-
-        match res {
-            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
-            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
-            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
-            RunControl::Completed(Ok(())) => {
-                // Allow the guest browser window time to map and load results before observing.
-                let settle_delay = self.browser_settle_delay;
-                if !settle_delay.is_zero() {
-                    match run_with_deadline_and_cancel(deadline, cancel, async move {
-                        tokio::time::sleep(settle_delay).await;
-                        Ok::<(), VmError>(())
-                    })
-                    .await
-                    {
-                        RunControl::Cancelled => {
-                            return cancelled_outcome(step_id, tool_name, "cancelled");
-                        }
-                        RunControl::TimedOut => {
-                            return timed_out_outcome(step_id, tool_name, deadline);
-                        }
-                        RunControl::Completed(Ok(())) | RunControl::Completed(Err(_)) => {}
-                    }
-                }
-                let summary = format!(
-                    "launched guest browser image search ({}) for '{}' ({})",
-                    provider.as_str(),
-                    query,
-                    url.as_str()
-                );
-                self.observe_after_consequential_action(
-                    step_id,
-                    tool_name,
-                    ToolExecutionStatus::Succeeded,
-                    None,
-                    summary,
-                    cancel,
-                )
-                .await
+        let session = match open_res {
+            RunControl::Cancelled => return cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => return timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => {
+                return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
             }
+            RunControl::Completed(Ok(session)) => session,
+        };
+
+        let wait_res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.browser_runtime.wait_for_ready(&session, deadline),
+        )
+        .await;
+        match wait_res {
+            RunControl::Cancelled => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return cancelled_outcome(step_id, tool_name, "cancelled");
+            }
+            RunControl::TimedOut => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return timed_out_outcome(step_id, tool_name, deadline);
+            }
+            RunControl::Completed(Err(err)) => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return browser_error_outcome(step_id, tool_name, err, deadline);
+            }
+            RunControl::Completed(Ok(())) => {}
+        }
+
+        if session.mode == BrowserSessionMode::VisualGuiFallback
+            && !self.browser_settle_delay.is_zero()
+        {
+            match run_with_deadline_and_cancel(deadline, cancel, async {
+                tokio::time::sleep(self.browser_settle_delay).await;
+                Ok::<(), BrowserRuntimeError>(())
+            })
+            .await
+            {
+                RunControl::Cancelled => {
+                    let _ = self
+                        .browser_runtime
+                        .close_session(session, Duration::from_secs(2))
+                        .await;
+                    return cancelled_outcome(step_id, tool_name, "cancelled");
+                }
+                RunControl::TimedOut => {
+                    let _ = self
+                        .browser_runtime
+                        .close_session(session, Duration::from_secs(2))
+                        .await;
+                    return timed_out_outcome(step_id, tool_name, deadline);
+                }
+                RunControl::Completed(_) => {}
+            }
+        }
+
+        let meta_res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.browser_runtime.read_url_and_title(&session, deadline),
+        )
+        .await;
+        let meta = match meta_res {
+            RunControl::Cancelled => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return cancelled_outcome(step_id, tool_name, "cancelled");
+            }
+            RunControl::TimedOut => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return timed_out_outcome(step_id, tool_name, deadline);
+            }
+            RunControl::Completed(Err(err)) => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return browser_error_outcome(step_id, tool_name, err, deadline);
+            }
+            RunControl::Completed(Ok(meta)) => meta,
+        };
+
+        if let Some(err) = classify_page_metadata_error(&meta) {
+            let _ = self
+                .browser_runtime
+                .close_session(session, Duration::from_secs(2))
+                .await;
+            return browser_error_outcome(step_id, tool_name, err, deadline);
+        }
+
+        let snap_res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.browser_runtime
+                .accessibility_snapshot(&session, deadline),
+        )
+        .await;
+        let snapshot = match snap_res {
+            RunControl::Cancelled => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return cancelled_outcome(step_id, tool_name, "cancelled");
+            }
+            RunControl::TimedOut => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return timed_out_outcome(step_id, tool_name, deadline);
+            }
+            RunControl::Completed(Err(err)) => {
+                let _ = self
+                    .browser_runtime
+                    .close_session(session, Duration::from_secs(2))
+                    .await;
+                return browser_error_outcome(step_id, tool_name, err, deadline);
+            }
+            RunControl::Completed(Ok(snap)) => snap,
+        };
+
+        let candidate_results = extract_candidate_results(&snapshot, 12);
+        if session.mode == BrowserSessionMode::StructuredAutomation && candidate_results.is_empty()
+        {
+            let _ = self
+                .browser_runtime
+                .close_session(session, Duration::from_secs(2))
+                .await;
+            return browser_error_outcome(
+                step_id,
+                tool_name,
+                BrowserRuntimeError::NoCandidateResults,
+                deadline,
+            );
+        }
+
+        let screenshot = if session.mode == BrowserSessionMode::VisualGuiFallback {
+            match run_with_deadline_and_cancel(
+                self.observation_timeout,
+                cancel,
+                self.browser_runtime.capture_screenshot(
+                    &session,
+                    self.observation_max_bytes,
+                    self.observation_timeout,
+                ),
+            )
+            .await
+            {
+                RunControl::Completed(Ok(img)) => Some(img),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let evidence = BrowserSearchEvidence {
+            mode: session.mode,
+            page_url: meta.url,
+            page_title: meta.title,
+            candidate_results,
+            screenshot_captured: screenshot.is_some(),
+        };
+        let observed_state = serde_json::to_string(&evidence).ok();
+        let summary = format!(
+            "guest browser image search ({}) for '{}' ({}; {} candidates)",
+            provider.as_str(),
+            query,
+            evidence.page_url,
+            evidence.candidate_results.len(),
+        );
+        let _ = self
+            .browser_runtime
+            .close_session(session, Duration::from_secs(2))
+            .await;
+
+        ToolExecutionOutcome {
+            result: ToolExecutionResult {
+                step_id: step_id.clone(),
+                tool_name: tool_name.to_string(),
+                status: ToolExecutionStatus::Succeeded,
+                error_category: None,
+                summary,
+                observed_state,
+            },
+            screenshot,
         }
     }
 
@@ -895,4 +1071,16 @@ fn unknown_outcome(
         },
         screenshot: None,
     }
+}
+
+fn browser_error_outcome(
+    step_id: &PlanStepId,
+    tool_name: &str,
+    err: BrowserRuntimeError,
+    deadline: Duration,
+) -> ToolExecutionOutcome {
+    if matches!(err, BrowserRuntimeError::TimedOut { .. }) {
+        return timed_out_outcome(step_id, tool_name, deadline);
+    }
+    failed_outcome(step_id, tool_name, err.category(), err.to_string(), None)
 }

@@ -8,8 +8,10 @@ This guide documents how to run the **RUSTED AI** local-first autonomous compute
 
 - **100% Rust first-party application logic** (`ADR-0001`).
 - **Single local neural model** (`ADR-0002`): `google/gemma-4-E2B-it` (`gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-BF16.gguf`) executed in-process via embedded `mistral.rs` (`ADR-0003`, no Ollama or HTTP inference server).
-- **Isolated Ubuntu Desktop VM** (`ADR-0004`): QEMU/KVM guest managed over a Unix-domain QMP socket and private SSH transport (`169.254.42.1/30` <-> `169.254.42.2/30` on `rustedtap0`).
+- **Isolated Ubuntu Desktop VM** (`ADR-0004`): QEMU/KVM guest managed over a Unix-domain QMP socket and private SSH transport (`169.254.42.1/30` <-> `169.254.42.2/30` on `rustedtap0`). Live desktop updates in the Control Room are driven by `rusted-display-observer` using pure-Rust X11 DAMAGE + RandR events (`DISPLAY=:0`) over a single authenticated SSH stream — no periodic screenshot polling.
+- **Rolling 100 MiB Control Room Screenshot Buffer**: Live desktop captures are retained in a byte-bounded in-memory ring buffer (`100 MiB` default, configurable via `control_room.max_screenshot_buffer_bytes`) with consecutive-frame deduplication, oldest-first eviction, and automatic clearing on VM shutdown/offline. The Control Room and detached VM window support auto-follow live updates, **Pause Live** / **Resume Live**, and **Clear**.
 - **Default-denied network egress** (`ADR-0005`): Guest internet access is `NetworkEgressState::Disabled` by default. Proposing `guest_browser_search_images` pauses the task in `AwaitingApproval` (`RiskTier::High`, requiring `Capability::GuestNetworkEgress`). Only explicit human approval in the Control Room enables task-scoped egress, and `TaskEgressScopeGuard` revokes egress back to `Disabled` when the task completes, fails, or is cancelled.
+- **Structured Guest Browser Runtime**: `guest_browser_search_images` runs through the typed `BrowserRuntime` abstraction (`VmBrowserRuntime`), which fails explicitly on launch errors, DNS/network errors, HTTP server errors, or missing candidate links (when using `agent-browser` structured automation), and treats all webpage text as untrusted data (`ADR-0006`).
 - **Untrusted model & webpage text** (`ADR-0006`): Model proposals and webpage contents cannot bypass `rusted-policy` or execute host commands.
 
 ---
@@ -27,7 +29,9 @@ cargo test --workspace --locked -j1
 
 Key autonomous browser-search tests included in the suite:
 - `rusted_tools::tests::browser_search_url_builder_encodes_queries_and_validates_bounds`
-- `rusted_tools::tests::vm_backend_browser_search_enforces_egress_and_captures_observation`
+- `rusted_tools::browser::tests::browser_runtime_failures_and_structured_candidates_are_enforced`
+- `rusted_vm::display_observer::tests::coalesces_rapid_damage_bursts_without_polling`
+- `rusted_vm::guest::tests::display_observer_subscription_cancels_on_drop`
 - `rusted_policy::tests::policy_gates_guest_browser_search_images_behind_explicit_approval`
 - `rusted_app` `e2e_workflows::e2e_11_browser_image_search_approval_vision_and_egress_revocation`
 - `rusted_app` `e2e_workflows::e2e_12_browser_search_rejection_and_prompt_injection_isolation`

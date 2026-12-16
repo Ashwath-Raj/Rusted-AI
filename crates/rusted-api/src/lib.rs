@@ -22,7 +22,7 @@ pub use contracts::{
     HealthStatus, HostTelemetry, InferenceTelemetry, LogSeverity, MAX_OBJECTIVE_LEN,
     MAX_REVIEWER_NOTE_LEN, MAX_TASK_LIST_LIMIT, MetricState, QuickActionKind, QuickActionResult,
     SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView, TaskListQuery, TaskSummary,
-    TelemetrySnapshot, VmScreenshotEntry, VmScreenshotPayload,
+    TelemetrySnapshot, VmDisplayStreamStatus, VmScreenshotEntry, VmScreenshotPayload,
 };
 pub use error::{ApiError, RedactedErrorResponse};
 pub use rusted_types::ScaffoldDescriptor;
