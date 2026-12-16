@@ -1,10 +1,12 @@
 //! Application wiring, configuration, tracing initialization, and startup/shutdown
 //! boundaries for RUSTED AI.
 
+pub mod adaptive_loop;
 pub mod benchmark;
 pub mod config;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]
 pub mod desktop;
+pub mod learning_memory;
 pub mod logging;
 pub mod orchestrator;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]
@@ -690,6 +692,13 @@ impl ApplicationRuntime {
             .recover_non_terminal_tasks()
             .await
             .map_err(|err| anyhow::anyhow!("startup task recovery failed: {err}"))?;
+        if vm_ready
+            && let Ok(ver) = guest_client
+                .probe_brave_version(Duration::from_secs(5))
+                .await
+        {
+            service.set_detected_brave_version(Some(ver)).await;
+        }
 
         let bind_addr = SocketAddr::new(config.control_room.bind_addr, config.control_room.port);
         let bind_config = LoopbackBindConfig::new(bind_addr)

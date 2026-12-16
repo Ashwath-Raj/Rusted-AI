@@ -156,7 +156,7 @@ pub trait GuestRuntimeBackend: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'_, Result<WorkspaceTransferReceipt, VmError>>;
 
-    /// Launches the visible guest browser to a validated HTTPS URL when egress is enabled.
+    /// Launches the visible guest browser (`brave-browser`) to a validated HTTPS URL when egress is enabled.
     fn launch_guest_browser(
         &self,
         _url: &crate::schema::ValidatedHttpsUrl,
@@ -167,6 +167,37 @@ pub trait GuestRuntimeBackend: Send + Sync {
                 message: "guest browser launch is not supported by this backend".to_string(),
             })
         })
+    }
+
+    /// Launches Brave Browser inside the isolated guest display (with optional initial URL).
+    fn launch_brave_browser(
+        &self,
+        _url: Option<&crate::schema::ValidatedHttpsUrl>,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), VmError>> {
+        Box::pin(async {
+            Err(VmError::PolicyViolation {
+                message: "Brave Browser launch is not supported by this backend".to_string(),
+            })
+        })
+    }
+
+    /// Reads bounded UTF-8 text from the guest X11 clipboard (`DISPLAY=:0`).
+    fn read_clipboard(
+        &self,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<String, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Writes bounded UTF-8 text to the guest X11 clipboard (`DISPLAY=:0`).
+    fn write_clipboard(
+        &self,
+        _text: &str,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
     }
 
     /// Returns the current guest outbound network egress state.

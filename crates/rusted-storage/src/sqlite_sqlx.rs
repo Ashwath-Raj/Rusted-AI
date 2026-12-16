@@ -10,11 +10,14 @@ use crate::models::{
 };
 use crate::sqlite::SqliteStorageConfig;
 use crate::traits::{
-    ApprovalRepository, ArtifactRepository, AuditRepository, StorageFuture, TaskRepository,
+    ApprovalRepository, ArtifactRepository, AuditRepository, HierarchyAndLearningRepository,
+    StorageFuture, TaskRepository,
 };
 use rusted_types::{
-    ApprovalRecord, ApprovalRequest, Capability, ErrorCategory, PlanStep, PlanStepId, RiskTier,
-    TaskAuditEvent, TaskId, TaskPlan, TaskState, ToolExecutionResult, ToolExecutionStatus,
+    AgentConversationMessage, ApprovalRecord, ApprovalRequest, Capability, ErrorCategory,
+    GuiActionAuditRecord, PlanRevisionRecord, PlanStep, PlanStepId, ReusableSkill, RiskTier,
+    SubtaskRecord, TaskAuditEvent, TaskExecutionControls, TaskId, TaskPlan, TaskState,
+    TemporaryLesson, ToolExecutionResult, ToolExecutionStatus,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
@@ -1183,6 +1186,446 @@ impl ArtifactRepository for SqliteTaskStore {
     }
 }
 
+fn encode_payload_json<T: serde::Serialize>(
+    value: &T,
+    field: &str,
+) -> Result<String, StorageError> {
+    serde_json::to_string(value).map_err(|e| StorageError::Serialization {
+        message: format!("failed to serialize {field}: {e}"),
+    })
+}
+
+fn decode_payload_json<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    field: &str,
+) -> Result<T, StorageError> {
+    serde_json::from_str(raw).map_err(|e| StorageError::InvalidData {
+        message: format!("invalid {field} JSON: {e}"),
+    })
+}
+
+impl HierarchyAndLearningRepository for SqliteTaskStore {
+    fn upsert_subtask<'a>(
+        &'a self,
+        subtask: &'a SubtaskRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            subtask
+                .validate()
+                .map_err(|err| StorageError::InvalidData {
+                    message: err.to_string(),
+                })?;
+            validate_no_secrets(&subtask.title, "subtask.title")?;
+            validate_no_secrets(&subtask.description, "subtask.description")?;
+            let payload_json = encode_payload_json(subtask, "subtask")?;
+            let status_str = serialize_enum_label(&subtask.status, "subtask.status")?;
+            let created_i64 = to_i64(subtask.created_at_epoch_secs, "subtask.created_at")?;
+            let updated_i64 = to_i64(now_epoch_secs(), "subtask.updated_at")?;
+            let priority_i64 = i64::from(subtask.priority);
+
+            sqlx::query(
+                "INSERT INTO task_subtasks (
+                    parent_task_id, subtask_id, payload_json, priority, status,
+                    created_at_epoch_secs, updated_at_epoch_secs
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(parent_task_id, subtask_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    priority = excluded.priority,
+                    status = excluded.status,
+                    updated_at_epoch_secs = excluded.updated_at_epoch_secs",
+            )
+            .bind(subtask.parent_task_id.as_str())
+            .bind(subtask.subtask_id.as_str())
+            .bind(payload_json)
+            .bind(priority_i64)
+            .bind(status_str)
+            .bind(created_i64)
+            .bind(updated_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn list_subtasks<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<SubtaskRecord>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM task_subtasks WHERE parent_task_id = ?
+                 ORDER BY priority ASC, created_at_epoch_secs ASC, subtask_id ASC",
+            )
+            .bind(task_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| decode_payload_json::<SubtaskRecord>(r.get("payload_json"), "subtask"))
+                .collect()
+        })
+    }
+
+    fn record_plan_revision<'a>(
+        &'a self,
+        revision: &'a PlanRevisionRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&revision.reason, "plan_revision.reason")?;
+            validate_no_secrets(&revision.adaptation_note, "plan_revision.adaptation_note")?;
+            let payload_json = encode_payload_json(revision, "plan_revision")?;
+            let created_i64 = to_i64(revision.created_at_epoch_secs, "plan_revision.created_at")?;
+            let rev_i64 = i64::from(revision.revision);
+            sqlx::query(
+                "INSERT INTO task_plan_revisions (
+                    task_id, revision, payload_json, created_at_epoch_secs
+                 ) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(task_id, revision) DO UPDATE SET
+                    payload_json = excluded.payload_json",
+            )
+            .bind(revision.task_id.as_str())
+            .bind(rev_i64)
+            .bind(payload_json)
+            .bind(created_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn list_plan_revisions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<PlanRevisionRecord>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM task_plan_revisions WHERE task_id = ?
+                 ORDER BY revision ASC",
+            )
+            .bind(task_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| {
+                    decode_payload_json::<PlanRevisionRecord>(
+                        r.get("payload_json"),
+                        "plan_revision",
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn append_conversation_message<'a>(
+        &'a self,
+        msg: &'a AgentConversationMessage,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&msg.markdown, "conversation.markdown")?;
+            let payload_json = encode_payload_json(msg, "conversation_message")?;
+            let role_str = serialize_enum_label(&msg.role, "conversation.role")?;
+            let seq_i64 = to_i64(msg.seq, "conversation.seq")?;
+            let created_i64 = to_i64(msg.created_at_epoch_secs, "conversation.created_at")?;
+            sqlx::query(
+                "INSERT INTO task_conversation_messages (
+                    task_id, seq, role, payload_json, created_at_epoch_secs
+                 ) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(task_id, seq) DO UPDATE SET
+                    role = excluded.role,
+                    payload_json = excluded.payload_json",
+            )
+            .bind(msg.task_id.as_str())
+            .bind(seq_i64)
+            .bind(role_str)
+            .bind(payload_json)
+            .bind(created_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn list_conversation_messages<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<AgentConversationMessage>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM task_conversation_messages WHERE task_id = ?
+                 ORDER BY seq ASC",
+            )
+            .bind(task_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| {
+                    decode_payload_json::<AgentConversationMessage>(
+                        r.get("payload_json"),
+                        "conversation_message",
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn record_gui_action<'a>(
+        &'a self,
+        action: &'a GuiActionAuditRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&action.purpose, "gui_action.purpose")?;
+            validate_no_secrets(&action.execution_result, "gui_action.execution_result")?;
+            let payload_json = encode_payload_json(action, "gui_action")?;
+            let recorded_i64 = to_i64(action.recorded_at_epoch_secs, "gui_action.recorded_at")?;
+            sqlx::query(
+                "INSERT INTO task_gui_actions (
+                    task_id, action_id, payload_json, recorded_at_epoch_secs
+                 ) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(task_id, action_id) DO UPDATE SET
+                    payload_json = excluded.payload_json",
+            )
+            .bind(action.task_id.as_str())
+            .bind(&action.action_id)
+            .bind(payload_json)
+            .bind(recorded_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn list_gui_actions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<GuiActionAuditRecord>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM task_gui_actions WHERE task_id = ?
+                 ORDER BY recorded_at_epoch_secs ASC, action_id ASC",
+            )
+            .bind(task_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| {
+                    decode_payload_json::<GuiActionAuditRecord>(r.get("payload_json"), "gui_action")
+                })
+                .collect()
+        })
+    }
+
+    fn save_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+        controls: &'a TaskExecutionControls,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            for note in &controls.operator_instructions {
+                validate_no_secrets(note, "controls.operator_instruction")?;
+            }
+            let payload_json = encode_payload_json(controls, "task_controls")?;
+            let updated_i64 = to_i64(now_epoch_secs(), "task_controls.updated_at")?;
+            sqlx::query(
+                "INSERT INTO task_runtime_state (task_id, payload_json, updated_at_epoch_secs)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at_epoch_secs = excluded.updated_at_epoch_secs",
+            )
+            .bind(task_id.as_str())
+            .bind(payload_json)
+            .bind(updated_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn load_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Option<TaskExecutionControls>, StorageError>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT payload_json FROM task_runtime_state WHERE task_id = ?")
+                .bind(task_id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            match row {
+                Some(r) => Ok(Some(decode_payload_json::<TaskExecutionControls>(
+                    r.get("payload_json"),
+                    "task_controls",
+                )?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn upsert_lesson<'a>(
+        &'a self,
+        lesson: &'a TemporaryLesson,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            lesson.validate().map_err(|err| StorageError::InvalidData {
+                message: err.to_string(),
+            })?;
+            validate_no_secrets(&lesson.markdown_body, "lesson.markdown_body")?;
+            let category_str = serialize_enum_label(&lesson.category, "lesson.category")?;
+            let status_str = serialize_enum_label(&lesson.status, "lesson.status")?;
+            let payload_json = encode_payload_json(lesson, "lesson")?;
+            let updated_i64 = to_i64(lesson.updated_at_epoch_secs, "lesson.updated_at")?;
+            sqlx::query(
+                "INSERT INTO learning_lessons (
+                    lesson_id, task_id, category, status, payload_json, updated_at_epoch_secs
+                 ) VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(lesson_id) DO UPDATE SET
+                    task_id = excluded.task_id,
+                    category = excluded.category,
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    updated_at_epoch_secs = excluded.updated_at_epoch_secs",
+            )
+            .bind(&lesson.lesson_id)
+            .bind(lesson.task_id.as_ref().map(TaskId::as_str))
+            .bind(category_str)
+            .bind(status_str)
+            .bind(payload_json)
+            .bind(updated_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn get_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<TemporaryLesson>, StorageError>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT payload_json FROM learning_lessons WHERE lesson_id = ?")
+                .bind(lesson_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            match row {
+                Some(r) => Ok(Some(decode_payload_json::<TemporaryLesson>(
+                    r.get("payload_json"),
+                    "lesson",
+                )?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn list_lessons(&self) -> StorageFuture<'_, Result<Vec<TemporaryLesson>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM learning_lessons
+                 ORDER BY updated_at_epoch_secs DESC, lesson_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| decode_payload_json::<TemporaryLesson>(r.get("payload_json"), "lesson"))
+                .collect()
+        })
+    }
+
+    fn delete_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async move {
+            let result = sqlx::query("DELETE FROM learning_lessons WHERE lesson_id = ?")
+                .bind(lesson_id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            Ok(result.rows_affected() > 0)
+        })
+    }
+
+    fn upsert_skill<'a>(
+        &'a self,
+        skill: &'a ReusableSkill,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&skill.lesson, "skill.lesson")?;
+            let category_str = serialize_enum_label(&skill.category, "skill.category")?;
+            let version_i64 = i64::from(skill.version);
+            let payload_json = encode_payload_json(skill, "skill")?;
+            let verified_i64 = to_i64(
+                skill.last_verified_epoch_secs,
+                "skill.last_verified_epoch_secs",
+            )?;
+            sqlx::query(
+                "INSERT INTO learning_skills (
+                    skill_id, category, version, payload_json, last_verified_epoch_secs
+                 ) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(skill_id) DO UPDATE SET
+                    category = excluded.category,
+                    version = excluded.version,
+                    payload_json = excluded.payload_json,
+                    last_verified_epoch_secs = excluded.last_verified_epoch_secs",
+            )
+            .bind(&skill.skill_id)
+            .bind(category_str)
+            .bind(version_i64)
+            .bind(payload_json)
+            .bind(verified_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn get_skill<'a>(
+        &'a self,
+        skill_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<ReusableSkill>, StorageError>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT payload_json FROM learning_skills WHERE skill_id = ?")
+                .bind(skill_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            match row {
+                Some(r) => Ok(Some(decode_payload_json::<ReusableSkill>(
+                    r.get("payload_json"),
+                    "skill",
+                )?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn list_skills(&self) -> StorageFuture<'_, Result<Vec<ReusableSkill>, StorageError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT payload_json FROM learning_skills
+                 ORDER BY last_verified_epoch_secs DESC, skill_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            rows.iter()
+                .map(|r| decode_payload_json::<ReusableSkill>(r.get("payload_json"), "skill"))
+                .collect()
+        })
+    }
+}
+
 #[cfg(all(test, feature = "sqlite-sqlx"))]
 mod tests {
     use super::*;
@@ -1423,6 +1866,91 @@ mod tests {
         };
         store.record_recovery(&rec).await?;
         assert_eq!(store.list_recovery_records(&task_id).await?, vec![rec]);
+
+        let sub = rusted_types::SubtaskRecord {
+            subtask_id: rusted_types::SubtaskId::new("sub-open-brave")?,
+            parent_task_id: task_id.clone(),
+            title: "Open Brave Browser".to_string(),
+            description: "Launch Brave inside the guest desktop".to_string(),
+            status: rusted_types::SubtaskStatus::Executing,
+            priority: 1,
+            dependencies: Vec::new(),
+            attempts: 1,
+            latest_observation: Some("Brave window visible".to_string()),
+            current_hypothesis: Some("Address bar ready".to_string()),
+            completion_criteria: "Brave visible on screen".to_string(),
+            evidence_refs: vec!["shot-1".to_string()],
+            created_at_epoch_secs: 1_700_000_010,
+            started_at_epoch_secs: Some(1_700_000_011),
+            completed_at_epoch_secs: None,
+            failure_reason: None,
+            revision: 1,
+        };
+        store.upsert_subtask(&sub).await?;
+        assert_eq!(store.list_subtasks(&task_id).await?, vec![sub]);
+
+        let rev = rusted_types::PlanRevisionRecord::new(
+            task_id.clone(),
+            1,
+            "initial decomposition",
+            "Created Brave workflow subtasks",
+            1_700_000_012,
+        );
+        store.record_plan_revision(&rev).await?;
+        assert_eq!(store.list_plan_revisions(&task_id).await?, vec![rev]);
+
+        let msg = rusted_types::AgentConversationMessage {
+            seq: 1,
+            task_id: task_id.clone(),
+            role: rusted_types::ConversationRole::Status,
+            markdown: "Opened Brave and inspecting search interface.".to_string(),
+            subtask_id: Some(rusted_types::SubtaskId::new("sub-open-brave")?),
+            screenshot_ids: vec!["shot-1".to_string()],
+            links: Vec::new(),
+            created_at_epoch_secs: 1_700_000_013,
+        };
+        store.append_conversation_message(&msg).await?;
+        assert_eq!(store.list_conversation_messages(&task_id).await?, vec![msg]);
+
+        let lesson = rusted_types::TemporaryLesson {
+            lesson_id: "sqlx-lesson-1".to_string(),
+            task_id: Some(task_id.clone()),
+            title: "Address bar focus".to_string(),
+            category: rusted_types::SkillCategory::Navigation,
+            observation: "Address bar at top".to_string(),
+            attempt: "Ctrl+L".to_string(),
+            result: "Selected address bar".to_string(),
+            reusable_lesson: "Press Ctrl+L to focus Brave address bar".to_string(),
+            verified: true,
+            browser_version: Some("Brave 1.x".to_string()),
+            ui_state: Some("browser_window".to_string()),
+            screenshot_refs: vec!["shot-1".to_string()],
+            confidence: 0.9,
+            status: rusted_types::MemoryNoteStatus::Temporary,
+            markdown_path: "scratch/sess-1/temporary-lessons.md".to_string(),
+            markdown_body: "# Address bar focus".to_string(),
+            created_at_epoch_secs: 1_700_000_020,
+            updated_at_epoch_secs: 1_700_000_020,
+        };
+        store.upsert_lesson(&lesson).await?;
+        assert_eq!(store.list_lessons().await?, vec![lesson]);
+
+        let skill = rusted_types::ReusableSkill {
+            skill_id: "sqlx-skill-1".to_string(),
+            title: "Focus Brave Address Bar".to_string(),
+            category: rusted_types::SkillCategory::Navigation,
+            lesson: "Use Ctrl+L to focus Brave address bar before typing URLs".to_string(),
+            evidence: vec!["shot-1".to_string()],
+            version: 1,
+            confidence: 0.95,
+            browser_version: Some("Brave 1.x".to_string()),
+            last_verified_epoch_secs: 1_700_000_025,
+            related_task_ids: vec![task_id],
+            markdown_path: "browser/brave/navigation.md".to_string(),
+            previous_versions: Vec::new(),
+        };
+        store.upsert_skill(&skill).await?;
+        assert_eq!(store.list_skills().await?, vec![skill]);
         Ok(())
     }
 }

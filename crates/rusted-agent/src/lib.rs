@@ -162,6 +162,32 @@ impl TaskRecord {
         record
     }
 
+    /// Reconstructs an in-memory [`TaskRecord`] when resuming a persisted non-terminal task
+    /// with a monotonic audit sequence continuation.
+    #[must_use]
+    pub fn resume_from_state(
+        task_id: TaskId,
+        state: TaskState,
+        next_sequence: u64,
+        deadline_epoch_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            task_id,
+            state,
+            plan: None,
+            deadline_epoch_secs,
+            cancelled: false,
+            completed_steps: BTreeSet::new(),
+            step_retries: BTreeMap::new(),
+            pending_approval: None,
+            consumed_approval_ids: BTreeSet::new(),
+            approval_nonce: 0,
+            approval_history: Vec::new(),
+            audit_log: Vec::new(),
+            next_sequence: next_sequence.max(1),
+        }
+    }
+
     /// Returns the task-level deadline in UTC epoch seconds, if configured.
     #[must_use]
     pub const fn deadline_epoch_secs(&self) -> Option<u64> {
@@ -366,6 +392,45 @@ impl TaskRecord {
         now_epoch_secs: u64,
         dispatcher: &mut D,
     ) -> Result<StepDispatchOutcome, AgentError> {
+        self.evaluate_and_dispatch_step_inner(
+            context,
+            step_id,
+            proposal,
+            now_epoch_secs,
+            dispatcher,
+            false,
+        )
+    }
+
+    /// Evaluates and dispatches a step while treating recoverable guest execution errors
+    /// as observations so an adaptive loop can adjust its plan instead of failing terminally.
+    pub fn evaluate_and_dispatch_recoverable_step_at<D: ToolDispatcher>(
+        &mut self,
+        context: &PolicyContext,
+        step_id: &PlanStepId,
+        proposal: &ToolProposal,
+        now_epoch_secs: u64,
+        dispatcher: &mut D,
+    ) -> Result<StepDispatchOutcome, AgentError> {
+        self.evaluate_and_dispatch_step_inner(
+            context,
+            step_id,
+            proposal,
+            now_epoch_secs,
+            dispatcher,
+            true,
+        )
+    }
+
+    fn evaluate_and_dispatch_step_inner<D: ToolDispatcher>(
+        &mut self,
+        context: &PolicyContext,
+        step_id: &PlanStepId,
+        proposal: &ToolProposal,
+        now_epoch_secs: u64,
+        dispatcher: &mut D,
+        allow_recoverable_observation: bool,
+    ) -> Result<StepDispatchOutcome, AgentError> {
         if self.state != TaskState::Validating {
             return Err(AgentError::InvalidState {
                 state: self.state,
@@ -475,7 +540,12 @@ impl TaskRecord {
                     "executing authorized step",
                 )?;
                 let result = dispatcher.dispatch(step_id, call)?;
-                self.handle_tool_result(step_id, &classification, result)
+                self.handle_tool_result(
+                    step_id,
+                    &classification,
+                    result,
+                    allow_recoverable_observation,
+                )
             }
         }
     }
@@ -576,7 +646,7 @@ impl TaskRecord {
                     "executing human-approved step",
                 )?;
                 let result = dispatcher.dispatch(&pending.step_id, call)?;
-                self.handle_tool_result(&pending.step_id, &classification, result)
+                self.handle_tool_result(&pending.step_id, &classification, result, false)
             }
             ApprovalDecision::Rejected | ApprovalDecision::Cancelled => {
                 self.transition(
@@ -637,11 +707,40 @@ impl TaskRecord {
         }
     }
 
+    /// Transitions `Observing -> Verifying -> Planning` after a recoverable step failure so
+    /// the agent preserves failed-attempt evidence and adapts its strategy.
+    pub fn record_recoverable_failure_and_replan(
+        &mut self,
+        step_id: &PlanStepId,
+        summary: impl Into<String>,
+    ) -> Result<TaskState, AgentError> {
+        if self.state != TaskState::Observing {
+            return Err(AgentError::InvalidState {
+                state: self.state,
+                operation: "record_recoverable_failure_and_replan".to_string(),
+            });
+        }
+        let summary_text = summary.into();
+        self.transition(
+            TaskState::Verifying,
+            Some(step_id.clone()),
+            "verifying recoverable step failure for plan adaptation",
+        )?;
+        self.push_audit(
+            self.state,
+            TaskAuditEventKind::VerificationRecorded,
+            Some(step_id.clone()),
+            summary_text.clone(),
+        );
+        self.transition(TaskState::Planning, Some(step_id.clone()), summary_text)
+    }
+
     fn handle_tool_result(
         &mut self,
         step_id: &PlanStepId,
         classification: &ClassifiedAction,
         result: ToolExecutionResult,
+        allow_recoverable_observation: bool,
     ) -> Result<StepDispatchOutcome, AgentError> {
         self.push_audit(
             self.state,
@@ -694,6 +793,18 @@ impl TaskRecord {
                         attempt: next_attempt,
                         result,
                     })
+                } else if allow_recoverable_observation
+                    && !matches!(
+                        result.error_category,
+                        Some(ErrorCategory::Denied | ErrorCategory::Cancelled)
+                    )
+                {
+                    self.transition(
+                        TaskState::Observing,
+                        Some(step_id.clone()),
+                        "observing recoverable step failure before plan adaptation",
+                    )?;
+                    Ok(StepDispatchOutcome::Observing(result))
                 } else {
                     self.transition(
                         TaskState::Failed,

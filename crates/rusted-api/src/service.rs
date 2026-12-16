@@ -2,13 +2,16 @@
 
 use crate::contracts::{
     ArtifactPayload, ControlRoomEvent, ControlRoomLogEntry, GuestDirectoryListing, HealthReport,
-    QuickActionKind, QuickActionResult, SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView,
+    LearningNoteEditRequest, QuickActionKind, QuickActionResult, SkillRollbackRequest,
+    SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView, TaskInstructionRequest,
     TaskListQuery, TaskSummary, TelemetrySnapshot, VmScreenshotEntry, VmScreenshotPayload,
 };
 use crate::error::ApiError;
 use crate::security::{ApiRequest, ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
 use rusted_storage::ArtifactId;
-use rusted_types::{TaskId, VersionedContract};
+use rusted_types::{
+    LearningMemorySnapshot, ReusableSkill, TaskId, TemporaryLesson, VersionedContract,
+};
 use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
@@ -139,6 +142,110 @@ pub trait ControlRoomService: Send + Sync {
         _limit: usize,
     ) -> ApiFuture<'_, Result<Vec<ControlRoomLogEntry>, ApiError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Pauses an active task between steps without cancelling it.
+    fn pause_task<'a>(
+        &'a self,
+        _task_id: &'a TaskId,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "task pause is not supported by this service".to_string(),
+            })
+        })
+    }
+
+    /// Resumes a paused task after re-observing guest desktop state.
+    fn resume_task<'a>(
+        &'a self,
+        _task_id: &'a TaskId,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "task resume is not supported by this service".to_string(),
+            })
+        })
+    }
+
+    /// Delivers a steering instruction or reconsideration prompt to an active task.
+    fn send_task_instruction<'a>(
+        &'a self,
+        _task_id: &'a TaskId,
+        _req: TaskInstructionRequest,
+    ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "task instruction delivery is not supported by this service".to_string(),
+            })
+        })
+    }
+
+    /// Fetches the current Learning & Memory overview, temporary notes, and reusable skills.
+    fn get_learning_snapshot(&self) -> ApiFuture<'_, Result<LearningMemorySnapshot, ApiError>> {
+        Box::pin(async { Ok(LearningMemorySnapshot::default()) })
+    }
+
+    /// Validates and promotes a temporary Brave lesson into persistent reusable skills.
+    fn promote_learning_lesson<'a>(
+        &'a self,
+        _lesson_id: &'a str,
+    ) -> ApiFuture<'a, Result<ReusableSkill, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "learning promotion is not wired".to_string(),
+            })
+        })
+    }
+
+    /// Rejects a temporary Brave lesson so it cannot influence future tasks.
+    fn reject_learning_lesson<'a>(
+        &'a self,
+        _lesson_id: &'a str,
+    ) -> ApiFuture<'a, Result<TemporaryLesson, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "learning rejection is not wired".to_string(),
+            })
+        })
+    }
+
+    /// Updates a temporary Brave lesson's Markdown content and metadata.
+    fn edit_learning_lesson<'a>(
+        &'a self,
+        _lesson_id: &'a str,
+        _req: LearningNoteEditRequest,
+    ) -> ApiFuture<'a, Result<TemporaryLesson, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "learning note editing is not wired".to_string(),
+            })
+        })
+    }
+
+    /// Deletes a temporary Brave lesson from scratch notes.
+    fn delete_learning_lesson<'a>(
+        &'a self,
+        _lesson_id: &'a str,
+    ) -> ApiFuture<'a, Result<(), ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "learning note deletion is not wired".to_string(),
+            })
+        })
+    }
+
+    /// Rolls back a promoted Brave skill to an earlier recorded version.
+    fn rollback_learning_skill<'a>(
+        &'a self,
+        _skill_id: &'a str,
+        _req: SkillRollbackRequest,
+    ) -> ApiFuture<'a, Result<ReusableSkill, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::ServiceUnavailable {
+                message: "learning skill rollback is not wired".to_string(),
+            })
+        })
     }
 }
 

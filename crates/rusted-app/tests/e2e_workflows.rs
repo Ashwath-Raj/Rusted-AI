@@ -675,7 +675,7 @@ async fn e2e_11_browser_image_search_approval_vision_and_egress_revocation()
         .map_err(|_| "lock poisoned")?;
     assert!(cmds.iter().any(|(prog, args)| {
         prog == "setsid"
-            && args.iter().any(|a| a == "firefox")
+            && args.iter().any(|a| a == "brave-browser")
             && args
                 .iter()
                 .any(|a| a.starts_with("https://duckduckgo.com/?q=honeybees"))

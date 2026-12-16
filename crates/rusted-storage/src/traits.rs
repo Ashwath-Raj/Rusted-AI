@@ -8,7 +8,11 @@ use crate::models::{
     ArtifactId, ArtifactMetadata, PersistedApproval, PersistedTask, RecoveryRecord, TaskListFilter,
     ToolInvocationRecord,
 };
-use rusted_types::{ApprovalRecord, ApprovalRequest, TaskAuditEvent, TaskId, TaskPlan, TaskState};
+use rusted_types::{
+    AgentConversationMessage, ApprovalRecord, ApprovalRequest, GuiActionAuditRecord,
+    PlanRevisionRecord, ReusableSkill, SubtaskRecord, TaskAuditEvent, TaskExecutionControls,
+    TaskId, TaskPlan, TaskState, TemporaryLesson,
+};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -141,4 +145,105 @@ pub trait ArtifactRepository: Send + Sync {
         &'a self,
         task_id: &'a TaskId,
     ) -> StorageFuture<'a, Result<Vec<ArtifactMetadata>, StorageError>>;
+}
+
+/// Repository managing persistent subtasks, plan revisions, operator conversation,
+/// GUI action audit records, execution controls, and Brave Browser learning memory.
+pub trait HierarchyAndLearningRepository: Send + Sync {
+    /// Creates or updates a child subtask under an existing parent task.
+    fn upsert_subtask<'a>(
+        &'a self,
+        subtask: &'a SubtaskRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Lists all child subtasks belonging to `task_id`.
+    fn list_subtasks<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<SubtaskRecord>, StorageError>>;
+
+    /// Persists a plan revision record for `revision.task_id`.
+    fn record_plan_revision<'a>(
+        &'a self,
+        revision: &'a PlanRevisionRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Lists all recorded plan revisions for `task_id`.
+    fn list_plan_revisions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<PlanRevisionRecord>, StorageError>>;
+
+    /// Appends a conversational operator/agent message for `msg.task_id`.
+    fn append_conversation_message<'a>(
+        &'a self,
+        msg: &'a AgentConversationMessage,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Lists all conversation messages for `task_id` in ascending sequence order.
+    fn list_conversation_messages<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<AgentConversationMessage>, StorageError>>;
+
+    /// Records a visually grounded GUI action audit record for `action.task_id`.
+    fn record_gui_action<'a>(
+        &'a self,
+        action: &'a GuiActionAuditRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Lists GUI action audit records for `task_id`.
+    fn list_gui_actions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<GuiActionAuditRecord>, StorageError>>;
+
+    /// Saves pause/resume/steering/reconciliation controls for `task_id`.
+    fn save_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+        controls: &'a TaskExecutionControls,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Loads saved execution controls for `task_id`.
+    fn load_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Option<TaskExecutionControls>, StorageError>>;
+
+    /// Creates or updates a temporary/governed Brave learning note.
+    fn upsert_lesson<'a>(
+        &'a self,
+        lesson: &'a TemporaryLesson,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Fetches a single learning note by `lesson_id`.
+    fn get_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<TemporaryLesson>, StorageError>>;
+
+    /// Lists all recorded learning notes ordered by most recently updated.
+    fn list_lessons(&self) -> StorageFuture<'_, Result<Vec<TemporaryLesson>, StorageError>>;
+
+    /// Deletes a temporary learning note by `lesson_id`.
+    fn delete_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<bool, StorageError>>;
+
+    /// Creates or updates a versioned reusable Brave Browser skill.
+    fn upsert_skill<'a>(
+        &'a self,
+        skill: &'a ReusableSkill,
+    ) -> StorageFuture<'a, Result<(), StorageError>>;
+
+    /// Fetches a single reusable skill by `skill_id`.
+    fn get_skill<'a>(
+        &'a self,
+        skill_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<ReusableSkill>, StorageError>>;
+
+    /// Lists all reusable Brave Browser skills.
+    fn list_skills(&self) -> StorageFuture<'_, Result<Vec<ReusableSkill>, StorageError>>;
 }

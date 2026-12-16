@@ -262,12 +262,75 @@ impl PolicyEngine {
 
         let mut capabilities = BTreeSet::new();
         match proposal.tool_name.as_str() {
-            "guest_screenshot" => {
+            "guest_screenshot" | "guest_gui_move" | "guest_gui_wait" => {
                 capabilities.insert(Capability::GuestGuiObserve);
                 Ok(ClassifiedAction {
                     tool_name: proposal.tool_name.clone(),
                     capabilities,
                     risk_tier: RiskTier::Low,
+                    idempotent: true,
+                    requires_approval: false,
+                })
+            }
+            "guest_gui_scroll"
+            | "guest_gui_click"
+            | "guest_gui_double_click"
+            | "guest_gui_drag"
+            | "guest_gui_type"
+            | "guest_gui_press_key"
+            | "guest_gui_hotkey"
+            | "guest_clipboard_read"
+            | "guest_clipboard_write" => {
+                capabilities.insert(Capability::GuestGuiInput);
+                capabilities.insert(Capability::GuestGuiObserve);
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::Medium,
+                    idempotent: false,
+                    requires_approval: false,
+                })
+            }
+            "guest_browser_open" => {
+                capabilities.insert(Capability::GuestGuiInput);
+                capabilities.insert(Capability::GuestGuiObserve);
+                let has_url = proposal
+                    .arguments
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_url {
+                    capabilities.insert(Capability::GuestNetworkEgress);
+                }
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: if has_url {
+                        RiskTier::High
+                    } else {
+                        RiskTier::Medium
+                    },
+                    idempotent: false,
+                    requires_approval: has_url,
+                })
+            }
+            "plan_manage" | "memory_record_lesson" => {
+                capabilities.insert(Capability::GuestGuiObserve);
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::Low,
+                    idempotent: false,
+                    requires_approval: false,
+                })
+            }
+            "memory_promote_lesson" => {
+                require_non_empty_string(proposal, "lesson_id")?;
+                capabilities.insert(Capability::GuestGuiObserve);
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::Medium,
                     idempotent: true,
                     requires_approval: false,
                 })
@@ -1111,6 +1174,44 @@ mod tests {
         assert!(matches!(
             PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &copy_prop, 200, "p-3"),
             PolicyDecision::RequiresApproval { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn visual_gui_browsing_is_authorized_while_url_open_follows_egress_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_id = TaskId::new("task-brave-pol")?;
+        let step_id = PlanStepId::new("step-brave-1")?;
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+
+        for (tool, args) in [
+            (
+                "guest_gui_click",
+                vec![("x", json!(100)), ("y", json!(200))],
+            ),
+            ("guest_gui_scroll", vec![("dy", json!(-3))]),
+            ("guest_gui_hotkey", vec![("keys", json!(["ctrl", "l"]))]),
+            ("guest_browser_open", vec![]),
+        ] {
+            let prop = proposal(tool, args);
+            assert!(
+                matches!(
+                    PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &prop, 100, "ok"),
+                    PolicyDecision::Authorized(_)
+                ),
+                "expected {tool} without URL to authorize without approval blocking"
+            );
+        }
+
+        // Opening external HTTPS URL with default-denied egress must fail closed.
+        let nav_prop = proposal(
+            "guest_browser_open",
+            vec![("url", json!("https://duckduckgo.com"))],
+        );
+        assert!(matches!(
+            PolicyEngine::evaluate_at(&ctx, &task_id, &step_id, &nav_prop, 100, "deny"),
+            PolicyDecision::Denied { .. }
         ));
         Ok(())
     }

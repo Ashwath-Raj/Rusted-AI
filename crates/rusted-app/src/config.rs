@@ -280,8 +280,8 @@ impl Default for ResourceLimitsConfig {
         Self {
             max_concurrent_tasks: 1,
             default_tool_timeout_secs: 60,
-            task_deadline_secs: 1800,
-            max_task_steps: 16,
+            task_deadline_secs: 0,
+            max_task_steps: MAX_PLAN_STEPS,
             max_screenshot_bytes: 16 * 1024 * 1024,
         }
     }
@@ -539,12 +539,10 @@ impl AppConfig {
                 ),
             });
         }
-        if self.limits.task_deadline_secs == 0
-            || self.limits.task_deadline_secs > MAX_INFERENCE_TIMEOUT_SECS
-        {
+        if self.limits.task_deadline_secs > MAX_INFERENCE_TIMEOUT_SECS {
             return Err(DomainError::Invalid {
                 message: format!(
-                    "limits.task_deadline_secs {} must be within 1..={MAX_INFERENCE_TIMEOUT_SECS}",
+                    "limits.task_deadline_secs {} must be within 0..={MAX_INFERENCE_TIMEOUT_SECS}",
                     self.limits.task_deadline_secs
                 ),
             });

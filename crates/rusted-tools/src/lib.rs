@@ -1062,4 +1062,74 @@ mod tests {
         assert!(ok_out.screenshot.is_some());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn gui_tools_enforce_display_bounds_and_capture_post_action_screenshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = Arc::new(FakeGuestRuntimeClient::new(
+            rusted_vm::NetworkEgressState::Disabled,
+        ));
+        let channel = Arc::new(FakeManagementChannel::new());
+        let paths = VmWorkspacePaths::new(
+            std::path::PathBuf::from("/tmp/rusted-stage"),
+            std::path::PathBuf::from("/tmp/rusted-return"),
+            DEFAULT_GUEST_WORKSPACE_ROOT,
+        )?;
+        let backend = Arc::new(VmGuestRuntimeBackend::new(
+            Arc::clone(&client) as Arc<dyn rusted_vm::GuestRuntimeClient>,
+            Arc::clone(&channel) as Arc<dyn GuestManagementChannel>,
+            paths,
+        ));
+        let executor = GuestToolExecutor::new(backend).with_display_dimensions(1280, 800);
+        let task_id = TaskId::new("task-gui-new")?;
+        let step_id = PlanStepId::new("step-gui-1")?;
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+
+        // Out-of-bounds click (1500, 100) must fail validation without dispatching.
+        let oob_prop = make_proposal(
+            "guest_gui_click",
+            vec![
+                ("x", json!(1500)),
+                ("y", json!(100)),
+                ("basis_screenshot_id", json!("shot-1")),
+                ("purpose", json!("click search bar")),
+            ],
+        );
+        let PolicyDecision::Authorized(oob_auth) =
+            PolicyEngine::evaluate(&ctx, &task_id, &step_id, &oob_prop)
+        else {
+            return Err("expected authorized guest_gui_click".into());
+        };
+        let oob_out = executor
+            .execute_with_cancel(&step_id, oob_auth, &CancellationToken::new())
+            .await;
+        assert_eq!(oob_out.result.status, ToolExecutionStatus::Failed);
+        assert_eq!(oob_out.result.error_category, Some(ErrorCategory::Invalid));
+        assert_eq!(client.gui_actions.load(Ordering::SeqCst), 0);
+
+        // Valid double-click dispatches and captures immediate post-action screenshot.
+        let ok_prop = make_proposal(
+            "guest_gui_double_click",
+            vec![
+                ("x", json!(420)),
+                ("y", json!(180)),
+                ("basis_screenshot_id", json!("shot-1")),
+                ("purpose", json!("open candidate image")),
+                ("expected_result", json!("image modal opens")),
+            ],
+        );
+        let PolicyDecision::Authorized(ok_auth) =
+            PolicyEngine::evaluate(&ctx, &task_id, &step_id, &ok_prop)
+        else {
+            return Err("expected authorized guest_gui_double_click".into());
+        };
+        let ok_out = executor
+            .execute_with_cancel(&step_id, ok_auth, &CancellationToken::new())
+            .await;
+        assert_eq!(ok_out.result.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(client.gui_actions.load(Ordering::SeqCst), 1);
+        assert_eq!(client.screenshots.load(Ordering::SeqCst), 1);
+        assert!(ok_out.screenshot.is_some());
+        Ok(())
+    }
 }

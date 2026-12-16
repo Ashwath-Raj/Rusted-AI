@@ -339,6 +339,16 @@ pub enum GuestManagementOp {
         #[serde(default)]
         files: Vec<WorkspaceTransferFile>,
     },
+    /// Read UTF-8 text from the guest X11 clipboard (`DISPLAY=:0`).
+    ClipboardRead {
+        /// Maximum clipboard bytes to return.
+        max_bytes: usize,
+    },
+    /// Write UTF-8 text into the guest X11 clipboard (`DISPLAY=:0`).
+    ClipboardWrite {
+        /// UTF-8 payload to copy into the guest clipboard.
+        text: String,
+    },
 }
 
 /// Structured request envelope transmitted over the authenticated SSH channel.
@@ -390,6 +400,11 @@ pub enum GuestChannelResult {
         /// Files returned when `direction == "from_guest"`.
         #[serde(default)]
         files: Vec<WorkspaceTransferFile>,
+    },
+    /// UTF-8 clipboard text returned from the guest display.
+    Clipboard {
+        /// Current clipboard text.
+        text: String,
     },
 }
 
@@ -959,6 +974,65 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
                 .send_envelope(GuestManagementOp::Exec(exec_req), timeout)
                 .await?;
             Ok(())
+        })
+    }
+
+    fn read_clipboard(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<String, VmError>> {
+        Box::pin(async move {
+            match self
+                .transport
+                .send_envelope(GuestManagementOp::ClipboardRead { max_bytes }, timeout)
+                .await?
+            {
+                GuestChannelResult::Clipboard { text } => Ok(text),
+                other => Err(VmError::GuestChannel {
+                    detail: format!("unexpected clipboard read response: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    fn write_clipboard(&self, text: &str, timeout: Duration) -> VmFuture<'_, Result<(), VmError>> {
+        let payload = text.to_string();
+        Box::pin(async move {
+            match self
+                .transport
+                .send_envelope(GuestManagementOp::ClipboardWrite { text: payload }, timeout)
+                .await?
+            {
+                GuestChannelResult::Clipboard { .. } | GuestChannelResult::WriteAck { .. } => {
+                    Ok(())
+                }
+                other => Err(VmError::GuestChannel {
+                    detail: format!("unexpected clipboard write response: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    fn probe_brave_version(&self, timeout: Duration) -> VmFuture<'_, Result<String, VmError>> {
+        Box::pin(async move {
+            let req = GuestExecRequest {
+                program: "brave-browser".to_string(),
+                args: vec!["--version".to_string()],
+                working_dir: None,
+                max_output_bytes: 512,
+            };
+            let resp = self.exec_guest_command(&req, timeout).await?;
+            if resp.exit_code != 0 {
+                return Err(VmError::GuestChannel {
+                    detail: format!(
+                        "brave-browser --version failed (exit {}): {}",
+                        resp.exit_code,
+                        resp.stderr.trim()
+                    ),
+                });
+            }
+            Ok(resp.stdout.trim().to_string())
         })
     }
 

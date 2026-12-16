@@ -517,6 +517,18 @@ pub enum TaskAuditEventKind {
     InferenceRequest,
     /// Model response, including generated tool call names and arguments (secret-redacted).
     InferenceResponse,
+    /// Child subtask created, updated, or completed.
+    SubtaskUpdated,
+    /// Dynamic plan revision recorded after failure or new observation.
+    PlanAdapted,
+    /// Temporary or reusable Brave learning update recorded.
+    LearningRecorded,
+    /// Operator pause, resume, steering instruction, or reconsider intervention.
+    OperatorIntervention,
+    /// Visually grounded GUI interaction outcome recorded.
+    GuiActionRecorded,
+    /// Task pause or resume toggle.
+    PauseToggled,
 }
 
 /// Structured audit trail entry recorded during task execution.

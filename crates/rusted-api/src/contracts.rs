@@ -9,8 +9,10 @@ use rusted_storage::{
     contains_potential_secret, redact_secrets,
 };
 use rusted_types::{
-    ApprovalDecision, ApprovalRecord, ApprovalRequest, CONTRACT_SCHEMA_VERSION, PlanStepId,
-    TaskAuditEvent, TaskId, TaskPlan, TaskState, ToolExecutionResult,
+    AgentConversationMessage, ApprovalDecision, ApprovalRecord, ApprovalRequest,
+    CONTRACT_SCHEMA_VERSION, GuiActionAuditRecord, LearningOverview, PlanRevisionRecord,
+    PlanStepId, SubtaskRecord, TaskAuditEvent, TaskExecutionControls, TaskId, TaskPlan, TaskState,
+    ToolExecutionResult,
 };
 use rusted_workspace::{GrantId, WorkspaceAccessMode};
 use serde::{Deserialize, Serialize};
@@ -192,6 +194,100 @@ pub struct TaskDetailView {
     pub audit_events: Vec<TaskAuditEvent>,
     /// Registered artifacts for the task (without raw host paths).
     pub artifacts: Vec<ArtifactSummary>,
+    /// Persistent child subtasks decomposed from this parent task.
+    #[serde(default)]
+    pub subtasks: Vec<SubtaskRecord>,
+    /// Recorded plan adaptations and revisions.
+    #[serde(default)]
+    pub plan_revisions: Vec<PlanRevisionRecord>,
+    /// Conversational operator/agent Markdown timeline.
+    #[serde(default)]
+    pub conversation: Vec<AgentConversationMessage>,
+    /// Visually grounded GUI actions linking pre/post screenshots.
+    #[serde(default)]
+    pub gui_actions: Vec<GuiActionAuditRecord>,
+    /// Operator pause/steering controls and browser reconciliation state.
+    #[serde(default)]
+    pub controls: TaskExecutionControls,
+}
+
+/// Request from the operator to inject an instruction or reconsider request into an active task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInstructionRequest {
+    /// Non-secret steering note or clarification for the active task.
+    pub instruction: String,
+    /// When `true`, explicitly requests the agent to reconsider its current strategy.
+    #[serde(default)]
+    pub reconsider: bool,
+}
+
+impl TaskInstructionRequest {
+    /// Validates length and secret hygiene of an operator instruction.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let trimmed = self.instruction.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_OBJECTIVE_LEN {
+            return Err(ApiError::InvalidRequest {
+                message: format!("instruction must be 1..={MAX_OBJECTIVE_LEN} characters"),
+            });
+        }
+        if contains_potential_secret(trimmed) {
+            return Err(ApiError::InvalidRequest {
+                message: "instruction must not contain secrets or tokens".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Request payload allowing an operator to edit a temporary learning note before promotion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningNoteEditRequest {
+    /// Updated title.
+    pub title: String,
+    /// Updated observation text.
+    pub observation: String,
+    /// Updated attempt description.
+    pub attempt: String,
+    /// Updated observed result.
+    pub result: String,
+    /// Updated reusable lesson text.
+    pub reusable_lesson: String,
+}
+
+impl LearningNoteEditRequest {
+    /// Validates non-empty bounds and secret hygiene on edited lesson fields.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        for (name, val) in [
+            ("title", &self.title),
+            ("observation", &self.observation),
+            ("attempt", &self.attempt),
+            ("result", &self.result),
+            ("reusable_lesson", &self.reusable_lesson),
+        ] {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_REVIEWER_NOTE_LEN {
+                return Err(ApiError::InvalidRequest {
+                    message: format!("{name} must be 1..={MAX_REVIEWER_NOTE_LEN} characters"),
+                });
+            }
+            if contains_potential_secret(trimmed) {
+                return Err(ApiError::InvalidRequest {
+                    message: format!("{name} must not contain secrets or tokens"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional target version when rolling back a promoted reusable skill.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillRollbackRequest {
+    /// Specific prior version to restore; defaults to immediately preceding version.
+    pub target_version: Option<u32>,
 }
 
 /// Operator approval decision submitted through the Control Room API.
@@ -365,6 +461,33 @@ pub enum ControlRoomEvent {
     },
     /// A new audit event was appended to the task log.
     AuditEventAppended(TaskAuditEvent),
+    /// A child subtask was created or updated.
+    SubtaskUpdated {
+        /// Owning parent task identifier.
+        task_id: TaskId,
+        /// Updated subtask record.
+        subtask: SubtaskRecord,
+    },
+    /// A dynamic plan adaptation revision was recorded.
+    PlanAdapted {
+        /// Owning parent task identifier.
+        task_id: TaskId,
+        /// Plan revision metadata.
+        revision: PlanRevisionRecord,
+    },
+    /// A human-readable conversational message was appended.
+    ConversationAppended(AgentConversationMessage),
+    /// A visually grounded GUI action audit record was logged.
+    GuiActionLogged(GuiActionAuditRecord),
+    /// Learning & Memory state updated.
+    LearningUpdated(LearningOverview),
+    /// Task pause/resume state changed.
+    TaskPauseChanged {
+        /// Owning parent task identifier.
+        task_id: TaskId,
+        /// Whether the task is currently paused.
+        paused: bool,
+    },
     /// A new VM display screenshot was captured into the rolling buffer.
     VmScreenshotCaptured(VmScreenshotEntry),
     /// Guest display-observer connection status changed.

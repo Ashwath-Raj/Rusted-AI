@@ -93,6 +93,13 @@ pub struct GuestToolExecutor {
     observation_timeout: Duration,
     observation_max_bytes: usize,
     browser_settle_delay: Duration,
+    display_dimensions: (i32, i32),
+}
+
+struct GuiDispatchMeta<'a> {
+    tool_name: &'a str,
+    basis_screenshot_id: Option<&'a str>,
+    purpose: Option<&'a str>,
 }
 
 impl GuestToolExecutor {
@@ -106,7 +113,15 @@ impl GuestToolExecutor {
             observation_timeout: Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
             observation_max_bytes: DEFAULT_MAX_SCREENSHOT_BYTES,
             browser_settle_delay: Duration::from_millis(750),
+            display_dimensions: (1280, 800),
         }
+    }
+
+    /// Overrides expected guest display width/height used for GUI coordinate validation.
+    #[must_use]
+    pub fn with_display_dimensions(mut self, width: i32, height: i32) -> Self {
+        self.display_dimensions = (width.max(1), height.max(1));
+        self
     }
 
     /// Overrides the [`BrowserRuntime`] used by `guest_browser_search_images`.
@@ -218,7 +233,74 @@ impl GuestToolExecutor {
                 self.run_shell(step_id, &req, deadline, cancel).await
             }
             GuestToolRequest::GuestGuiAct { action } => {
-                self.run_gui_act(step_id, &action, deadline, cancel).await
+                self.run_gui_action(
+                    step_id,
+                    GuiDispatchMeta {
+                        tool_name: "guest_gui_act",
+                        basis_screenshot_id: None,
+                        purpose: None,
+                    },
+                    &action,
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            GuestToolRequest::GuestGuiClick {
+                action,
+                tool_name,
+                basis_screenshot_id,
+                purpose,
+                ..
+            } => {
+                self.run_gui_action(
+                    step_id,
+                    GuiDispatchMeta {
+                        tool_name: &tool_name,
+                        basis_screenshot_id: basis_screenshot_id.as_deref(),
+                        purpose: purpose.as_deref(),
+                    },
+                    &action,
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            GuestToolRequest::GuestGuiWait {
+                wait_ms,
+                basis_screenshot_id,
+                purpose,
+                ..
+            } => {
+                self.run_gui_wait(
+                    step_id,
+                    wait_ms,
+                    basis_screenshot_id.as_deref(),
+                    purpose.as_deref(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            GuestToolRequest::GuestClipboardRead {
+                max_bytes, purpose, ..
+            } => {
+                self.run_clipboard_read(step_id, max_bytes, purpose.as_deref(), deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestClipboardWrite { text, purpose, .. } => {
+                self.run_clipboard_write(
+                    step_id,
+                    text.as_str(),
+                    purpose.as_deref(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            GuestToolRequest::GuestBrowserOpen { url, purpose, .. } => {
+                self.run_browser_open(step_id, url.as_ref(), purpose.as_deref(), deadline, cancel)
+                    .await
             }
             GuestToolRequest::GuestNetworkRequest {
                 method,
@@ -454,14 +536,19 @@ impl GuestToolExecutor {
         }
     }
 
-    async fn run_gui_act(
+    async fn run_gui_action(
         &self,
         step_id: &PlanStepId,
+        meta: GuiDispatchMeta<'_>,
         action: &crate::schema::GuiAction,
         deadline: Duration,
         cancel: &CancellationToken,
     ) -> ToolExecutionOutcome {
-        let tool_name = "guest_gui_act";
+        let tool_name = meta.tool_name;
+        let (w, h) = self.display_dimensions;
+        if let Err(err) = action.validate_within_display(w, h) {
+            return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
+        }
         let res = run_with_deadline_and_cancel(
             deadline,
             cancel,
@@ -474,7 +561,168 @@ impl GuestToolExecutor {
             RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
             RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
             RunControl::Completed(Ok(())) => {
-                let summary = format!("dispatched GUI action: {action:?}");
+                let basis = meta.basis_screenshot_id.unwrap_or("untagged");
+                let why = meta.purpose.unwrap_or("visual interaction");
+                let summary = format!("dispatched {tool_name} ({why}, basis={basis}): {action:?}");
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    ToolExecutionStatus::Succeeded,
+                    None,
+                    summary,
+                    cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_gui_wait(
+        &self,
+        step_id: &PlanStepId,
+        wait_ms: u64,
+        basis_screenshot_id: Option<&str>,
+        purpose: Option<&str>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_gui_wait";
+        let res = run_with_deadline_and_cancel(deadline, cancel, async {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            Ok::<(), VmError>(())
+        })
+        .await;
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(())) => {
+                let basis = basis_screenshot_id.unwrap_or("untagged");
+                let why = purpose.unwrap_or("wait for UI transition");
+                let summary = format!("waited {wait_ms}ms ({why}, basis={basis})");
+                self.observe_after_consequential_action(
+                    step_id,
+                    tool_name,
+                    ToolExecutionStatus::Succeeded,
+                    None,
+                    summary,
+                    cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn run_clipboard_read(
+        &self,
+        step_id: &PlanStepId,
+        max_bytes: usize,
+        purpose: Option<&str>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_clipboard_read";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.read_clipboard(max_bytes, deadline),
+        )
+        .await;
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(text)) => {
+                let why = purpose.unwrap_or("read clipboard");
+                let summary = format!("read {} bytes from clipboard ({why})", text.len());
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary,
+                        observed_state: Some(text),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    async fn run_clipboard_write(
+        &self,
+        step_id: &PlanStepId,
+        text: &str,
+        purpose: Option<&str>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_clipboard_write";
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.write_clipboard(text, deadline),
+        )
+        .await;
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(())) => {
+                let why = purpose.unwrap_or("write clipboard");
+                let summary = format!("wrote {} bytes to clipboard ({why})", text.len());
+                ToolExecutionOutcome {
+                    result: ToolExecutionResult {
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.to_string(),
+                        status: ToolExecutionStatus::Succeeded,
+                        error_category: None,
+                        summary: summary.clone(),
+                        observed_state: Some(summary),
+                    },
+                    screenshot: None,
+                }
+            }
+        }
+    }
+
+    async fn run_browser_open(
+        &self,
+        step_id: &PlanStepId,
+        url: Option<&ValidatedHttpsUrl>,
+        purpose: Option<&str>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let tool_name = "guest_browser_open";
+        if url.is_some() && matches!(self.backend.egress_state(), NetworkEgressState::Disabled) {
+            let err = ToolError::PolicyDenied {
+                reason: "guest network egress is disabled by default policy".to_string(),
+            };
+            return failed_outcome(step_id, tool_name, err.category(), err.to_string(), None);
+        }
+        let res = run_with_deadline_and_cancel(
+            deadline,
+            cancel,
+            self.backend.launch_brave_browser(url, deadline),
+        )
+        .await;
+        match res {
+            RunControl::Cancelled => cancelled_outcome(step_id, tool_name, "cancelled"),
+            RunControl::TimedOut => timed_out_outcome(step_id, tool_name, deadline),
+            RunControl::Completed(Err(err)) => vm_error_outcome(step_id, tool_name, err),
+            RunControl::Completed(Ok(())) => {
+                if !self.browser_settle_delay.is_zero() {
+                    let _ = run_with_deadline_and_cancel(deadline, cancel, async {
+                        tokio::time::sleep(self.browser_settle_delay).await;
+                        Ok::<(), VmError>(())
+                    })
+                    .await;
+                }
+                let target = url.map_or("new-window", |u| u.as_str());
+                let why = purpose.unwrap_or("open Brave Browser");
+                let summary = format!("launched Brave Browser ({target}; {why})");
                 self.observe_after_consequential_action(
                     step_id,
                     tool_name,

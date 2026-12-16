@@ -28,7 +28,8 @@ pub use sqlite::{MIGRATION_0001_INITIAL, SqliteStorageConfig};
 #[cfg(feature = "sqlite-sqlx")]
 pub use sqlite_sqlx::SqliteTaskStore;
 pub use traits::{
-    ApprovalRepository, ArtifactRepository, AuditRepository, StorageFuture, TaskRepository,
+    ApprovalRepository, ArtifactRepository, AuditRepository, HierarchyAndLearningRepository,
+    StorageFuture, TaskRepository,
 };
 
 /// M0 scaffolding metadata for `rusted-storage` (preserved for workspace diagnostics).

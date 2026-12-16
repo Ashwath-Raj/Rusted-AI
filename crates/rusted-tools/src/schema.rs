@@ -399,6 +399,28 @@ pub enum GuiAction {
         /// Vertical pixel coordinate.
         y: i32,
     },
+    /// Double-clicks `button` at `(x, y)` in guest display coordinates.
+    DoubleClick {
+        /// Mouse button to press.
+        button: MouseButton,
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Click-drags `button` from `(from_x, from_y)` to `(to_x, to_y)`.
+    Drag {
+        /// Mouse button to hold.
+        button: MouseButton,
+        /// Start horizontal coordinate.
+        from_x: i32,
+        /// Start vertical coordinate.
+        from_y: i32,
+        /// End horizontal coordinate.
+        to_x: i32,
+        /// End vertical coordinate.
+        to_y: i32,
+    },
     /// Types bounded UTF-8 text into the focused guest window.
     TypeText {
         /// Text to type.
@@ -409,6 +431,11 @@ pub enum GuiAction {
         /// Key identifier.
         key: BoundedString<MAX_GUI_KEY_LEN>,
     },
+    /// Presses an explicit shortcut sequence (e.g. `["ctrl", "l"]`).
+    Hotkey {
+        /// Key tokens in chord order (`1..=4` keys).
+        keys: Vec<BoundedString<MAX_GUI_KEY_LEN>>,
+    },
     /// Scrolls by `(dx, dy)` ticks.
     Scroll {
         /// Horizontal scroll delta.
@@ -418,19 +445,39 @@ pub enum GuiAction {
     },
 }
 
+fn validate_coord_pair(x: i32, y: i32, max_x: i32, max_y: i32) -> Result<(), ToolError> {
+    if !(0..=max_x).contains(&x) || !(0..=max_y).contains(&y) {
+        return Err(ToolError::Validation {
+            field: "coordinates".to_string(),
+            reason: format!("coordinates ({x}, {y}) must be within 0..={max_x} x 0..={max_y}"),
+        });
+    }
+    Ok(())
+}
+
 impl GuiAction {
     /// Validates coordinate bounds and non-empty text/key constraints.
     pub fn validate(&self) -> Result<(), ToolError> {
+        self.validate_within_display(MAX_GUI_COORD, MAX_GUI_COORD)
+    }
+
+    /// Validates coordinates against concrete guest display bounds (`width x height`).
+    pub fn validate_within_display(&self, width: i32, height: i32) -> Result<(), ToolError> {
+        let max_x = width.saturating_sub(1).max(0);
+        let max_y = height.saturating_sub(1).max(0);
         match self {
-            Self::Move { x, y } | Self::Click { x, y, .. } => {
-                if !(0..=MAX_GUI_COORD).contains(x) || !(0..=MAX_GUI_COORD).contains(y) {
-                    return Err(ToolError::Validation {
-                        field: "coordinates".to_string(),
-                        reason: format!(
-                            "coordinates ({x}, {y}) must be within 0..={MAX_GUI_COORD}"
-                        ),
-                    });
-                }
+            Self::Move { x, y } | Self::Click { x, y, .. } | Self::DoubleClick { x, y, .. } => {
+                validate_coord_pair(*x, *y, max_x, max_y)?
+            }
+            Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } => {
+                validate_coord_pair(*from_x, *from_y, max_x, max_y)?;
+                validate_coord_pair(*to_x, *to_y, max_x, max_y)?;
             }
             Self::TypeText { text } => {
                 if text.as_str().is_empty() {
@@ -447,6 +494,24 @@ impl GuiAction {
                         field: "key".to_string(),
                         reason: "key_press key must be a non-empty single key token".to_string(),
                     });
+                }
+            }
+            Self::Hotkey { keys } => {
+                if keys.is_empty() || keys.len() > 4 {
+                    return Err(ToolError::Validation {
+                        field: "keys".to_string(),
+                        reason: "hotkey sequence must contain 1..=4 keys".to_string(),
+                    });
+                }
+                for key in keys {
+                    let trimmed = key.as_str().trim();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                        return Err(ToolError::Validation {
+                            field: "keys".to_string(),
+                            reason: "each hotkey token must be non-empty without whitespace"
+                                .to_string(),
+                        });
+                    }
                 }
             }
             Self::Scroll { dx, dy } => {
@@ -647,6 +712,57 @@ pub enum GuestToolRequest {
         /// Typed GUI action payload.
         action: GuiAction,
     },
+    /// Visually grounded mouse click / double-click / move / scroll / type / key / hotkey / drag.
+    GuestGuiClick {
+        /// Underlying typed GUI action.
+        action: GuiAction,
+        /// Canonical tool name (`guest_gui_click`, `guest_gui_double_click`, etc.).
+        tool_name: String,
+        /// Visual screenshot ID basis observed before proposing the action.
+        basis_screenshot_id: Option<String>,
+        /// Short operator-readable purpose.
+        purpose: Option<String>,
+        /// Expected visible screen transition.
+        expected_result: Option<String>,
+    },
+    /// Bounded wait followed by immediate post-wait screenshot observation.
+    GuestGuiWait {
+        /// Wait duration in milliseconds (`100..=10_000`).
+        wait_ms: u64,
+        /// Visual screenshot ID basis.
+        basis_screenshot_id: Option<String>,
+        /// Why waiting is necessary.
+        purpose: Option<String>,
+        /// Expected visual state after waiting.
+        expected_result: Option<String>,
+    },
+    /// Read UTF-8 text from the guest X11 clipboard (`DISPLAY=:0`).
+    GuestClipboardRead {
+        /// Maximum clipboard bytes to return.
+        max_bytes: usize,
+        /// Optional basis screenshot ID.
+        basis_screenshot_id: Option<String>,
+        /// Why reading the clipboard.
+        purpose: Option<String>,
+    },
+    /// Write UTF-8 text into the guest X11 clipboard (`DISPLAY=:0`).
+    GuestClipboardWrite {
+        /// Text payload to write.
+        text: BoundedString<MAX_GUI_TEXT_LEN>,
+        /// Optional basis screenshot ID.
+        basis_screenshot_id: Option<String>,
+        /// Why writing to the clipboard.
+        purpose: Option<String>,
+    },
+    /// Launch Brave Browser inside the isolated guest display (never Firefox).
+    GuestBrowserOpen {
+        /// Optional validated initial HTTPS URL.
+        url: Option<ValidatedHttpsUrl>,
+        /// Optional basis screenshot ID.
+        basis_screenshot_id: Option<String>,
+        /// Why opening Brave.
+        purpose: Option<String>,
+    },
     /// Perform a policy-gated outbound HTTPS request from inside the guest.
     GuestNetworkRequest {
         /// HTTP method.
@@ -757,6 +873,145 @@ struct RawWorkspacePath {
     path: WorkspaceRelativePath,
 }
 
+const fn default_mouse_button_left() -> MouseButton {
+    MouseButton::Left
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiCoordAction {
+    x: i32,
+    y: i32,
+    #[serde(default = "default_mouse_button_left")]
+    button: MouseButton,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiScroll {
+    #[serde(default)]
+    dx: i32,
+    dy: i32,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiType {
+    text: BoundedString<MAX_GUI_TEXT_LEN>,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiPressKey {
+    key: BoundedString<MAX_GUI_KEY_LEN>,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiHotkey {
+    keys: Vec<BoundedString<MAX_GUI_KEY_LEN>>,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiDrag {
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    #[serde(default = "default_mouse_button_left")]
+    button: MouseButton,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+const fn default_wait_ms() -> u64 {
+    1_500
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuiWait {
+    #[serde(default = "default_wait_ms")]
+    wait_ms: u64,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expected_result: Option<String>,
+}
+
+const fn default_clipboard_max_bytes() -> usize {
+    16 * 1024
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClipboardRead {
+    #[serde(default = "default_clipboard_max_bytes")]
+    max_bytes: usize,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClipboardWrite {
+    text: BoundedString<MAX_GUI_TEXT_LEN>,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBrowserOpen {
+    #[serde(default)]
+    url: Option<ValidatedHttpsUrl>,
+    #[serde(default)]
+    basis_screenshot_id: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
 fn parse_args<T: for<'de> Deserialize<'de>>(
     tool_name: &str,
     call: &AuthorizedToolCall,
@@ -857,6 +1112,159 @@ impl GuestToolRequest {
                 action.validate()?;
                 Self::GuestGuiAct { action }
             }
+            "guest_gui_click" => {
+                let raw: RawGuiCoordAction = parse_args(proposal_name, call)?;
+                let action = GuiAction::Click {
+                    button: raw.button,
+                    x: raw.x,
+                    y: raw.y,
+                };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_double_click" => {
+                let raw: RawGuiCoordAction = parse_args(proposal_name, call)?;
+                let action = GuiAction::DoubleClick {
+                    button: raw.button,
+                    x: raw.x,
+                    y: raw.y,
+                };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_move" => {
+                let raw: RawGuiCoordAction = parse_args(proposal_name, call)?;
+                let action = GuiAction::Move { x: raw.x, y: raw.y };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_scroll" => {
+                let raw: RawGuiScroll = parse_args(proposal_name, call)?;
+                let action = GuiAction::Scroll {
+                    dx: raw.dx,
+                    dy: raw.dy,
+                };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_type" => {
+                let raw: RawGuiType = parse_args(proposal_name, call)?;
+                let action = GuiAction::TypeText { text: raw.text };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_press_key" => {
+                let raw: RawGuiPressKey = parse_args(proposal_name, call)?;
+                let action = GuiAction::KeyPress { key: raw.key };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_hotkey" => {
+                let raw: RawGuiHotkey = parse_args(proposal_name, call)?;
+                let action = GuiAction::Hotkey { keys: raw.keys };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_drag" => {
+                let raw: RawGuiDrag = parse_args(proposal_name, call)?;
+                let action = GuiAction::Drag {
+                    button: raw.button,
+                    from_x: raw.from_x,
+                    from_y: raw.from_y,
+                    to_x: raw.to_x,
+                    to_y: raw.to_y,
+                };
+                action.validate()?;
+                Self::GuestGuiClick {
+                    action,
+                    tool_name: proposal_name.to_string(),
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_gui_wait" => {
+                let raw: RawGuiWait = parse_args(proposal_name, call)?;
+                if !(100..=10_000).contains(&raw.wait_ms) {
+                    return Err(ToolError::Validation {
+                        field: "wait_ms".to_string(),
+                        reason: "wait_ms must be between 100 and 10000 ms".to_string(),
+                    });
+                }
+                Self::GuestGuiWait {
+                    wait_ms: raw.wait_ms,
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                    expected_result: raw.expected_result,
+                }
+            }
+            "guest_clipboard_read" => {
+                let raw: RawClipboardRead = parse_args(proposal_name, call)?;
+                validate_bound("max_bytes", raw.max_bytes, 1, 128 * 1024)?;
+                Self::GuestClipboardRead {
+                    max_bytes: raw.max_bytes,
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                }
+            }
+            "guest_clipboard_write" => {
+                let raw: RawClipboardWrite = parse_args(proposal_name, call)?;
+                Self::GuestClipboardWrite {
+                    text: raw.text,
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                }
+            }
+            "guest_browser_open" => {
+                let raw: RawBrowserOpen = parse_args(proposal_name, call)?;
+                Self::GuestBrowserOpen {
+                    url: raw.url,
+                    basis_screenshot_id: raw.basis_screenshot_id,
+                    purpose: raw.purpose,
+                }
+            }
             "guest_network_request" => {
                 let raw: RawGuestNetworkRequest = parse_args(proposal_name, call)?;
                 validate_bound(
@@ -903,13 +1311,18 @@ impl GuestToolRequest {
 
     /// Returns the canonical tool name for this request.
     #[must_use]
-    pub const fn tool_name(&self) -> &'static str {
+    pub fn tool_name(&self) -> &str {
         match self {
             Self::GuestScreenshot { .. } => "guest_screenshot",
             Self::GuestFsRead { .. } => "guest_fs_read",
             Self::GuestFsWrite { .. } => "guest_fs_write",
             Self::GuestShell { .. } => "guest_shell",
             Self::GuestGuiAct { .. } => "guest_gui_act",
+            Self::GuestGuiClick { tool_name, .. } => tool_name.as_str(),
+            Self::GuestGuiWait { .. } => "guest_gui_wait",
+            Self::GuestClipboardRead { .. } => "guest_clipboard_read",
+            Self::GuestClipboardWrite { .. } => "guest_clipboard_write",
+            Self::GuestBrowserOpen { .. } => "guest_browser_open",
             Self::GuestNetworkRequest { .. } => "guest_network_request",
             Self::GuestBrowserSearchImages { .. } => "guest_browser_search_images",
             Self::WorkspaceStage { .. } => "workspace_stage",
@@ -923,6 +1336,9 @@ impl GuestToolRequest {
         matches!(
             self,
             Self::GuestGuiAct { .. }
+                | Self::GuestGuiClick { .. }
+                | Self::GuestGuiWait { .. }
+                | Self::GuestBrowserOpen { .. }
                 | Self::GuestShell { .. }
                 | Self::GuestFsWrite { .. }
                 | Self::GuestBrowserSearchImages { .. }
@@ -939,6 +1355,11 @@ impl GuestToolRequest {
             | Self::GuestFsRead { .. }
             | Self::GuestFsWrite { .. }
             | Self::GuestGuiAct { .. }
+            | Self::GuestGuiClick { .. }
+            | Self::GuestGuiWait { .. }
+            | Self::GuestClipboardRead { .. }
+            | Self::GuestClipboardWrite { .. }
+            | Self::GuestBrowserOpen { .. }
             | Self::GuestBrowserSearchImages { .. }
             | Self::WorkspaceStage { .. }
             | Self::WorkspaceCopyBack { .. } => Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),

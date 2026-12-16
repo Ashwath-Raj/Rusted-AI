@@ -404,12 +404,26 @@ const SECRET_CASE_INSENSITIVE_MARKERS: &[&str] = &[
     "private_key=",
 ];
 
+fn contains_prefix_at_boundary(input: &str, prefix: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = input[from..].find(prefix) {
+        let idx = from + rel;
+        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            return true;
+        }
+        from = idx + prefix.len();
+    }
+    false
+}
+
 /// Returns `true` if `input` appears to contain unredacted credential or secret material.
 #[must_use]
 pub fn contains_potential_secret(input: &str) -> bool {
     if SECRET_CASE_SENSITIVE_PREFIXES
         .iter()
-        .any(|marker| input.contains(marker))
+        .any(|marker| contains_prefix_at_boundary(input, marker))
     {
         return true;
     }
@@ -466,7 +480,7 @@ pub fn redact_secrets(input: &str) -> String {
 
         if SECRET_CASE_SENSITIVE_PREFIXES
             .iter()
-            .any(|prefix| token.contains(prefix))
+            .any(|prefix| contains_prefix_at_boundary(token, prefix))
             || token.contains("BEGIN")
         {
             redacted_tokens.push("[REDACTED]".to_string());

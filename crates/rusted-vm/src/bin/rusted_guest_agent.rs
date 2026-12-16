@@ -89,6 +89,83 @@ fn apply_guest_display_env(cmd: &mut Command) {
     }
 }
 
+fn mouse_button_num(button: rusted_vm::MouseButton) -> &'static str {
+    match button {
+        rusted_vm::MouseButton::Left => "1",
+        rusted_vm::MouseButton::Middle => "2",
+        rusted_vm::MouseButton::Right => "3",
+    }
+}
+
+fn is_allowed_key_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ctrl"
+            | "control_l"
+            | "alt"
+            | "alt_l"
+            | "shift"
+            | "shift_l"
+            | "super"
+            | "super_l"
+            | "return"
+            | "enter"
+            | "tab"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "delete"
+            | "space"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "page_up"
+            | "page_down"
+            | "prior"
+            | "next"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+            | "plus"
+            | "minus"
+            | "equal"
+            | "slash"
+            | "period"
+            | "comma"
+            | "iso_left_tab"
+    ) || (token.len() == 1 && token.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn validate_key_combination(combo: &str) -> Result<String, String> {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_whitespace) {
+        return Err("invalid key combination token".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return Err("key combination must contain 1..=4 key parts".to_string());
+    }
+    for part in parts {
+        if !is_allowed_key_token(part) {
+            return Err(format!("disallowed X11 key token '{part}'"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
     let raw = args
         .first()
@@ -100,11 +177,7 @@ fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
             vec!["mousemove".into(), x.to_string(), y.to_string()]
         }
         GuiAction::Click { x, y, button } => {
-            let btn = match button {
-                rusted_vm::MouseButton::Left => "1",
-                rusted_vm::MouseButton::Middle => "2",
-                rusted_vm::MouseButton::Right => "3",
-            };
+            let btn = mouse_button_num(button);
             vec![
                 "mousemove".into(),
                 x.to_string(),
@@ -113,8 +186,58 @@ fn handle_gui_input(args: &[String]) -> Result<GuestChannelResult, String> {
                 btn.into(),
             ]
         }
+        GuiAction::DoubleClick { x, y, button } => {
+            let btn = mouse_button_num(button);
+            vec![
+                "mousemove".into(),
+                x.to_string(),
+                y.to_string(),
+                "click".into(),
+                "--repeat".into(),
+                "2".into(),
+                "--delay".into(),
+                "60".into(),
+                btn.into(),
+            ]
+        }
+        GuiAction::Drag {
+            button,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            let btn = mouse_button_num(button);
+            vec![
+                "mousemove".into(),
+                from_x.to_string(),
+                from_y.to_string(),
+                "mousedown".into(),
+                btn.into(),
+                "mousemove".into(),
+                "--sync".into(),
+                to_x.to_string(),
+                to_y.to_string(),
+                "mouseup".into(),
+                btn.into(),
+            ]
+        }
         GuiAction::TypeText { text } => vec!["type".into(), "--delay".into(), "12".into(), text],
-        GuiAction::KeyPress { key } => vec!["key".into(), key],
+        GuiAction::KeyPress { key } => {
+            let validated = validate_key_combination(&key)?;
+            vec!["key".into(), "--clearmodifiers".into(), validated]
+        }
+        GuiAction::Hotkey { keys } => {
+            if keys.is_empty() || keys.len() > 4 {
+                return Err("hotkey sequence must contain 1..=4 keys".to_string());
+            }
+            for key in &keys {
+                if !is_allowed_key_token(key) {
+                    return Err(format!("disallowed hotkey token '{key}'"));
+                }
+            }
+            vec!["key".into(), "--clearmodifiers".into(), keys.join("+")]
+        }
         GuiAction::Scroll { dx: _, dy } => {
             let btn = if dy >= 0 { "5" } else { "4" };
             let count = dy.unsigned_abs().clamp(1, 20);
@@ -397,6 +520,56 @@ fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelRe
                 other => Err(format!("unsupported workspace sync direction: {other}")),
             }
         }
+        GuestManagementOp::ClipboardRead { max_bytes } => {
+            let limit = max_bytes.clamp(1, 128 * 1024);
+            let mut cmd = Command::new("xclip");
+            cmd.args(["-o", "-selection", "clipboard"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_guest_display_env(&mut cmd);
+            let output = cmd
+                .output()
+                .map_err(|err| format!("failed invoking xclip -o: {err}"))?;
+            let text = if output.status.success() {
+                let mut bytes = output.stdout;
+                if bytes.len() > limit {
+                    bytes.truncate(limit);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                String::new()
+            };
+            Ok(GuestChannelResult::Clipboard { text })
+        }
+        GuestManagementOp::ClipboardWrite { text } => {
+            if text.len() > 64 * 1024 {
+                return Err("clipboard payload exceeds 64 KiB limit".to_string());
+            }
+            let mut cmd = Command::new("xclip");
+            cmd.args(["-i", "-selection", "clipboard"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply_guest_display_env(&mut cmd);
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("failed spawning xclip -i: {err}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|err| format!("failed writing clipboard stdin: {err}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|err| format!("failed waiting on xclip -i: {err}"))?;
+            if !status.success() {
+                return Err(format!("xclip -i exited with status {status}"));
+            }
+            Ok(GuestChannelResult::Clipboard {
+                text: String::new(),
+            })
+        }
     }
 }
 
@@ -498,5 +671,14 @@ mod tests {
             other => return Err(format!("unexpected result: {other:?}")),
         }
         Ok(())
+    }
+
+    #[test]
+    fn key_allowlist_accepts_navigation_combos_and_rejects_injection() {
+        assert!(validate_key_combination("ctrl+l").is_ok());
+        assert!(validate_key_combination("Return").is_ok());
+        assert!(validate_key_combination("alt+Left").is_ok());
+        assert!(validate_key_combination("ctrl+l;rm").is_err());
+        assert!(validate_key_combination("$(whoami)").is_err());
     }
 }

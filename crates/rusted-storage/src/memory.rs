@@ -6,9 +6,14 @@ use crate::models::{
     ToolInvocationRecord, validate_audit_event, validate_no_secrets,
 };
 use crate::traits::{
-    ApprovalRepository, ArtifactRepository, AuditRepository, StorageFuture, TaskRepository,
+    ApprovalRepository, ArtifactRepository, AuditRepository, HierarchyAndLearningRepository,
+    StorageFuture, TaskRepository,
 };
-use rusted_types::{ApprovalRecord, ApprovalRequest, TaskAuditEvent, TaskId, TaskPlan, TaskState};
+use rusted_types::{
+    AgentConversationMessage, ApprovalRecord, ApprovalRequest, GuiActionAuditRecord,
+    PlanRevisionRecord, ReusableSkill, SubtaskRecord, TaskAuditEvent, TaskExecutionControls,
+    TaskId, TaskPlan, TaskState, TemporaryLesson,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -22,6 +27,13 @@ struct StoreState {
     artifacts: BTreeMap<String, ArtifactMetadata>,
     tool_invocations: BTreeMap<String, Vec<ToolInvocationRecord>>,
     recovery_records: BTreeMap<String, Vec<RecoveryRecord>>,
+    subtasks: BTreeMap<String, BTreeMap<String, SubtaskRecord>>,
+    plan_revisions: BTreeMap<String, Vec<PlanRevisionRecord>>,
+    conversations: BTreeMap<String, Vec<AgentConversationMessage>>,
+    gui_actions: BTreeMap<String, Vec<GuiActionAuditRecord>>,
+    controls: BTreeMap<String, TaskExecutionControls>,
+    lessons: BTreeMap<String, TemporaryLesson>,
+    skills: BTreeMap<String, ReusableSkill>,
 }
 
 /// Thread-safe, transactional in-memory reference store for **tests and in-memory
@@ -577,6 +589,285 @@ impl ArtifactRepository for InMemoryTaskStore {
                 a.created_at_epoch_secs
                     .cmp(&b.created_at_epoch_secs)
                     .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+            });
+            Ok(items)
+        })
+    }
+}
+
+impl HierarchyAndLearningRepository for InMemoryTaskStore {
+    fn upsert_subtask<'a>(
+        &'a self,
+        subtask: &'a SubtaskRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            subtask
+                .validate()
+                .map_err(|err| StorageError::InvalidData {
+                    message: err.to_string(),
+                })?;
+            validate_no_secrets(&subtask.title, "subtask.title")?;
+            validate_no_secrets(&subtask.description, "subtask.description")?;
+            let mut guard = self.state.write().await;
+            let parent_key = subtask.parent_task_id.as_str().to_string();
+            if !guard.tasks.contains_key(&parent_key) {
+                return Err(StorageError::ForeignKeyViolation {
+                    parent: "tasks",
+                    id: parent_key,
+                });
+            }
+            guard
+                .subtasks
+                .entry(parent_key)
+                .or_default()
+                .insert(subtask.subtask_id.as_str().to_string(), subtask.clone());
+            Ok(())
+        })
+    }
+
+    fn list_subtasks<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<SubtaskRecord>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            let mut list: Vec<SubtaskRecord> = guard
+                .subtasks
+                .get(task_id.as_str())
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            list.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.created_at_epoch_secs.cmp(&b.created_at_epoch_secs))
+                    .then_with(|| a.subtask_id.cmp(&b.subtask_id))
+            });
+            Ok(list)
+        })
+    }
+
+    fn record_plan_revision<'a>(
+        &'a self,
+        revision: &'a PlanRevisionRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&revision.reason, "plan_revision.reason")?;
+            validate_no_secrets(&revision.adaptation_note, "plan_revision.adaptation_note")?;
+            let mut guard = self.state.write().await;
+            let key = revision.task_id.as_str().to_string();
+            if !guard.tasks.contains_key(&key) {
+                return Err(StorageError::ForeignKeyViolation {
+                    parent: "tasks",
+                    id: key,
+                });
+            }
+            let entry = guard.plan_revisions.entry(key).or_default();
+            entry.retain(|r| r.revision != revision.revision);
+            entry.push(revision.clone());
+            entry.sort_by_key(|r| r.revision);
+            Ok(())
+        })
+    }
+
+    fn list_plan_revisions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<PlanRevisionRecord>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard
+                .plan_revisions
+                .get(task_id.as_str())
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn append_conversation_message<'a>(
+        &'a self,
+        msg: &'a AgentConversationMessage,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&msg.markdown, "conversation.markdown")?;
+            let mut guard = self.state.write().await;
+            let key = msg.task_id.as_str().to_string();
+            if !guard.tasks.contains_key(&key) {
+                return Err(StorageError::ForeignKeyViolation {
+                    parent: "tasks",
+                    id: key,
+                });
+            }
+            let entry = guard.conversations.entry(key).or_default();
+            entry.retain(|m| m.seq != msg.seq);
+            entry.push(msg.clone());
+            entry.sort_by_key(|m| m.seq);
+            Ok(())
+        })
+    }
+
+    fn list_conversation_messages<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<AgentConversationMessage>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard
+                .conversations
+                .get(task_id.as_str())
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn record_gui_action<'a>(
+        &'a self,
+        action: &'a GuiActionAuditRecord,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&action.purpose, "gui_action.purpose")?;
+            validate_no_secrets(&action.execution_result, "gui_action.execution_result")?;
+            let mut guard = self.state.write().await;
+            let key = action.task_id.as_str().to_string();
+            if !guard.tasks.contains_key(&key) {
+                return Err(StorageError::ForeignKeyViolation {
+                    parent: "tasks",
+                    id: key,
+                });
+            }
+            let entry = guard.gui_actions.entry(key).or_default();
+            entry.retain(|a| a.action_id != action.action_id);
+            entry.push(action.clone());
+            entry.sort_by_key(|a| a.recorded_at_epoch_secs);
+            Ok(())
+        })
+    }
+
+    fn list_gui_actions<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Vec<GuiActionAuditRecord>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard
+                .gui_actions
+                .get(task_id.as_str())
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn save_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+        controls: &'a TaskExecutionControls,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            for note in &controls.operator_instructions {
+                validate_no_secrets(note, "controls.operator_instruction")?;
+            }
+            let mut guard = self.state.write().await;
+            let key = task_id.as_str().to_string();
+            if !guard.tasks.contains_key(&key) {
+                return Err(StorageError::ForeignKeyViolation {
+                    parent: "tasks",
+                    id: key,
+                });
+            }
+            guard.controls.insert(key, controls.clone());
+            Ok(())
+        })
+    }
+
+    fn load_task_controls<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> StorageFuture<'a, Result<Option<TaskExecutionControls>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard.controls.get(task_id.as_str()).cloned())
+        })
+    }
+
+    fn upsert_lesson<'a>(
+        &'a self,
+        lesson: &'a TemporaryLesson,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            lesson.validate().map_err(|err| StorageError::InvalidData {
+                message: err.to_string(),
+            })?;
+            validate_no_secrets(&lesson.markdown_body, "lesson.markdown_body")?;
+            let mut guard = self.state.write().await;
+            guard
+                .lessons
+                .insert(lesson.lesson_id.clone(), lesson.clone());
+            Ok(())
+        })
+    }
+
+    fn get_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<TemporaryLesson>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard.lessons.get(lesson_id).cloned())
+        })
+    }
+
+    fn list_lessons(&self) -> StorageFuture<'_, Result<Vec<TemporaryLesson>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            let mut items: Vec<TemporaryLesson> = guard.lessons.values().cloned().collect();
+            items.sort_by(|a, b| {
+                b.updated_at_epoch_secs
+                    .cmp(&a.updated_at_epoch_secs)
+                    .then_with(|| a.lesson_id.cmp(&b.lesson_id))
+            });
+            Ok(items)
+        })
+    }
+
+    fn delete_lesson<'a>(
+        &'a self,
+        lesson_id: &'a str,
+    ) -> StorageFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async move {
+            let mut guard = self.state.write().await;
+            Ok(guard.lessons.remove(lesson_id).is_some())
+        })
+    }
+
+    fn upsert_skill<'a>(
+        &'a self,
+        skill: &'a ReusableSkill,
+    ) -> StorageFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            validate_no_secrets(&skill.lesson, "skill.lesson")?;
+            let mut guard = self.state.write().await;
+            guard.skills.insert(skill.skill_id.clone(), skill.clone());
+            Ok(())
+        })
+    }
+
+    fn get_skill<'a>(
+        &'a self,
+        skill_id: &'a str,
+    ) -> StorageFuture<'a, Result<Option<ReusableSkill>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            Ok(guard.skills.get(skill_id).cloned())
+        })
+    }
+
+    fn list_skills(&self) -> StorageFuture<'_, Result<Vec<ReusableSkill>, StorageError>> {
+        Box::pin(async move {
+            let guard = self.state.read().await;
+            let mut items: Vec<ReusableSkill> = guard.skills.values().cloned().collect();
+            items.sort_by(|a, b| {
+                b.last_verified_epoch_secs
+                    .cmp(&a.last_verified_epoch_secs)
+                    .then_with(|| a.skill_id.cmp(&b.skill_id))
             });
             Ok(items)
         })

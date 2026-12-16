@@ -139,11 +139,32 @@ fn map_gui_action(action: &GuiAction) -> VmGuiAction {
             x: *x,
             y: *y,
         },
+        GuiAction::DoubleClick { button, x, y } => VmGuiAction::DoubleClick {
+            button: map_mouse_button(*button),
+            x: *x,
+            y: *y,
+        },
+        GuiAction::Drag {
+            button,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => VmGuiAction::Drag {
+            button: map_mouse_button(*button),
+            from_x: *from_x,
+            from_y: *from_y,
+            to_x: *to_x,
+            to_y: *to_y,
+        },
         GuiAction::TypeText { text } => VmGuiAction::TypeText {
             text: text.as_str().to_string(),
         },
         GuiAction::KeyPress { key } => VmGuiAction::KeyPress {
             key: key.as_str().to_string(),
+        },
+        GuiAction::Hotkey { keys } => VmGuiAction::Hotkey {
+            keys: keys.iter().map(|k| k.as_str().to_string()).collect(),
         },
         GuiAction::Scroll { dx, dy } => VmGuiAction::Scroll { dx: *dx, dy: *dy },
     }
@@ -300,22 +321,34 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
         url: &crate::schema::ValidatedHttpsUrl,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<(), VmError>> {
-        let target_url = url.as_str().to_string();
+        self.launch_brave_browser(Some(url), timeout)
+    }
+
+    fn launch_brave_browser(
+        &self,
+        url: Option<&crate::schema::ValidatedHttpsUrl>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), VmError>> {
+        let target_url = url.map(|u| u.as_str().to_string());
         Box::pin(async move {
-            if matches!(self.egress_state(), NetworkEgressState::Disabled) {
+            if target_url.is_some() && matches!(self.egress_state(), NetworkEgressState::Disabled) {
                 return Err(VmError::PolicyViolation {
                     message: "guest external network egress is disabled by default policy"
                         .to_string(),
                 });
             }
+            let mut args = vec![
+                "-f".to_string(),
+                "brave-browser".to_string(),
+                "--display=:0".to_string(),
+                "--no-first-run".to_string(),
+            ];
+            if let Some(url_str) = target_url {
+                args.push(url_str);
+            }
             let req = VmGuestExecRequest {
                 program: "setsid".to_string(),
-                args: vec![
-                    "-f".to_string(),
-                    "firefox".to_string(),
-                    "--display=:0".to_string(),
-                    target_url,
-                ],
+                args,
                 working_dir: None,
                 max_output_bytes: 2048,
             };
@@ -323,7 +356,7 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
             if resp.exit_code != 0 {
                 return Err(VmError::GuestChannel {
                     detail: format!(
-                        "guest browser launch failed (exit {}): {}",
+                        "Brave Browser launch failed inside guest (exit {}): {}",
                         resp.exit_code,
                         resp.stderr.trim()
                     ),
@@ -331,6 +364,18 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
             }
             Ok(())
         })
+    }
+
+    fn read_clipboard(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<String, VmError>> {
+        self.client.read_clipboard(max_bytes, timeout)
+    }
+
+    fn write_clipboard(&self, text: &str, timeout: Duration) -> BoxFuture<'_, Result<(), VmError>> {
+        self.client.write_clipboard(text, timeout)
     }
 }
 

@@ -1619,6 +1619,11 @@ mod tests {
                     approvals: Vec::new(),
                     audit_events: Vec::new(),
                     artifacts: Vec::new(),
+                    subtasks: Vec::new(),
+                    plan_revisions: Vec::new(),
+                    conversation: Vec::new(),
+                    gui_actions: Vec::new(),
+                    controls: rusted_types::TaskExecutionControls::default(),
                 })
             })
         }

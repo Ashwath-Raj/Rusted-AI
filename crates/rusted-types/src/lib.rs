@@ -3,9 +3,16 @@
 //! `rusted-types` is the lowest-level contract crate. It must not perform OS calls,
 //! model loading, network I/O, or database access.
 
+pub mod agent_hierarchy;
 pub mod inference;
+pub mod learning;
 pub mod task;
 
+pub use agent_hierarchy::{
+    AgentConversationMessage, ConversationRole, GuiActionAuditRecord, MAX_SUBTASK_ID_LEN,
+    MAX_SUBTASK_TEXT_LEN, NoProgressSignal, PlanRevisionRecord, ReasoningDecisionSummary,
+    SubtaskId, SubtaskRecord, SubtaskStatus, TaskExecutionControls,
+};
 pub use inference::{
     DEFAULT_GEMMA4_GGUF_FILENAME, DEFAULT_GEMMA4_GGUF_REPO, DEFAULT_GEMMA4_MMPROJ_FILENAME,
     DEFAULT_GEMMA4_MODEL_REPO, DEFAULT_MAX_DECODED_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION,
@@ -14,6 +21,10 @@ pub use inference::{
     InferenceToolCall, MAX_INFERENCE_TIMEOUT_SECS, MAX_TOOL_NAME_LEN, ModelLoadStatus,
     RawToolCallProposal, SamplingProfile, TokenUsage, ToolCallDelta, ToolChoiceMode,
     ToolDefinition, ToolProposal,
+};
+pub use learning::{
+    LearningMemorySnapshot, LearningOverview, MemoryNoteStatus, ReusableSkill, SkillCategory,
+    SkillVersionSnapshot, TemporaryLesson,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;

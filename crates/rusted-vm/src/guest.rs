@@ -48,6 +48,28 @@ pub enum GuiAction {
         /// Vertical pixel coordinate.
         y: i32,
     },
+    /// Double-click a mouse button at absolute screen coordinates.
+    DoubleClick {
+        /// Mouse button to double-click.
+        button: MouseButton,
+        /// Horizontal pixel coordinate.
+        x: i32,
+        /// Vertical pixel coordinate.
+        y: i32,
+    },
+    /// Press, drag, and release a mouse button between two screen coordinates.
+    Drag {
+        /// Mouse button to hold while dragging.
+        button: MouseButton,
+        /// Starting horizontal pixel coordinate.
+        from_x: i32,
+        /// Starting vertical pixel coordinate.
+        from_y: i32,
+        /// Ending horizontal pixel coordinate.
+        to_x: i32,
+        /// Ending vertical pixel coordinate.
+        to_y: i32,
+    },
     /// Type UTF-8 text into the currently focused guest window.
     TypeText {
         /// Text payload to type.
@@ -57,6 +79,11 @@ pub enum GuiAction {
     KeyPress {
         /// Key identifier.
         key: String,
+    },
+    /// Press an explicit chord/hotkey sequence (for example `["ctrl", "l"]`).
+    Hotkey {
+        /// Ordered key sequence combined with `+`.
+        keys: Vec<String>,
     },
     /// Scroll the mouse wheel at the current pointer location.
     Scroll {
@@ -171,6 +198,29 @@ pub trait GuestRuntimeClient: Send + Sync {
         &self,
         _cancel: watch::Receiver<bool>,
     ) -> VmFuture<'_, Result<DisplayObserverSubscription, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Reads the current X11 clipboard text inside the guest display (`DISPLAY=:0`).
+    fn read_clipboard(
+        &self,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<String, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Writes UTF-8 text to the X11 clipboard inside the guest display (`DISPLAY=:0`).
+    fn write_clipboard(
+        &self,
+        _text: &str,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Probes the installed `brave-browser --version` inside the isolated guest VM.
+    fn probe_brave_version(&self, _timeout: Duration) -> VmFuture<'_, Result<String, VmError>> {
         Box::pin(async { Err(VmError::NotImplemented) })
     }
 }

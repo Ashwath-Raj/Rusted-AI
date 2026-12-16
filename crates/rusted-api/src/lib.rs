@@ -19,10 +19,11 @@ pub use axum_router::{
 pub use contracts::{
     ArtifactPayload, ArtifactSummary, ControlRoomEvent, ControlRoomLogEntry, GpuTelemetry,
     GuestDirectoryListing, GuestFileEntry, GuestFileKind, GuestVmTelemetry, HealthReport,
-    HealthStatus, HostTelemetry, InferenceTelemetry, LogSeverity, MAX_OBJECTIVE_LEN,
-    MAX_REVIEWER_NOTE_LEN, MAX_TASK_LIST_LIMIT, MetricState, QuickActionKind, QuickActionResult,
-    SubmitApprovalRequest, SubmitTaskRequest, TaskDetailView, TaskListQuery, TaskSummary,
-    TelemetrySnapshot, VmDisplayStreamStatus, VmScreenshotEntry, VmScreenshotPayload,
+    HealthStatus, HostTelemetry, InferenceTelemetry, LearningNoteEditRequest, LogSeverity,
+    MAX_OBJECTIVE_LEN, MAX_REVIEWER_NOTE_LEN, MAX_TASK_LIST_LIMIT, MetricState, QuickActionKind,
+    QuickActionResult, SkillRollbackRequest, SubmitApprovalRequest, SubmitTaskRequest,
+    TaskDetailView, TaskInstructionRequest, TaskListQuery, TaskSummary, TelemetrySnapshot,
+    VmDisplayStreamStatus, VmScreenshotEntry, VmScreenshotPayload,
 };
 pub use error::{ApiError, RedactedErrorResponse};
 pub use rusted_types::ScaffoldDescriptor;
@@ -132,6 +133,11 @@ mod tests {
                     approvals: Vec::new(),
                     audit_events: Vec::new(),
                     artifacts: Vec::new(),
+                    subtasks: Vec::new(),
+                    plan_revisions: Vec::new(),
+                    conversation: Vec::new(),
+                    gui_actions: Vec::new(),
+                    controls: rusted_types::TaskExecutionControls::default(),
                 })
             })
         }
