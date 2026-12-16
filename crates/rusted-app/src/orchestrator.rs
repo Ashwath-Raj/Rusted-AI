@@ -9021,4 +9021,64 @@ mod tests {
         // Tail never starts with an orphaned Tool message without its Assistant turn.
         assert_ne!(messages[3].role, InferenceRole::Tool);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "serves live loopback Control Room for Playwright/browser visual QA"]
+    async fn control_room_server_and_dom_smoke() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("ui-qa")?;
+        let pre_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = pre_listener.local_addr()?.port();
+        drop(pre_listener);
+        let mut cfg = test_config(dir.path());
+        cfg.control_room.port = port;
+        let engine = Arc::new(MockInferenceEngine::new(
+            test_inference_config(),
+            "Opened Brave Browser and verified https://doc.rust-lang.org/cargo/commands/cargo-test.html cleanly.",
+        ));
+        let runtime = ApplicationRuntime::start_with_deps(
+            cfg,
+            engine,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+
+        let _ = runtime.service.capture_vm_screenshot().await?;
+        let created = runtime
+            .service
+            .submit_task(SubmitTaskRequest {
+                objective: "Open Brave Browser and inspect Cargo workspace test documentation"
+                    .to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Completed);
+
+        let bind_cfg = rusted_api::LoopbackBindConfig::new(format!("127.0.0.1:{port}").parse()?)?;
+        let listener = rusted_api::bind_loopback_listener(&bind_cfg).await?;
+        let addr = listener.local_addr()?;
+        let app_state = runtime.control_room_app_state();
+        let srv_handle = tokio::spawn(async move {
+            let _ = rusted_api::serve_on_listener(listener, app_state).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let url = format!("http://{addr}/");
+        println!("[UI_QA:SERVER_READY] {url}");
+
+        let hold_secs: u64 = std::env::var("RUSTED_UI_QA_HOLD_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if hold_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(hold_secs)).await;
+        }
+
+        srv_handle.abort();
+        runtime.shutdown().await?;
+        Ok(())
+    }
 }

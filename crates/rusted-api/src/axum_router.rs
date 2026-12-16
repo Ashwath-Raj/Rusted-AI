@@ -196,6 +196,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/control_room.css", get(control_room_css_handler))
         .route("/assets/control_room.js", get(control_room_js_handler))
         .route("/assets/rusted-ai-mark.svg", get(brand_mark_svg_handler))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/ui/api/health", get(ui_api_health_handler))
         .route(
             "/ui/api/tasks",
