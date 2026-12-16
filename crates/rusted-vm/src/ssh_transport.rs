@@ -807,6 +807,7 @@ pub struct QemuGuestRuntimeClient {
     transport: Arc<SshGuestTransport>,
     screenshot_scratch_dir: PathBuf,
     host_firewall: Option<Arc<dyn HostEgressFirewall>>,
+    screenshot_capture_lock: tokio::sync::Mutex<()>,
 }
 
 impl QemuGuestRuntimeClient {
@@ -838,6 +839,7 @@ impl QemuGuestRuntimeClient {
             transport,
             screenshot_scratch_dir,
             host_firewall,
+            screenshot_capture_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -886,6 +888,7 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
         timeout: Duration,
     ) -> VmFuture<'_, Result<ImageInput, VmError>> {
         Box::pin(async move {
+            let _capture_guard = self.screenshot_capture_lock.lock().await;
             tokio::fs::create_dir_all(&self.screenshot_scratch_dir)
                 .await
                 .map_err(|source| VmError::Io {

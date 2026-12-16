@@ -646,12 +646,14 @@ impl ComposedToolDispatcher {
         learning: Arc<AgentLearningManager>,
         plan_state: Arc<Mutex<HierarchicalPlanState>>,
         latest_screenshot_id: Option<String>,
+        display_dimensions: (i32, i32),
         cancel: CancellationToken,
         observation_timeout: Duration,
         max_screenshot_bytes: usize,
         browser_settle_delay: Duration,
     ) -> Self {
         let executor = GuestToolExecutor::new(Arc::clone(&backend) as Arc<dyn GuestRuntimeBackend>)
+            .with_display_dimensions(display_dimensions.0, display_dimensions.1)
             .with_observation_config(observation_timeout, max_screenshot_bytes)
             .with_browser_settle_delay(browser_settle_delay);
         Self {
@@ -1111,6 +1113,35 @@ impl ToolDispatcher for ComposedToolDispatcher {
         }
         if call.proposal().tool_name == "memory_promote_lesson" {
             return self.dispatch_memory_promote_lesson(step_id, &call);
+        }
+
+        if matches!(
+            call.proposal().tool_name.as_str(),
+            "guest_gui_click"
+                | "guest_gui_double_click"
+                | "guest_gui_move"
+                | "guest_gui_drag"
+                | "guest_gui_scroll"
+        ) && let Some(supplied_basis) = call
+            .proposal()
+            .arguments
+            .get("basis_screenshot_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(current_shot) = &self.latest_screenshot_id
+            && supplied_basis != current_shot
+        {
+            return Ok(ToolExecutionResult {
+                step_id: step_id.clone(),
+                tool_name: call.proposal().tool_name.clone(),
+                status: ToolExecutionStatus::Failed,
+                error_category: Some(ErrorCategory::Invalid),
+                summary: format!(
+                    "stale basis_screenshot_id '{supplied_basis}'; latest desktop screenshot is '{current_shot}', inspect it before acting"
+                ),
+                observed_state: None,
+            });
         }
 
         let outcome = self.rt.block_on(self.executor.execute_with_cancel(
@@ -2085,7 +2116,7 @@ impl ComposedTaskService {
                     "properties": {
                         "x": { "type": "integer" },
                         "y": { "type": "integer" },
-                        "button": { "type": "string" }
+                        "button": { "type": "string", "enum": ["left", "right", "middle"] }
                     },
                     "required": ["x", "y"]
                 }),
@@ -2197,6 +2228,15 @@ impl ComposedTaskService {
             ));
         }
         if wants_drag_or_move {
+            tools.push(ToolDefinition::new(
+                "guest_gui_move",
+                "Move cursor (x,y).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
+                    "required": ["x", "y"]
+                }),
+            ));
             tools.push(ToolDefinition::new(
                 "guest_gui_double_click",
                 "Double-click (x,y).",
@@ -2819,6 +2859,7 @@ impl ControlRoomService for ComposedTaskService {
                         learning_for_approval,
                         plan_state_for_approval,
                         latest_shot_for_approval,
+                        (1280, 800),
                         cancel,
                         obs_timeout,
                         max_shot,
@@ -4891,15 +4932,37 @@ fn compact_messages_for_2048_context(messages: &mut Vec<InferenceMessage>) {
     messages.insert(2, InferenceMessage::text(InferenceRole::User, summary));
 }
 
+fn png_dimensions(bytes: &[u8]) -> Option<(i32, i32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    let w_i = i32::try_from(w).ok()?.max(1);
+    let h_i = i32::try_from(h).ok()?.max(1);
+    Some((w_i, h_i))
+}
+
 fn summarize_tool_target(proposal: &ToolProposal) -> String {
     let args = &proposal.arguments;
     if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
         return url.chars().take(96).collect();
     }
+    if let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+        args.get("from_x").and_then(|v| v.as_i64()),
+        args.get("from_y").and_then(|v| v.as_i64()),
+        args.get("to_x").and_then(|v| v.as_i64()),
+        args.get("to_y").and_then(|v| v.as_i64()),
+    ) {
+        return format!("drag ({fx},{fy})->({tx},{ty})");
+    }
     if let (Some(x), Some(y)) = (
         args.get("x").and_then(|v| v.as_i64()),
         args.get("y").and_then(|v| v.as_i64()),
     ) {
+        if let Some(btn) = args.get("button").and_then(|v| v.as_str()) {
+            return format!("{btn}:({x}, {y})");
+        }
         return format!("({x}, {y})");
     }
     if let Some(keys) = args.get("keys").and_then(|v| v.as_str()) {
@@ -4983,6 +5046,7 @@ async fn run_task_loop_inner(
 
     let mut resumed_desktop_shot: Option<(PlanStepId, ImageInput)> = None;
     let mut latest_screenshot_id: Option<String> = None;
+    let mut latest_display_dims: (i32, i32) = (1280, 800);
 
     if initial_state == TaskState::Queued {
         // 1. Queued -> Understanding -> Planning
@@ -5043,6 +5107,9 @@ async fn run_task_loop_inner(
             .await
             {
                 latest_screenshot_id = Some(art_id.as_str().to_string());
+            }
+            if let Some(dims) = png_dimensions(&img.bytes) {
+                latest_display_dims = dims;
             }
             resumed_desktop_shot = Some((reconcile_step, img));
         }
@@ -5571,6 +5638,7 @@ async fn run_task_loop_inner(
                 let learning_spawn = Arc::clone(&ctx.learning);
                 let plan_spawn = Arc::clone(&plan_state_arc);
                 let latest_shot_spawn = latest_screenshot_id.clone();
+                let display_dims_spawn = latest_display_dims;
 
                 let (updated_record, outcome_res, shot, side_effects) =
                     match tokio::task::spawn_blocking(move || {
@@ -5581,6 +5649,7 @@ async fn run_task_loop_inner(
                             learning_spawn,
                             plan_spawn,
                             latest_shot_spawn,
+                            display_dims_spawn,
                             cancel,
                             obs_timeout,
                             max_shot,
@@ -5706,6 +5775,9 @@ async fn run_task_loop_inner(
                 let mut followup_shot_id: Option<String> = None;
                 let mut shot_hash: Option<String> = None;
                 if let Some(img) = shot {
+                    if let Some(dims) = png_dimensions(&img.bytes) {
+                        latest_display_dims = dims;
+                    }
                     shot_hash = Some(ContentHash::from_bytes(&img.bytes).as_str().to_string());
                     screenshot_observations.push((step.id.clone(), img.clone()));
                     let art_seq = ctx.artifact_seq.fetch_add(1, Ordering::Relaxed);
@@ -8772,6 +8844,54 @@ mod tests {
                 .iter()
                 .any(|m| m.markdown.contains("Verify page before finishing"))
         );
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn phase_a_stale_basis_screenshot_rejected_and_png_dimensions_parsed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Minimal PNG IHDR header for 1920x1080.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((1920, 1080)));
+        assert_eq!(png_dimensions(b"not-a-png"), None);
+
+        let dir = TempDirGuard::new("stale-basis")?;
+        let engine = Arc::new(SequentialInferenceEngine::new(vec![
+            scripted_tool_response("call-1", "guest_screenshot", "{}"),
+            scripted_tool_response(
+                "call-2",
+                "guest_gui_click",
+                r#"{"x":100,"y":100,"basis_screenshot_id":"stale-shot-0"}"#,
+            ),
+            scripted_text_response("Refreshed observation after stale basis rejection."),
+        ]));
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            engine,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service
+            .submit_task(SubmitTaskRequest {
+                objective: "Open Brave and click after fresh screenshot".to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Completed);
+        assert!(detail.audit_events.iter().any(|e| {
+            e.summary
+                .contains("stale basis_screenshot_id 'stale-shot-0'")
+        }));
         runtime.shutdown().await?;
         Ok(())
     }
