@@ -5311,13 +5311,17 @@ async fn run_task_loop_inner(
         compact_messages_for_2048_context(&mut messages);
 
         let mut sampling = ctx.config.inference.sampling.clone();
-        if empty_response_streak > 0 {
+        let enable_thinking_retry = empty_response_streak > 0;
+        let turn_timeout_secs = if enable_thinking_retry {
             sampling.temperature =
                 (sampling.temperature + 0.15 * f64::from(empty_response_streak)).min(1.0);
-        }
+            ctx.config.limits.default_tool_timeout_secs.max(120)
+        } else {
+            ctx.config.limits.default_tool_timeout_secs
+        };
         let inf_req = InferenceRequest::new(Some(task_id.clone()), messages.clone(), sampling)
-            .with_timeout_secs(ctx.config.limits.default_tool_timeout_secs)
-            .with_enable_thinking(false)
+            .with_timeout_secs(turn_timeout_secs)
+            .with_enable_thinking(enable_thinking_retry)
             .with_tools(ctx.allowed_tools.clone())
             .with_tool_choice(ToolChoiceMode::Auto);
 
@@ -9178,6 +9182,60 @@ mod tests {
         assert_eq!(detail2.summary.state, TaskState::Completed);
         runtime2.shutdown().await?;
         img_msg.images.clear();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_gui_click_empty_eos_recovers_with_enable_thinking_and_continues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("post-click-thinking-recover")?;
+        let engine = Arc::new(SequentialInferenceEngine::new(vec![
+            scripted_tool_response("call-1", "guest_screenshot", "{}"),
+            scripted_tool_response(
+                "call-2",
+                "guest_gui_click",
+                r#"{"button":"left","x":575,"y":760}"#,
+            ),
+            // Reproduce 1-token empty EOS after guest_gui_click under enable_thinking(false)
+            scripted_text_response(""),
+            // Retry with enable_thinking(true) continues with fresh screenshot & final answer
+            scripted_tool_response("call-3", "guest_screenshot", "{}"),
+            scripted_text_response("Terminal window is visibly open in the desktop screenshot."),
+        ]));
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            Arc::clone(&engine) as Arc<dyn InferenceEngine>,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service
+            .submit_task(SubmitTaskRequest {
+                objective: "Capture a screenshot, click Terminal, capture another screenshot."
+                    .to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Completed);
+        assert_eq!(detail.gui_actions.len(), 3);
+
+        let reqs = engine.requests.lock().map_err(|_| "requests lock")?.clone();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[0].enable_thinking, Some(false));
+        assert_eq!(reqs[2].enable_thinking, Some(false));
+        // Retry after 1-token empty EOS must enable thinking with extended timeout
+        assert_eq!(reqs[3].enable_thinking, Some(true));
+        assert!(reqs[3].timeout_secs >= Some(120));
+        // Subsequent normal turn returns to fast enable_thinking(false)
+        assert_eq!(reqs[4].enable_thinking, Some(false));
+        // Multimodal screenshot image retained on retry
+        assert_eq!(reqs[3].messages.last().map(|m| m.images.len()), Some(1));
+
+        runtime.shutdown().await?;
         Ok(())
     }
 }
