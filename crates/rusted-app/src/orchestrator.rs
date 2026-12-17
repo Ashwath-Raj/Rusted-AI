@@ -5310,15 +5310,16 @@ async fn run_task_loop_inner(
         drain_operator_instructions(ctx, task_id, &mut messages).await;
         compact_messages_for_2048_context(&mut messages);
 
-        let inf_req = InferenceRequest::new(
-            Some(task_id.clone()),
-            messages.clone(),
-            ctx.config.inference.sampling.clone(),
-        )
-        .with_timeout_secs(ctx.config.limits.default_tool_timeout_secs)
-        .with_enable_thinking(false)
-        .with_tools(ctx.allowed_tools.clone())
-        .with_tool_choice(ToolChoiceMode::Auto);
+        let mut sampling = ctx.config.inference.sampling.clone();
+        if empty_response_streak > 0 {
+            sampling.temperature =
+                (sampling.temperature + 0.15 * f64::from(empty_response_streak)).min(1.0);
+        }
+        let inf_req = InferenceRequest::new(Some(task_id.clone()), messages.clone(), sampling)
+            .with_timeout_secs(ctx.config.limits.default_tool_timeout_secs)
+            .with_enable_thinking(false)
+            .with_tools(ctx.allowed_tools.clone())
+            .with_tool_choice(ToolChoiceMode::Auto);
 
         let request_audit = serde_json::json!({
             "schema_version": inf_req.schema_version,
@@ -5455,18 +5456,22 @@ async fn run_task_loop_inner(
         if inf_resp.tool_proposals.is_empty() {
             if inf_resp.content.trim().is_empty() {
                 empty_response_streak = empty_response_streak.saturating_add(1);
+                let comp_tokens = inf_resp.usage.as_ref().map_or(0, |u| u.completion_tokens);
                 if empty_response_streak <= 2 && iteration < max_tool_steps {
-                    let nudge = "Your previous reply was empty. Inspect the current desktop screenshot and tool results, then either call the next needed tool or write a concise final answer citing verified observations and any https:// URLs.";
+                    let nudge = "Continue now: inspect the attached desktop screenshot and tool results, then call the next required GUI tool or write a concise verified final answer.";
                     append_conversation_turn(
                         ctx,
                         task_id,
                         ConversationRole::Adaptation,
-                        "Empty model response detected; nudging model to inspect observation or conclude cleanly.".to_string(),
+                        format!(
+                            "Empty model response detected (finish_reason={:?}, completion_tokens={comp_tokens}); retrying without stacking user turns.",
+                            inf_resp.finish_reason
+                        ),
                         None,
                         latest_screenshot_id.clone().into_iter().collect(),
                     )
                     .await;
-                    messages.push(InferenceMessage::text(InferenceRole::User, nudge));
+                    apply_empty_response_nudge(&mut messages, nudge);
                     continue;
                 }
                 let _ = transition_and_persist(
@@ -6302,7 +6307,7 @@ fn append_screenshot_observations(
             messages.push(InferenceMessage::with_images(
                 InferenceRole::User,
                 format!(
-                    "Guest screenshot observation after {step_id}; inspect the visual desktop state and choose the next tool or conclude with a concise verified answer."
+                    "Desktop screenshot after {step_id} attached. Continue executing the objective: call the next required tool or report the verified result."
                 ),
                 vec![screenshot],
             ));
@@ -6315,6 +6320,21 @@ fn append_screenshot_observations(
             ));
         }
     }
+}
+
+fn apply_empty_response_nudge(messages: &mut Vec<InferenceMessage>, nudge: &str) {
+    const MARKER: &str = "\n[Retry]: ";
+    if let Some(last) = messages.last_mut()
+        && last.role == InferenceRole::User
+    {
+        if let Some(idx) = last.content.find(MARKER) {
+            last.content.truncate(idx);
+        }
+        last.content.push_str(MARKER);
+        last.content.push_str(nudge);
+        return;
+    }
+    messages.push(InferenceMessage::text(InferenceRole::User, nudge));
 }
 
 fn is_task_cancelled(
@@ -9077,6 +9097,87 @@ mod tests {
 
         srv_handle.abort();
         runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_eos_recovery_updates_trailing_user_without_stacking_and_stops_at_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut img_msg = InferenceMessage::with_images(
+            InferenceRole::User,
+            "Desktop screenshot after step-1 attached.",
+            vec![ImageInput {
+                format: ImageFormat::Png,
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            }],
+        );
+        let mut msgs = vec![
+            InferenceMessage::text(InferenceRole::System, "sys"),
+            InferenceMessage::text(InferenceRole::User, "obj"),
+        ];
+        msgs.push(img_msg.clone());
+        apply_empty_response_nudge(&mut msgs, "First retry");
+        apply_empty_response_nudge(&mut msgs, "Second retry");
+        assert_eq!(msgs.len(), 3, "must not stack consecutive User turns");
+        assert_eq!(msgs[2].images.len(), 1, "must retain attached screenshot");
+        assert!(msgs[2].content.contains("Second retry"));
+        assert!(!msgs[2].content.contains("First retry"));
+
+        // Bounded empty EOS retries must terminate in Failed (never infinite loop).
+        let dir = TempDirGuard::new("empty-eos-bound")?;
+        let engine = Arc::new(SequentialInferenceEngine::new(vec![
+            scripted_tool_response("call-1", "guest_screenshot", "{}"),
+            scripted_text_response(""),
+            scripted_text_response(""),
+            scripted_text_response(""),
+        ]));
+        let runtime = ApplicationRuntime::start_with_deps(
+            test_config(dir.path()),
+            engine,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created = runtime
+            .service
+            .submit_task(SubmitTaskRequest {
+                objective: "Capture desktop screenshot".to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail = wait_for_terminal(&runtime, &created.task_id).await?;
+        assert_eq!(detail.summary.state, TaskState::Failed);
+        runtime.shutdown().await?;
+
+        // Recovery after a single 1-token empty EOS succeeds when next turn produces a tool call/answer.
+        let dir2 = TempDirGuard::new("empty-eos-recover")?;
+        let engine2 = Arc::new(SequentialInferenceEngine::new(vec![
+            scripted_tool_response("call-1", "guest_screenshot", "{}"),
+            scripted_text_response(""),
+            scripted_text_response("Verified desktop is active."),
+        ]));
+        let runtime2 = ApplicationRuntime::start_with_deps(
+            test_config(dir2.path()),
+            engine2,
+            Arc::new(FakeGuestClient::new()),
+            StorageBundle::in_memory(),
+            true,
+        )
+        .await?;
+        let created2 = runtime2
+            .service
+            .submit_task(SubmitTaskRequest {
+                objective: "Capture desktop screenshot".to_string(),
+                workspace_grant_id: None,
+                workspace_mode: None,
+            })
+            .await?;
+        let detail2 = wait_for_terminal(&runtime2, &created2.task_id).await?;
+        assert_eq!(detail2.summary.state, TaskState::Completed);
+        runtime2.shutdown().await?;
+        img_msg.images.clear();
         Ok(())
     }
 }

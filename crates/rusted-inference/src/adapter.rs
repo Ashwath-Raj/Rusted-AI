@@ -517,6 +517,9 @@ impl InferenceEngine for MistralRsEngine {
                     exec_ms = exec_ms,
                     latency_ms = latency_ms,
                     finish_reason = ?finish_reason,
+                    prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens),
+                    completion_tokens = usage.as_ref().map(|u| u.completion_tokens),
+                    content_bytes = content.len(),
                     tool_call_count = tool_proposals.len(),
                     "inference request completed"
                 );
