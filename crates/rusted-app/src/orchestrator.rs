@@ -51,7 +51,9 @@ use rusted_workspace::{
     WorkspaceBroker, WorkspaceGrant,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -241,7 +243,6 @@ pub struct VmGuestRuntimeBackend {
     guest_client: Arc<dyn GuestRuntimeClient>,
     workspace_broker: Arc<WorkspaceBroker>,
     task_grant: Option<WorkspaceGrant>,
-    staging_temp_dir: PathBuf,
     staged_workspace: Mutex<Option<StagedWorkspace>>,
 }
 
@@ -252,13 +253,11 @@ impl VmGuestRuntimeBackend {
         guest_client: Arc<dyn GuestRuntimeClient>,
         workspace_broker: Arc<WorkspaceBroker>,
         task_grant: Option<WorkspaceGrant>,
-        staging_temp_dir: PathBuf,
     ) -> Self {
         Self {
             guest_client,
             workspace_broker,
             task_grant,
-            staging_temp_dir,
             staged_workspace: Mutex::new(None),
         }
     }
@@ -346,27 +345,8 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
         max_bytes: usize,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<Vec<u8>, VmError>> {
-        let vm_req = VmGuestExecRequest {
-            program: "cat".to_string(),
-            args: vec![path.as_str().to_string()],
-            working_dir: None,
-            max_output_bytes: max_bytes,
-        };
-        Box::pin(async move {
-            let resp = self
-                .guest_client
-                .exec_guest_command(&vm_req, timeout)
-                .await?;
-            if resp.exit_code != 0 {
-                return Err(VmError::QmpProtocol {
-                    detail: format!(
-                        "guest_fs_read failed with exit code {}: {}",
-                        resp.exit_code, resp.stderr
-                    ),
-                });
-            }
-            Ok(resp.stdout.into_bytes())
-        })
+        self.guest_client
+            .read_file(path.as_str().to_owned(), max_bytes, timeout)
     }
 
     fn write_guest_file(
@@ -376,26 +356,18 @@ impl GuestRuntimeBackend for VmGuestRuntimeBackend {
         create_parents: bool,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<GuestWriteReceipt, VmError>> {
-        let rel = path.as_str().to_string();
-        let bytes = contents.to_vec();
-        let temp_root = self.staging_temp_dir.clone();
+        let bytes_written = contents.len();
+        let write = self.guest_client.write_file(
+            path.as_str().to_owned(),
+            contents.to_vec(),
+            create_parents,
+            timeout,
+        );
         Box::pin(async move {
-            let file_dir = temp_root.join("guest-write");
-            std::fs::create_dir_all(&file_dir).map_err(|err| VmError::QmpProtocol {
-                detail: format!("failed creating temp write dir: {err}"),
-            })?;
-            let temp_file = file_dir.join("payload.bin");
-            let created_parents = create_parents;
-            std::fs::write(&temp_file, &bytes).map_err(|err| VmError::QmpProtocol {
-                detail: format!("failed writing temp payload: {err}"),
-            })?;
-            self.guest_client
-                .transfer_to_guest(&file_dir, &rel, timeout)
-                .await?;
-            let _ = std::fs::remove_file(&temp_file);
+            write.await?;
             Ok(GuestWriteReceipt {
-                bytes_written: bytes.len(),
-                created_parents,
+                bytes_written,
+                created_parents: create_parents,
             })
         })
     }
@@ -1392,6 +1364,28 @@ impl GuestRuntimeClient for SerializedScreenshotGuestClient {
         timeout: Duration,
     ) -> VmFuture<'_, Result<rusted_vm::GuestExecResponse, VmError>> {
         self.inner.exec_guest_command(req, timeout)
+    }
+
+    /// Reads one bounded file through the confined guest agent.
+    fn read_file(
+        &self,
+        path: String,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<Vec<u8>, VmError>> {
+        self.inner.read_file(path, max_bytes, timeout)
+    }
+
+    /// Writes one file and requires an acknowledgement for every byte.
+    fn write_file(
+        &self,
+        path: String,
+        contents: Vec<u8>,
+        create_parents: bool,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        self.inner
+            .write_file(path, contents, create_parents, timeout)
     }
 
     fn transfer_to_guest(
@@ -2532,7 +2526,6 @@ impl ControlRoomService for ComposedTaskService {
                 serialized_guest,
                 Arc::clone(&self.workspace_broker),
                 grant,
-                self.config.workspace.staging_dir.join(task_id.as_str()),
             ));
             let cancel = CancellationToken::new();
             let (inference_cancel_tx, inference_cancel_rx) = watch::channel(false);
@@ -3731,7 +3724,6 @@ impl ControlRoomService for ComposedTaskService {
                     serialized_guest,
                     Arc::clone(&self.workspace_broker),
                     grant,
-                    self.config.workspace.staging_dir.join(task_id.as_str()),
                 ));
                 let record = TaskRecord::resume_from_state(
                     task_id.clone(),
@@ -7248,29 +7240,48 @@ mod tests {
             })
         }
 
-        fn transfer_to_guest(
+        /// Reads one bounded file through the confined guest agent.
+        fn read_file(
             &self,
-            staging_dir: &Path,
-            guest_dest: &str,
+            path: String,
+            max_bytes: usize,
             _timeout: Duration,
-        ) -> VmFuture<'_, Result<(), VmError>> {
-            let path = staging_dir.join("payload.bin");
-            let dest = guest_dest.to_string();
+        ) -> VmFuture<'_, Result<Vec<u8>, VmError>> {
             Box::pin(async move {
-                if !path.is_file() {
-                    return Ok(());
-                }
-                let bytes = std::fs::read(path).map_err(|err| VmError::QmpProtocol {
-                    detail: format!("fake transfer_to_guest read failed: {err}"),
-                })?;
                 self.guest_files
                     .lock()
-                    .map_err(|_| VmError::QmpProtocol {
-                        detail: "fake guest file lock poisoned".to_string(),
-                    })?
-                    .insert(dest, bytes);
+                    .ok()
+                    .and_then(|files| files.get(&path).filter(|b| b.len() <= max_bytes).cloned())
+                    .ok_or_else(|| VmError::GuestChannel {
+                        detail: "file missing or too large".into(),
+                    })
+            })
+        }
+
+        /// Writes one file and requires an acknowledgement for every byte.
+        fn write_file(
+            &self,
+            path: String,
+            contents: Vec<u8>,
+            _create_parents: bool,
+            _timeout: Duration,
+        ) -> VmFuture<'_, Result<(), VmError>> {
+            Box::pin(async move {
+                self.guest_files
+                    .lock()
+                    .map_err(|_| VmError::NotImplemented)?
+                    .insert(path, contents);
                 Ok(())
             })
+        }
+
+        fn transfer_to_guest(
+            &self,
+            _staging_dir: &Path,
+            _guest_dest: &str,
+            _timeout: Duration,
+        ) -> VmFuture<'_, Result<(), VmError>> {
+            Box::pin(async { Ok(()) })
         }
 
         fn transfer_from_guest(

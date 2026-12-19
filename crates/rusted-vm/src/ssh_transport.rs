@@ -1059,6 +1059,65 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
         })
     }
 
+    /// Reads one bounded file through the confined guest agent.
+    fn read_file(
+        &self,
+        path: String,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<Vec<u8>, VmError>> {
+        Box::pin(async move {
+            match self
+                .transport
+                .send_envelope(
+                    GuestManagementOp::ReadFile {
+                        guest_path: path,
+                        max_bytes,
+                    },
+                    timeout,
+                )
+                .await?
+            {
+                GuestChannelResult::FileBytes { bytes } if bytes.len() <= max_bytes => Ok(bytes),
+                _ => Err(VmError::GuestChannel {
+                    detail: "invalid or oversized ReadFile response".into(),
+                }),
+            }
+        })
+    }
+
+    /// Writes one file and requires an acknowledgement for every byte.
+    fn write_file(
+        &self,
+        path: String,
+        contents: Vec<u8>,
+        create_parents: bool,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        Box::pin(async move {
+            let expected = contents.len();
+            match self
+                .transport
+                .send_envelope(
+                    GuestManagementOp::WriteFile {
+                        guest_path: path,
+                        contents,
+                        create_parents,
+                    },
+                    timeout,
+                )
+                .await?
+            {
+                GuestChannelResult::WriteAck { bytes_written } if bytes_written == expected => {
+                    Ok(())
+                }
+                _ => Err(VmError::GuestChannel {
+                    detail: "missing or incomplete WriteFile acknowledgement".into(),
+                }),
+            }
+        })
+    }
+
     fn transfer_to_guest(
         &self,
         staging_dir: &Path,

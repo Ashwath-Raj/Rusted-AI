@@ -159,6 +159,27 @@ pub trait GuestRuntimeClient: Send + Sync {
         timeout: Duration,
     ) -> VmFuture<'_, Result<GuestExecResponse, VmError>>;
 
+    /// Reads one bounded file through the confined guest agent.
+    fn read_file(
+        &self,
+        _path: String,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<Vec<u8>, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Writes one file and requires an acknowledgement for every byte.
+    fn write_file(
+        &self,
+        _path: String,
+        _contents: Vec<u8>,
+        _create_parents: bool,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
     /// Transfers staged task files from a host staging directory into the guest workspace.
     fn transfer_to_guest(
         &self,

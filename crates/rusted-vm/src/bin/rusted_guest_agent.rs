@@ -407,7 +407,7 @@ fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelRe
             let file =
                 std::fs::File::open(&path).map_err(|err| format!("failed opening file: {err}"))?;
             let mut buf = Vec::new();
-            file.take((max_bytes + 1) as u64)
+            file.take(max_bytes.saturating_add(1) as u64)
                 .read_to_end(&mut buf)
                 .map_err(|err| format!("failed reading file: {err}"))?;
             if buf.len() > max_bytes {
@@ -647,6 +647,49 @@ fn main() {
 mod tests {
     use super::*;
     use rusted_vm::GuestExecRequest;
+
+    #[test]
+    fn single_file_roundtrip_preserves_bytes_and_rejects_prefix_reads() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("rusted-file-{}", std::process::id()));
+        std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let path = "nested/proof.txt";
+        let contents = b"proof\0\n".to_vec();
+        let write = |create_parents| {
+            handle_operation(
+                &root,
+                GuestManagementOp::WriteFile {
+                    guest_path: path.into(),
+                    contents: contents.clone(),
+                    create_parents,
+                },
+            )
+        };
+        assert!(write(false).is_err());
+        assert_eq!(
+            write(true)?,
+            GuestChannelResult::WriteAck {
+                bytes_written: contents.len()
+            }
+        );
+        assert!(root.join(path).is_file());
+        let read = |max_bytes| {
+            handle_operation(
+                &root,
+                GuestManagementOp::ReadFile {
+                    guest_path: path.into(),
+                    max_bytes,
+                },
+            )
+        };
+        assert!(read(contents.len() - 1).is_err());
+        assert_eq!(
+            read(contents.len())?,
+            GuestChannelResult::FileBytes {
+                bytes: contents.clone()
+            }
+        );
+        std::fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn detached_setsid_exec_does_not_block_on_inherited_stdio() -> Result<(), String> {

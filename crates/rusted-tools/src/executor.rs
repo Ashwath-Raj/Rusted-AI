@@ -431,8 +431,16 @@ impl GuestToolExecutor {
                         None,
                     );
                 }
-                let preview = String::from_utf8_lossy(&bytes);
-                let summary = format!("read {} bytes from '{}'", bytes.len(), path);
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return failed_outcome(
+                        step_id,
+                        tool_name,
+                        ErrorCategory::Invalid,
+                        "guest file is not valid UTF-8 text".into(),
+                        None,
+                    );
+                };
+                let summary = format!("read {} bytes from '{}'", text.len(), path);
                 ToolExecutionOutcome {
                     result: ToolExecutionResult {
                         step_id: step_id.clone(),
@@ -440,7 +448,7 @@ impl GuestToolExecutor {
                         status: ToolExecutionStatus::Succeeded,
                         error_category: None,
                         summary,
-                        observed_state: Some(preview.into_owned()),
+                        observed_state: Some(text),
                     },
                     screenshot: None,
                 }

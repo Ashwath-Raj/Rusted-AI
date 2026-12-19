@@ -411,6 +411,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_utf8_cannot_verify_as_replacement_character()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = Arc::new(MockBackend::new());
+        *backend.read_bytes.lock().map_err(|_| "poisoned")? = vec![0xff];
+        let executor = GuestToolExecutor::new(backend);
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+        let prop = make_proposal("guest_fs_read", vec![("path", json!("proof"))]);
+        let result = executor
+            .execute(&PlanStepId::new("read")?, authorize_direct(&ctx, &prop)?)
+            .await;
+        assert_eq!(result.status, ToolExecutionStatus::Failed);
+        assert!(result.observed_state.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oversized_output_rejects_fs_read_and_truncates_shell()
     -> Result<(), Box<dyn std::error::Error>> {
         let backend = Arc::new(MockBackend::new());
