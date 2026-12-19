@@ -14,3 +14,9 @@ Baseline 30ac9f9. Severity describes the baseline. P0 blocks the live loop, P1 a
 | Storage | SQLx migrations 0001–0003, task recovery, invocation and audit records | P1 write/read correlation needs explicit evidence | Persist paired step and call identifiers | Inspect task detail and reopened SQLite |
 | UI | UI and Axum both use control_room_event | P2 generated links labeled verified without proof | Label as model output | UI and router tests |
 | Diagnostics | Separate benchmark and smoke targets | P3 results depend on backend and host load | Record conditions per run | No extrapolation from prior runs |
+
+## Resolution and residual risk
+
+The [execution record](docs/ACCEPTANCE_2026-12-19.md) maps changes to checks. The app now uses the typed file protocol, checks byte equality for text, rejects ambiguous transcripts and records both call IDs. A strict quoted file objective provides an independent expected path and content. General tasks still lack a universal acceptance oracle. Other risks include crash reconciliation between dispatch and persistence, concurrent access to shared guest state, and the optional prototype network profile. Keep persistent egress disabled.
+
+The initial inventory also missed that memory_search had a schema and dispatcher but no policy classification. The bounded read-only policy and live continuation were added at 7a18d04. The desktop smoke confirmed WebKit navigation and window management. Full visual review and live operator approval remain open.

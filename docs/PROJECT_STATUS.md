@@ -1,9 +1,17 @@
 # RUSTED AI — Project Status
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-19
 **Status source:** Repository inspection and local build/test verification
 
-## Overall status
+## Current evidence · 2026-12-19
+
+M1–M6 remain **In Progress** overall. [Acceptance evidence and execution log](ACCEPTANCE_2026-12-19.md) cover code through `7a18d04`. The [audit](../PROJECT_AUDIT.md) describes the baseline defects. Earlier entries below are historical.
+
+- **Verified** on this host for the stated checks only. The CPU release built, formatting, workspace checking and strict Clippy passed, and 206 default tests passed with 12 ignored. All five opt-in Gemma smokes passed separately on CPU and in a CUDA build with mixed GPU and CPU placement. The SDK used the GGUF tokenizer after a vocabulary mismatch.
+- **Verified** independently. The native desktop smoke passed. Real Gemma proposed a guest write that the reviewer rejected. A separate memory lookup completed with linked native calls and a second model turn. Both records survived restart. The existing pinned SSH guest agent wrote and returned 34 matching bytes during a separate protocol check.
+- **Blocked** for full file acceptance. The installed firewall helper cannot run under this session's NoNewPrivs restriction. The latest app aborts before launching QEMU in that case. The operator chose independent checks only. No approved model-generated guest task reached completion.
+
+## Historical overview · 2026-12-11
 
 - **Current phase:** M1 (`In Progress`, CPU text generation passed; vision/tool-call/CUDA validation pending) + M2–M6 (`Implemented` & workspace-tested locally on `main` on top of `4a50157`; live QEMU/KVM guest VM validation pending provisioned Ubuntu guest image)
 - **Project health:** M0 workspace foundation verified (`d5d300e`); `Cargo.lock` synchronized (`sqlx 0.8.6`, `axum 0.8.9`, `leptos 0.7.8`, `tower 0.5.3`, `mistralrs 0.9.5`); full workspace formatting, `cargo check --workspace --all-targets --locked -j1`, `cargo clippy --workspace --all-targets --locked -j1 -- -D warnings`, and `cargo test --workspace --locked -j1` **PASSED** across all 11 crates; M1 live CPU Gemma 4 E2B-it text-generation smoke passed (`"OK"`, `31.42s`)

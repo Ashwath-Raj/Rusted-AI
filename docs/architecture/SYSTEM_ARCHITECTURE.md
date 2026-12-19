@@ -129,3 +129,9 @@ Configuration is loaded once at startup, validated, and exposed as immutable run
 ## 9. External dependencies
 
 QEMU/KVM, Ubuntu, the Gemma model files, and the mistral.rs upstream crate are external components. They are not claimed to be rewritten in Rust. First-party application code and integration logic remain Rust.
+
+## Runtime enforcement details
+
+Before launching QEMU, the application requires the host egress helper to establish default denial. The supervisor uses its private QMP socket for display and lifecycle actions. The SSH agent handles single-file reads and writes separately from broker workspace synchronization. The [agent lifecycle](AGENT_LIFECYCLE.md#guest-file-evidence) defines how file observations become proof.
+
+The local memory_search tool uses the observation capability shared by the existing Brave learning tools. It accepts one nonempty query of up to 512 bytes, returns at most four relevant skills and applies the configured tool timeout. An explicit lookup reports repository failure separately from a successful empty result. Optional context retrieval can omit unavailable memory.
