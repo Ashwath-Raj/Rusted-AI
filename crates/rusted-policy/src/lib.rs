@@ -318,6 +318,23 @@ impl PolicyEngine {
                     requires_approval: has_url,
                 })
             }
+            "memory_search" => {
+                let query = require_non_empty_string(proposal, "query")?;
+                if proposal.arguments.len() != 1 || query.len() > 512 {
+                    return Err(PolicyError::InvalidArguments {
+                        tool_name: proposal.tool_name.clone(),
+                        reason: "expected only a query of at most 512 bytes".into(),
+                    });
+                }
+                capabilities.insert(Capability::GuestGuiObserve);
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::Low,
+                    idempotent: true,
+                    requires_approval: false,
+                })
+            }
             "plan_manage" | "memory_record_lesson" => {
                 capabilities.insert(Capability::GuestGuiObserve);
                 Ok(ClassifiedAction {
@@ -739,6 +756,26 @@ mod tests {
             tool_name: tool_name.to_string(),
             arguments,
         }
+    }
+
+    #[test]
+    fn memory_search_is_bounded_and_observation_only() -> Result<(), PolicyError> {
+        let class =
+            PolicyEngine::classify(&proposal("memory_search", vec![("query", json!("tabs"))]))?;
+        assert!(class.idempotent);
+        assert_eq!(
+            class.capabilities,
+            BTreeSet::from([Capability::GuestGuiObserve])
+        );
+        for args in [
+            vec![],
+            vec![("query", json!(" "))],
+            vec![("query", json!("q".repeat(513)))],
+            vec![("query", json!("tabs")), ("extra", json!(true))],
+        ] {
+            assert!(PolicyEngine::classify(&proposal("memory_search", args)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

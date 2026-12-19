@@ -597,6 +597,7 @@ struct ComposedToolDispatcher {
     task_id: TaskId,
     rt: tokio::runtime::Handle,
     executor: GuestToolExecutor,
+    lookup_timeout: Duration,
     backend: Arc<VmGuestRuntimeBackend>,
     learning: Arc<AgentLearningManager>,
     plan_state: Arc<Mutex<HierarchicalPlanState>>,
@@ -632,6 +633,7 @@ impl ComposedToolDispatcher {
             task_id,
             rt,
             executor,
+            lookup_timeout: observation_timeout,
             backend,
             learning,
             plan_state,
@@ -921,9 +923,39 @@ impl ComposedToolDispatcher {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let matches = self
-            .rt
-            .block_on(self.learning.retrieve_relevant_skills(query, 4));
+        let lookup = self.rt.block_on(async {
+            tokio::time::timeout(
+                self.lookup_timeout,
+                self.learning.try_retrieve_relevant_skills(query, 4),
+            )
+            .await
+        });
+        let matches = match lookup {
+            Ok(Ok(matches)) => matches,
+            failed => {
+                let (status, category, summary) = if failed.is_err() {
+                    (
+                        ToolExecutionStatus::TimedOut,
+                        ErrorCategory::Timeout,
+                        "memory lookup timed out",
+                    )
+                } else {
+                    (
+                        ToolExecutionStatus::Failed,
+                        ErrorCategory::Permanent,
+                        "memory lookup failed",
+                    )
+                };
+                return Ok(ToolExecutionResult {
+                    step_id: step_id.clone(),
+                    tool_name: "memory_search".into(),
+                    status,
+                    error_category: Some(category),
+                    summary: summary.into(),
+                    observed_state: None,
+                });
+            }
+        };
         let summary = if matches.is_empty() {
             "No matching reusable Brave skills found.".to_string()
         } else {
@@ -2213,10 +2245,11 @@ impl ComposedTaskService {
         if wants_memory || lower.contains("brave") || lower.contains("browser") {
             tools.push(ToolDefinition::new(
                 "memory_search",
-                "Retrieve relevant Brave skills.",
+                "Retrieve relevant Brave skills by query (max 512 bytes).",
                 serde_json::json!({
                     "type": "object",
-                    "properties": { "query": { "type": "string" } },
+                    "additionalProperties": false,
+                    "properties": { "query": { "type": "string", "minLength":1, "maxLength":512 } },
                     "required": ["query"]
                 }),
             ));

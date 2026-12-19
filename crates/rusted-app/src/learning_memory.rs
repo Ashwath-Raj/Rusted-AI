@@ -633,11 +633,19 @@ impl AgentLearningManager {
         query: &str,
         max_skills: usize,
     ) -> Vec<(ReusableSkill, f32)> {
-        let Ok(skills) = self.repo.list_skills().await else {
-            return Vec::new();
-        };
-        if skills.is_empty() {
-            return Vec::new();
+        self.try_retrieve_relevant_skills(query, max_skills)
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn try_retrieve_relevant_skills(
+        &self,
+        query: &str,
+        max_skills: usize,
+    ) -> Result<Vec<(ReusableSkill, f32)>, rusted_storage::StorageError> {
+        let skills = self.repo.list_skills().await?;
+        if skills.is_empty() || max_skills == 0 {
+            return Ok(Vec::new());
         }
         let detected_ver = self.detected_browser_version.read().await.clone();
         let lower_q = query.to_ascii_lowercase();
@@ -654,7 +662,12 @@ impl AgentLearningManager {
 
         let mut scored: Vec<(ReusableSkill, f32)> = skills
             .into_iter()
-            .map(|skill| {
+            .filter_map(|skill| {
+                if validate_learning_text("title", &skill.title).is_err()
+                    || validate_learning_text("lesson", &skill.lesson).is_err()
+                {
+                    return None;
+                }
                 let haystack = format!(
                     "{} {} {} {}",
                     skill.title,
@@ -711,7 +724,8 @@ impl AgentLearningManager {
                 let score = (overlap + cat_boost) * skill.confidence.max(0.1)
                     + skill.confidence * 0.5
                     + version_adj;
-                (skill, score)
+                (query.trim().is_empty() || overlap > 0.0 || cat_boost > 0.0)
+                    .then_some((skill, score))
             })
             .collect();
 
@@ -723,8 +737,8 @@ impl AgentLearningManager {
                         .cmp(&a.0.last_verified_epoch_secs)
                 })
         });
-        scored.truncate(max_skills.max(1));
-        scored
+        scored.truncate(max_skills);
+        Ok(scored)
     }
 
     /// Retrieves relevant skills for `objective` within `MAX_PROMPT_CONTEXT_CHARS` and returns
@@ -977,6 +991,12 @@ mod tests {
         assert_eq!(rolled.version, 3);
         assert_eq!(rolled.lesson, "Press Ctrl+L before typing URLs");
 
+        assert!(
+            mgr.retrieve_relevant_skills("sourdough fermentation", 4)
+                .await
+                .is_empty()
+        );
+        assert!(mgr.retrieve_relevant_skills("address", 0).await.is_empty());
         // Relevance retrieval & post-use feedback.
         let (relevant_ctx, loaded_ids) = mgr
             .load_relevant_prompt_context("Open Brave and focus the address bar")
