@@ -515,6 +515,9 @@ impl InferenceEngine for MistralRsEngine {
                 debug!(
                     prep_ms = prep_ms,
                     exec_ms = exec_ms,
+                    prefill_secs = response.usage.total_prompt_time_sec,
+                    decode_secs = response.usage.total_completion_time_sec,
+                    decode_tokens_per_sec = response.usage.avg_compl_tok_per_sec,
                     latency_ms = latency_ms,
                     finish_reason = ?finish_reason,
                     prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens),

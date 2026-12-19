@@ -192,7 +192,21 @@ impl TaskRepository for InMemoryTaskStore {
                 .unwrap_or(&[]);
             validate_events_batch(task_id, existing_events, events)?;
 
-            // All validations succeeded; commit state, plan, and audit events atomically.
+            // Resolve outstanding reviews in the same critical section as the terminal state.
+            if new_state.is_terminal() {
+                for approval in guard
+                    .approvals
+                    .values_mut()
+                    .filter(|a| &a.request.task_id == task_id && a.decision.is_none())
+                {
+                    approval.decision = Some(if new_state == TaskState::TimedOut {
+                        rusted_types::ApprovalDecision::TimedOut
+                    } else {
+                        rusted_types::ApprovalDecision::Cancelled
+                    });
+                    approval.resolved_at_epoch_secs = Some(approval.created_at_epoch_secs);
+                }
+            }
             if let Some(task_mut) = guard.tasks.get_mut(key) {
                 task_mut.state = new_state;
                 if new_state.is_terminal() {

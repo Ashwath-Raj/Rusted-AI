@@ -115,6 +115,8 @@ pub struct VmConfig {
     pub snapshot_mode: bool,
     /// Outbound guest network access is disabled by default (FR-015).
     pub network_egress_enabled: bool,
+    /// Require per-call operator approval for guest filesystem writes.
+    pub require_guest_write_approval: bool,
     /// Guest RAM allocation in MiB.
     pub memory_mb: u32,
     /// Guest virtual CPU count.
@@ -136,6 +138,7 @@ impl Default for VmConfig {
             qmp_socket_path: PathBuf::from("state/qmp.sock"),
             snapshot_mode: true,
             network_egress_enabled: false,
+            require_guest_write_approval: false,
             memory_mb: 8192,
             vcpus: 4,
             // The desktop guest may take slightly over two minutes to reach its SSH

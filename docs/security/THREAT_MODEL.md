@@ -113,3 +113,9 @@ Before a release, test at least:
 - Tool timeout and task cancellation.
 - Non-idempotent action timeout does not trigger duplicate execution.
 - Guest-generated unsafe file types are rejected at copy-back.
+
+## Guest file review
+
+Set `require_guest_write_approval = true` under `[vm]` to require operator review of each guest_fs_write. The default preserves the standard isolated guest write grant. This setting covers the file tool only. It does not turn other guest capabilities into read-only capabilities. Approval binds the task, step, arguments, capabilities and risk. The running service claims the approval before dispatch so simultaneous submissions cannot both execute. This in-process guard does not guarantee exactly-once execution across a crash. Reconcile an interrupted write before resuming.
+
+Keep `network_egress_enabled = false` for the isolated profile. The existing prototype persistent egress setting is outside the approved baseline.

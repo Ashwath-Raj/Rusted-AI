@@ -133,6 +133,9 @@ pub struct PolicyContext {
     pub network_egress_enabled: bool,
     /// Host workspace copy-back toggle (disabled by default).
     pub workspace_copy_back_granted: bool,
+    /// Optionally require human review for isolated guest file writes.
+    #[serde(default)]
+    pub require_guest_write_approval: bool,
     /// Whether high-risk actions require explicit human approval.
     pub require_approval_for_high_risk: bool,
     /// When `true` and `network_egress_enabled` is `false`, proposals requiring
@@ -162,6 +165,7 @@ impl Default for PolicyContext {
             granted_capabilities,
             network_egress_enabled: false,
             workspace_copy_back_granted: false,
+            require_guest_write_approval: false,
             require_approval_for_high_risk: true,
             allow_network_egress_via_approval: false,
             persistent_network_egress: false,
@@ -517,6 +521,8 @@ impl PolicyEngine {
 
         let needs_approval = !is_persistent_egress_exempt
             && (classification.requires_approval
+                || (context.require_guest_write_approval
+                    && classification.tool_name == "guest_fs_write")
                 || classification.risk_tier == RiskTier::Critical
                 || (context.require_approval_for_high_risk
                     && classification.risk_tier >= RiskTier::High));

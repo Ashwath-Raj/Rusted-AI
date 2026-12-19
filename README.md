@@ -79,7 +79,7 @@ flowchart TB
 
 ### Intelligence Layer — One Gemma Model
 
-**Planned model:** Gemma 4 12B QAT Uncensored.
+[ADR-0002](docs/decisions/ADR-0002-SINGLE-GEMMA4-MODEL.md) selects Gemma 4 E2B-it Q4_K_M with the matching BF16 projector.
 
 The same multimodal model is intended to handle:
 
@@ -253,15 +253,15 @@ Safety comes from the runtime's enforcement, isolation, and operational design �
 | Error handling | thiserror / anyhow |
 | Logging and tracing | tracing |
 | Persistence | SQLite with SQLx |
-| Local model | Gemma 4 12B QAT Uncensored |
-| Inference integration | Rust-native runtime; compatibility validation pending |
+| Local model | Gemma 4 E2B-it Q4_K_M |
+| Inference integration | Embedded mistral.rs |
 | Virtualization | QEMU |
 | Guest OS | Ubuntu Linux |
 | VM management | QMP |
 | Guest communication | SSH / controlled guest channels |
 | GUI input | Rust-controlled keyboard and mouse events |
 | Browser control | Rust-based browser integration |
-| User interface | Rust-based UI; framework to be selected |
+| User interface | Leptos and Axum with Tao/Wry desktop shell |
 
 **Language constraint:** First-party application code — orchestration, policy engine, tool runtime, backend, persistence integration, and UI — is to be written in Rust.
 
@@ -273,34 +273,15 @@ QEMU, Ubuntu, model weights, and other external infrastructure are dependencies,
 
 ## 🧭 Development Status
 
-RUSTED AI is an actively designed engineering project.
+See [current evidence](docs/PROJECT_STATUS.md), the [implementation audit](PROJECT_AUDIT.md) and the [milestone plan](docs/ROADMAP.md). For a disposable guest and already provisioned local model, follow the [acceptance procedure](docs/engineering/TESTING_STRATEGY.md#guest-file-acceptance).
 
-The architecture below describes the intended direction, not a declaration that every subsystem is already implemented.
+```bash
+cargo build --release --workspace --locked -j1
+target/release/rusted-app --config "$RUSTED_AI_CONFIG" --check-config
+target/release/rusted-app --config "$RUSTED_AI_CONFIG"
+```
 
-| Area | Direction | Status |
-|---|---|---|
-| Product architecture | Single-model, Rust-native design | Defined |
-| Rust orchestration | Task lifecycle and coordination | Planned |
-| Inference backend | Gemma 4 through a Rust runtime | Compatibility validation required |
-| Vision pipeline | Screenshot input to the same model | Planned |
-| Deterministic decision engine | Policy, validation, and state control | Planned |
-| Tool runtime | Shell, filesystem, GUI, browser | Planned |
-| VM execution | QEMU-managed Ubuntu guest | Planned |
-| Control Room | Rust-based supervision UI | Planned |
-| Observability | Logs, observations, verification | Planned |
-
-### Suggested Implementation Sequence
-
-- [ ] Establish the Rust workspace and module boundaries.
-- [ ] Validate Gemma 4 text and vision inference using the selected Rust runtime.
-- [ ] Build the typed agent protocol and deterministic state machine.
-- [ ] Implement the policy and permission engine.
-- [ ] Integrate QEMU lifecycle management and guest communication.
-- [ ] Add screenshot capture and visual feedback.
-- [ ] Implement keyboard, mouse, shell, and filesystem tools.
-- [ ] Add execution verification, recovery, and audit logs.
-- [ ] Build the Control Room.
-- [ ] Validate isolation, failure handling, and end-to-end workflows.
+Set `RUSTED_AI_CONFIG` to your private runtime TOML file. Add `--headless` to serve the same Control Room without the desktop window. Check the model and guest separately. Model loading can be deferred until the first task.
 
 ---
 

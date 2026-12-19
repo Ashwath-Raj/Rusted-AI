@@ -620,6 +620,17 @@ impl TaskRepository for SqliteTaskStore {
             .await
             .map_err(map_sqlx_error)?;
 
+            if new_state.is_terminal() {
+                let decision = if new_state == TaskState::TimedOut {
+                    "timed_out"
+                } else {
+                    "cancelled"
+                };
+                sqlx::query("UPDATE approvals SET decision = ?, resolved_at_epoch_secs = MAX(created_at_epoch_secs, ?) WHERE task_id = ? AND decision IS NULL")
+                    .bind(decision).bind(updated_i64).bind(task_id.as_str())
+                    .execute(&mut *tx).await.map_err(map_sqlx_error)?;
+            }
+
             if let Some(p) = plan {
                 insert_plan_tx(&mut tx, p, updated_secs).await?;
             }
@@ -1785,6 +1796,43 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == TaskAuditEventKind::InferenceResponse)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_transition_closes_outstanding_approvals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (state, decision) in [
+            (TaskState::Cancelled, ApprovalDecision::Cancelled),
+            (TaskState::TimedOut, ApprovalDecision::TimedOut),
+        ] {
+            let store = connect_memory_store().await?;
+            let task = sample_task(
+                "terminal-approval",
+                TaskState::AwaitingApproval,
+                1_700_000_050,
+            )?;
+            store.create_task(&task).await?;
+            let req = ApprovalRequest {
+                approval_id: "pending".into(),
+                task_id: task.task_id.clone(),
+                step_id: PlanStepId::new("step_1")?,
+                tool_name: "guest_fs_write".into(),
+                arguments: BTreeMap::new(),
+                risk_tier: RiskTier::Medium,
+                capabilities: BTreeSet::from([Capability::GuestFilesystemWrite]),
+                reason: "Review write".into(),
+                expires_at_epoch_secs: 1_700_000_300,
+            };
+            store.record_pending_approval(&req).await?;
+            store
+                .update_task_state_and_audit(&task.task_id, state, None, Some("stopped"), &[])
+                .await?;
+            assert!(store.list_pending_approvals(None).await?.is_empty());
+            let approvals = store.list_approvals(&task.task_id).await?;
+            assert_eq!(approvals[0].decision, Some(decision));
+            assert!(approvals[0].resolved_at_epoch_secs.is_some());
+        }
         Ok(())
     }
 

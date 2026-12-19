@@ -75,3 +75,24 @@ A test result used to mark a feature `Verified` must record:
 - Use fixed prompts/images and a fixed sampling profile.
 - Run enough repetitions to report median and spread; do not report a single best run as typical performance.
 - Compare like-for-like hardware, runtime version, model revision, context length, and image resolution.
+
+## Guest file acceptance
+
+Use one runtime with a disposable snapshot and its own database, QMP socket and artifact directory. Provision the private TAP, pinned SSH identity and guest agent first. The model directory must contain the E2B GGUF, matching BF16 projector and local metadata paths specified by the runtime config. Under `[vm]` set `snapshot_mode = true`, `network_egress_enabled = false` and `require_guest_write_approval = true`. Use a fresh relative filename on every run.
+
+1. Start the application as described in the [README](../../README.md). Submit the entire following line through the Control Room, including both pairs of backticks. Replace the filename with an unused one.
+
+       Create guest file `proof-UNIQUE.txt` with exact contents `RUSTED_AI_AGENT_EXECUTION_VERIFIED`. Read it back and verify.
+
+2. Inspect the proposed operation, path and contents. Verify no write was dispatched while awaiting approval. Approve the matching request through the Control Room. In a separate negative test, reject it and verify that no write was dispatched.
+3. Inspect the task and its ordered audit events. Check the native assistant calls, matching tool results, approval decision, read-back proof with both call IDs, final inference and terminal state. Check the guest bytes independently before shutting down the snapshot. Restart with the same SQLite path and retrieve the task again.
+4. Treat missing live evidence as incomplete. The ignored service test stops at a human review gate. It never approves on behalf of a reviewer.
+
+For independent model diagnostics export RUSTED_MODEL_PATH, RUSTED_MMPROJ_PATH and RUSTED_TOKENIZER_DIR to the same three paths as the app, then run the smoke suite. Use the CUDA feature only with a compatible installed toolkit. Run builds and inference separately on memory-constrained machines.
+
+```bash
+cargo test --release --locked -j1 -p rusted-inference --test gemma4_smoke -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -j1 -p rusted-inference --features cuda --test gemma4_smoke -- --ignored --test-threads=1 --nocapture
+```
+
+Set `logging.filter` to `"info,rusted_inference=debug"` in a private test profile for request preparation, prefill, decoding, latency and token counts. Use the text stream smoke for first visible output. Non-streaming total latency includes prefill and decoding.

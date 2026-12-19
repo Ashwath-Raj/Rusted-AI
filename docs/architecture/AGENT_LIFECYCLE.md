@@ -138,3 +138,9 @@ When a step cannot be observed, mark it unverified and do not claim task complet
 - Retry limit is enforced.
 - Non-idempotent actions are never automatically retried.
 - Uncertain outcomes trigger observation before any retry.
+
+## Guest file evidence
+
+For an explicit single-file objective in the [acceptance format](../engineering/TESTING_STRATEGY.md#guest-file-acceptance), the orchestrator restricts the model to the read and write schemas. The model chooses each action. Rust checks the target and literal UTF-8 contents before dispatch. This narrow format supplies an expected value independently of the model proposal. General natural-language requests do not have that independent parser.
+
+The application uses confined guest-agent WriteFile and ReadFile operations. Directory transfer stays with workspace staging. A complete write acknowledgement leaves verification pending. A subsequent successful read of the same normalized path must match every byte. Invalid UTF-8, an outstanding write at finalization, or another write to an unverified target cannot establish success. The proof event identifies both calls, the path and the byte count. The model receives its linked tool results before its final answer. For this single-file format screenshots remain artifacts outside the model prompt.
