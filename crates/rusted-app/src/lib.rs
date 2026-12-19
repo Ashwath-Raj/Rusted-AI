@@ -482,6 +482,19 @@ impl ApplicationRuntime {
                 })?,
             ));
 
+            let client = Arc::new(rusted_vm::QemuGuestRuntimeClient::new(
+                Arc::clone(&supervisor),
+                Arc::new(transport),
+                runtime_dir.join("screendumps"),
+            ));
+            // Enforce isolation before a guest can send its first packet on the TAP.
+            client.enforce_default_denied_egress().map_err(|err| {
+                fail_stage(
+                    StartupStage::StartingQemu,
+                    format!("failed enforcing default-denied host guest egress firewall: {err}"),
+                )
+            })?;
+
             let mut ev4 =
                 StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Started);
             ev4.vm_status = Some("QMP Handshake");
@@ -520,28 +533,15 @@ impl ApplicationRuntime {
             ev5.vm_status = Some("Booting Guest OS");
             observer(ev5);
 
-            let client = Arc::new(rusted_vm::QemuGuestRuntimeClient::new(
-                Arc::clone(&supervisor),
-                Arc::new(transport),
-                runtime_dir.join("screendumps"),
-            ));
-            if config.vm.network_egress_enabled {
-                if let Err(err) =
+            if config.vm.network_egress_enabled
+                && let Err(err) =
                     client.enable_persistent_egress(rusted_vm::PROTOTYPE_PERSISTENT_EGRESS_PROFILE)
-                {
-                    let mut guard = supervisor.lock().await;
-                    let _ = guard.shutdown().await;
-                    return Err(fail_stage(
-                        StartupStage::BootingGuest,
-                        format!("failed enabling persistent guest egress firewall: {err}"),
-                    ));
-                }
-            } else if let Err(err) = client.enforce_default_denied_egress() {
+            {
                 let mut guard = supervisor.lock().await;
                 let _ = guard.shutdown().await;
                 return Err(fail_stage(
                     StartupStage::BootingGuest,
-                    format!("failed enforcing default-denied host guest egress firewall: {err}"),
+                    format!("failed enabling persistent guest egress firewall: {err}"),
                 ));
             }
 
