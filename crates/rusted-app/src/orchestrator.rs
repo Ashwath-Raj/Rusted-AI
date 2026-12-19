@@ -34,12 +34,12 @@ use rusted_tools::{
     WorkspaceTransferReceipt,
 };
 use rusted_types::{
-    ApprovalRecord, CONTRACT_SCHEMA_VERSION, Capability, ConversationRole, ErrorCategory,
-    GuiActionAuditRecord, ImageFormat, ImageInput, InferenceMessage, InferenceRequest,
-    InferenceRole, InferenceToolCall, LearningMemorySnapshot, MemoryNoteStatus, PlanRevisionRecord,
-    PlanStep, PlanStepId, ReusableSkill, SkillCategory, SubtaskId, SubtaskRecord, TaskAuditEvent,
-    TaskAuditEventKind, TaskExecutionControls, TaskId, TaskPlan, TaskState, TemporaryLesson,
-    ToolChoiceMode, ToolDefinition, ToolExecutionResult, ToolExecutionStatus, ToolProposal,
+    CONTRACT_SCHEMA_VERSION, Capability, ConversationRole, ErrorCategory, GuiActionAuditRecord,
+    ImageFormat, ImageInput, InferenceMessage, InferenceRequest, InferenceRole, InferenceToolCall,
+    LearningMemorySnapshot, MemoryNoteStatus, PlanRevisionRecord, PlanStep, PlanStepId,
+    ReusableSkill, SkillCategory, SubtaskId, SubtaskRecord, TaskAuditEvent, TaskAuditEventKind,
+    TaskExecutionControls, TaskId, TaskPlan, TaskState, TemporaryLesson, ToolChoiceMode,
+    ToolDefinition, ToolExecutionResult, ToolExecutionStatus, ToolProposal,
 };
 use rusted_vm::{
     GuestExecRequest as VmGuestExecRequest, GuestRuntimeClient, GuiAction as VmGuiAction,
@@ -1186,6 +1186,7 @@ struct ActiveTaskEntry {
     plan_state: Arc<Mutex<HierarchicalPlanState>>,
     join_handle: Option<JoinHandle<()>>,
     persisted_audit_count: usize,
+    claimed_approval: Option<String>,
     pending_approval_screenshot: Option<(PlanStepId, ImageInput)>,
 }
 
@@ -2582,6 +2583,7 @@ impl ControlRoomService for ComposedTaskService {
                         plan_state: plan_state_arc,
                         join_handle: None,
                         persisted_audit_count: initial_events.len(),
+                        claimed_approval: None,
                         pending_approval_screenshot: None,
                     },
                 );
@@ -2790,7 +2792,33 @@ impl ControlRoomService for ComposedTaskService {
                     resource: "pending approval",
                 })?;
 
-            let grants_egress = req.decision == rusted_types::ApprovalDecision::Approved
+            // Claim before changing egress or cloning TaskRecord. A cancelled HTTP
+            // request must not let a second submission replay a dispatched action.
+            let now = epoch_secs();
+            let expired = {
+                let mut tasks = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
+                let entry = tasks
+                    .get_mut(req.task_id.as_str())
+                    .ok_or(ApiError::Conflict {
+                        message: "task is no longer active".into(),
+                    })?;
+                if entry.record.state() != TaskState::AwaitingApproval
+                    || entry.cancel.is_cancelled()
+                    || entry.claimed_approval.as_ref() == Some(&pending_entry.request.approval_id)
+                {
+                    return Err(ApiError::Conflict {
+                        message: "approval unavailable or already claimed".into(),
+                    });
+                }
+                entry.claimed_approval = Some(pending_entry.request.approval_id.clone());
+                pending_entry.request.is_expired_at(now)
+                    || entry
+                        .record
+                        .deadline_epoch_secs()
+                        .is_some_and(|end| now >= end)
+            };
+            let grants_egress = !expired
+                && req.decision == rusted_types::ApprovalDecision::Approved
                 && pending_entry
                     .request
                     .capabilities
@@ -2880,7 +2908,6 @@ impl ControlRoomService for ComposedTaskService {
             let max_shot = self.config.limits.max_screenshot_bytes;
             let decision = req.decision;
             let note = req.reviewer_note.clone();
-            let now = epoch_secs();
 
             let settle_delay = if self.vm_ready.load(Ordering::Acquire) {
                 Duration::from_millis(4_500)
@@ -2944,11 +2971,12 @@ impl ControlRoomService for ComposedTaskService {
             };
             let new_state = updated_record.state();
 
-            let approval_record = ApprovalRecord {
-                request: pending_entry.request.clone(),
-                decision: req.decision,
-                reviewer_note: req.reviewer_note.clone(),
-            };
+            let approval_record = updated_record
+                .approval_history()
+                .last()
+                .filter(|resolved| resolved.request == pending_entry.request)
+                .cloned()
+                .ok_or(ApiError::Internal)?;
             let approval_audit = new_events
                 .iter()
                 .find(|e| e.kind == TaskAuditEventKind::ApprovalRecorded)
@@ -3785,6 +3813,7 @@ impl ControlRoomService for ComposedTaskService {
                             plan_state: plan_state_arc,
                             join_handle: None,
                             persisted_audit_count: 0,
+                            claimed_approval: None,
                             pending_approval_screenshot: None,
                         },
                     );
@@ -5361,7 +5390,9 @@ async fn run_task_loop_inner(
         if let Ok(mut guard) = ctx.inference_metrics.lock() {
             guard.active = false;
             if let Ok(ref resp) = inf_res {
-                guard.last_ttft_ms = Some(inf_elapsed_ms);
+                // Non-streaming inference measures total latency, never TTFT.
+                guard.last_ttft_ms = None;
+                guard.last_tokens_per_sec = None;
                 guard.last_run_epoch_secs = Some(epoch_secs());
                 if let Some(usage) = resp.usage {
                     guard.last_prompt_tokens =
@@ -5516,7 +5547,18 @@ async fn run_task_loop_inner(
                 .lock()
                 .ok()
                 .is_some_and(|p| p.has_unresolved_blocker());
-            if has_blocker && iteration < max_tool_steps {
+            if has_blocker && iteration == max_tool_steps {
+                let _ = transition_and_persist(
+                    ctx,
+                    task_id,
+                    TaskState::Failed,
+                    None,
+                    "step budget exhausted with unresolved subtasks",
+                )
+                .await;
+                return;
+            }
+            if has_blocker {
                 let msg = "One or more subtasks remain failed/blocked; resolve or skip via plan_manage or adapt your approach before concluding.";
                 append_conversation_turn(
                     ctx,
@@ -5569,7 +5611,7 @@ async fn run_task_loop_inner(
                     task_id,
                     ConversationRole::Evidence,
                     format!(
-                        "**Verified Links:**\n{}",
+                        "**Links from the model**\n{}",
                         evidence_links
                             .iter()
                             .map(|u| format!("- {u}"))
@@ -6149,12 +6191,90 @@ async fn run_task_loop_inner(
                             .await;
                             return;
                         }
+                        let expiry = snapshot_active_task(&ctx.active_tasks, task_id)
+                            .and_then(|s| s.0.deadline_epoch_secs())
+                            .unwrap_or(u64::MAX)
+                            .min(approval_req.expires_at_epoch_secs);
                         let _ = ctx
                             .events_tx
-                            .send(ControlRoomEvent::ApprovalRequested(approval_req));
-
-                        // Park without holding any locks until submit_approval or cancel wakes us.
-                        approval_notify.notified().await;
+                            .send(ControlRoomEvent::ApprovalRequested(approval_req.clone()));
+                        let wait = Duration::from_secs(expiry.saturating_sub(epoch_secs()));
+                        if tokio::time::timeout(wait, approval_notify.notified())
+                            .await
+                            .is_err()
+                        {
+                            let timed_out = {
+                                let Ok(mut tasks) = ctx.active_tasks.lock() else {
+                                    return;
+                                };
+                                let Some(entry) = tasks.get_mut(task_id.as_str()) else {
+                                    return;
+                                };
+                                if entry.claimed_approval.as_ref()
+                                    == Some(&approval_req.approval_id)
+                                {
+                                    None
+                                } else {
+                                    if !matches!(entry.record.enforce_deadline(expiry), Ok(true)) {
+                                        return;
+                                    }
+                                    let Some(resolved) =
+                                        entry.record.approval_history().last().cloned()
+                                    else {
+                                        return;
+                                    };
+                                    let Some(event) = entry
+                                        .record
+                                        .audit_log()
+                                        .iter()
+                                        .rev()
+                                        .find(|ev| ev.kind == TaskAuditEventKind::ApprovalRecorded)
+                                        .cloned()
+                                    else {
+                                        return;
+                                    };
+                                    Some((resolved, event))
+                                }
+                            };
+                            if let Some((resolved, event)) = timed_out {
+                                if let Err(err) = ctx
+                                    .storage
+                                    .approvals
+                                    .resolve_approval(&resolved, TaskState::TimedOut, &event)
+                                    .await
+                                {
+                                    push_log_entry(
+                                        &ctx.logs,
+                                        &ctx.log_seq,
+                                        LogSeverity::Error,
+                                        "storage",
+                                        Some(task_id.as_str().to_string()),
+                                        format!("failed persisting expired approval: {err}"),
+                                    );
+                                } else {
+                                    let _ = ctx
+                                        .events_tx
+                                        .send(ControlRoomEvent::ApprovalResolved(resolved));
+                                    let _ =
+                                        ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
+                                            task_id: task_id.clone(),
+                                            previous: TaskState::AwaitingApproval,
+                                            current: TaskState::TimedOut,
+                                        });
+                                }
+                                return;
+                            }
+                            // A reviewer claimed the request before expiry. Wait for its bounded dispatch.
+                            if tokio::time::timeout(
+                                Duration::from_secs(ctx.config.limits.default_tool_timeout_secs),
+                                approval_notify.notified(),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
                         if is_task_cancelled(&ctx.active_tasks, task_id) {
                             return;
                         }
@@ -7956,15 +8076,21 @@ mod tests {
             "initial-host"
         );
 
-        let _ = runtime
-            .service()
-            .submit_approval(SubmitApprovalRequest {
+        let service = runtime.service();
+        let approve = || {
+            service.submit_approval(SubmitApprovalRequest {
                 task_id: created.task_id.clone(),
-                step_id,
+                step_id: step_id.clone(),
                 decision: rusted_types::ApprovalDecision::Approved,
                 reviewer_note: Some("approved copy-back".to_string()),
             })
-            .await?;
+        };
+        let (first, second) = tokio::join!(approve(), approve());
+        assert_ne!(
+            first.is_ok(),
+            second.is_ok(),
+            "only one approval may dispatch"
+        );
 
         let mut completed = false;
         for _ in 0..32 {
