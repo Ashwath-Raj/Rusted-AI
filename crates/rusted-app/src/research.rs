@@ -397,7 +397,7 @@ impl Research {
                 State::Source=>return w.status(),
                 State::Page=>return "Brave foreground page loaded. Evidence requires full page text. No text selected yet.".into(),
                 State::Material=>return "Two independent pages read. Xedit installed. No document exists.".into(),
-                State::Blank=>return format!("Empty Xedit file {}. Contrast the two accounts of {} in exactly two sentences. Start the first with 'Source A ' and the second with 'Source B '. State one concrete fact per page, using key terms from that page. Name the topic, paraphrase and preserve qualifiers. Omit opinions, introductions and joint conclusions. One printable ASCII paragraph of about 35-55 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.path,w.subject,self.material),
+                State::Blank=>return format!("Empty Xedit file {}. Contrast the focus of the two articles in your own words. Write two short sentences starting with Source A and Source B in that order. Use an active verb after each label. Include the topic word '{}' and at least two key terms from each article. Paraphrase one fact per page, preserve qualifiers and avoid copying long phrases. Omit opinions and joint conclusions. One printable ASCII paragraph of about 35 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.path,w.subject,self.material),
                 State::Review=>return w.review(&self.draft).unwrap_or_else(||"Missing evidence. Answer NO.".into()),
                 State::Draft|State::Focus=>if let Some((x,y))=self.point(){return format!("Xedit {}. Measured {} center x={x}, y={y}.",self.path,if self.state==State::Draft{"Save button, unsaved changes"}else{"empty text area, focus unconfirmed"});},
                 State::ReadBack=>return "Read the visible text editor. Transcribe the first two sentences of the document exactly. Answer NONE if unreadable.".into(),
@@ -545,7 +545,7 @@ impl Research {
         }
         if self.attempts > 0 {
             prompt.push_str(match self.state {
-                State::Blank if self.web.is_some()=> "\nPrevious draft failed evidence or format checks. Use only two labeled sentences, each with at least two key terms from its own excerpt.",
+                State::Blank if self.web.is_some()=> "\nRewrite more briefly. Change the wording and sentence structure. Do not reuse a full sentence from the article. Use two labeled sentences, ordinary ASCII punctuation and concrete facts.",
                 State::Blank => "\nPrevious draft failed source or format checks. Use only the clearest supported facts in the opening passage. Avoid unqualified claims.",
                 State::Source if self.web.is_some()=>"\nUse only the requested topic or a complete displayed link.",
                 State::Source => {
