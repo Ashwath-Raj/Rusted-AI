@@ -236,3 +236,98 @@ cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --igno
 ```
 
 To repeat this check, use the [CUDA release procedure](#cuda-release-procedure) with a fresh disposable guest. Enter the prompt above in the Control Room and click Run once. Review the actual proposed query, confirm the high-risk action and approve the search if it matches the request. Leave the browser and task instructions untouched. Compare the new screenshot and stored preview with the question. Search rankings can change between runs.
+
+## Browser workflow memory and visual discovery
+
+### A. What the test measures
+
+M4 and M5, FR-001 through FR-009 and FR-012 through FR-016. Each live row below represents a separate task in the CUDA Control Room on Ubuntu 26.04.1 with an isolated QEMU/KVM desktop. Each received one objective via the authenticated task endpoint. The test operator reviewed the exact internet query in the Control Room. No extra task instructions, image URL, result choice or coordinates were supplied. The guest started on a fresh desktop or an empty Brave tab. Resolution and window changes were made between tasks. SQLite history was kept for the memory test.
+
+### B. Implementation
+
+- `rusted-types/src/learning.rs` and the SQLite and in-memory repositories in `rusted-storage` project successful action names and typed layout observations from completed tasks. The existing audit history remains authoritative.
+- `rusted-app/src/discovery.rs`, `orchestrator.rs` and `learning_memory.rs` check current browser version and geometry, use a matching row boundary, scan afresh when it changes and verify both the chosen tile and the preview. See [workflow memory](architecture/AGENT_LIFECYCLE.md#workflow-memory).
+- `rusted-api/src/axum_router.rs`, `memory_graph.rs` and `rusted-ui/src/styles.rs` provide a session-protected, searchable graph in Learning. Repeated paths share a node, and each source task is individually inspectable. See the [Control Room contract](architecture/CONTROL_ROOM_FUNCTIONAL_SPEC.md).
+- `rusted-vm/src/supervisor.rs` changed only its test fixture installation.
+
+### C. Failures and fixes
+
+- The initial reset left a close-tabs dialog open. Task `task-1797766206-2` failed when it could not verify a preview. After clearing the dialog between tasks, `task-1797766253-3` succeeded. Subsequent resets closed only the previous result tab.
+- `task-1797766647-4` captured a loading page. The controller now permits two more read-only observations with waits of two and four seconds. The later wide-screen run succeeded on the initial observation. This does not prove that every slow load will recover.
+- The right edge moved two pixels between the pumpkin and sunflower grids. Exact equality caused a redundant scan. The shared check now allows up to four pixels of rounding at each landmark, below the six-pixel separator. Display dimensions and browser version must match exactly.
+- At 800 × 600, `task-1797767156-5` rejected a three-pear result and selected the next one. The opened photograph was cut off at the bottom. The two additional screenshots remained clipped. The controller failed the task and excluded it from workflow memory. The new recovery path permits one checked scroll before verifying the preview.
+- A concurrent supervisor test failed with Linux ETXTBSY on its temporary executable. The test now uses a separate installer process for that file. Eight consecutive parallel test runs passed all 29 VM library tests each.
+
+### D. Inference
+
+Embedded mistral.rs 0.9.5 used the approved Gemma 4 E2B Q4_K_M profile with BF16 projector and a 2,048-token context. The RTX 3050 Laptop GPU hosted vision and layers 0–17. Layers 18–34 ran on the CPU. In the first new session, telemetry reported 13,830 ms load time. The first search request used 98 prompt tokens and 19 output tokens in 1,404 ms, or 13.53 output tokens/s including prefill. The final comparison used 329 prompt tokens and 2 output tokens in 292 ms. Nonstreaming telemetry gives no time to first token or separate decode rate.
+
+### E. Isolation and evidence
+
+The app bound to loopback port 18485. It started with egress disabled, completed a QMP handshake and verified authenticated SSH and the guest agent. The first boot took 139,476 ms to SSH readiness. Each search required one reviewed task-specific network grant. After completion, telemetry showed egress disabled. The graph GET without a session returned HTTP 401.
+
+### F. Commands and results
+
+The following checks passed at `aa22e2b`. The default workspace suite reported **222 passed, 0 failed, 13 ignored**. The separate ignored pre-SSH test passed for SIGINT, SIGTERM and SIGHUP. Cargo reported an upstream future-compatibility warning for proc-macro-error2 2.0.1.
+
+```bash
+cargo fmt --all -- --check
+git diff --check
+cargo clippy --workspace --all-targets --locked -j1 -- -D warnings
+cargo test --workspace --locked -j1 --no-fail-fast
+cargo test --locked -j1 -p rusted-vm --lib
+cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --ignored --nocapture --test-threads=1
+```
+
+The [CUDA release procedure](#cuda-release-procedure) and profile check passed. A separate local replay of the four successful live traces from `b63cd61` produced identical preview bytes under the revised detector. The incomplete trace triggered a scroll request. These replay checks did not dispatch actions.
+
+### G. Live evidence
+
+Each objective starts with `Find a photo of ` and ends with a period. On `b63cd61`, each successful task below had an empty operator instruction list, one approved image search, one model-proposed click, a matched preview, a blind caption and a final scene comparison. There were 43 matching live and persisted audit events per task. All three stored PNG hashes per task were checked against the manifest. The observed counts and colors were independently checked on the saved previews.
+
+| Task | Subject | Guest display and Brave window | Preview artifact |
+|---|---|---|---|
+| `task-1797767005-1` | two red apples | 1280 × 800, windowed | `art-1797767035-2` |
+| `task-1797767050-2` | three orange pumpkins | 1440 × 900, maximized | `art-1797767068-1003` |
+| `task-1797767080-3` | one yellow sunflower | 1440 × 900, maximized | `art-1797767098-2004` |
+| `task-1797767123-4` | two blue parrots | 1024 × 768, maximized | `art-1797767141-3005` |
+
+After a new QEMU boot on `aa22e2b`, SSH was ready in 142,278 ms. Before any new inference, the Learning API returned all four typed observations in the table. The graph grouped the two wide layouts. The first new query used 99 prompt and 20 completion tokens in 1,217 ms, or 16.43 output tokens/s including prefill, after an 11,820 ms load.
+
+| Task | Subject and layout | Check | Preview artifact |
+|---|---|---|---|
+| `task-1797767606-1` | two pink flamingos, 1280 × 800 windowed | Earlier first row at 389 px moved to 337 px. Full scan. | `art-1797767637-2` |
+| `task-1797767653-2` | four green pears, 800 × 600 maximized | Rejected a count of three. Selected the second tile. The model requested one vertical scroll of two steps. Verified the full photo. | `art-1797767675-1004` |
+| `task-1797767779-4` | two white swans, 1440 × 900 maximized | Reused the sunflower layout from the previous QEMU session. The right edge moved from 1409 to 1412 px. | `art-1797767797-3005` |
+
+The pear run produced 57 audit events and four PNGs. The flamingos and swans each produced 43 events and three PNGs. The operator inspected the previews, including the full guest frame after scrolling. The swan run's graph node showed the layout and the three associated tasks. Across these seven successful tasks, the saved event arrays matched the API after reload. Counts also matched SQLite. Artifact SHA-256 checks passed, operator instruction lists were empty and each blind inspection used exactly one image and no tools.
+
+Task `task-1797767689-3` asked for three purple tulips. The preview caption counted four after the thumbnail caption counted three. This disagreement prevented completion. The follow-up change in `5c00b52` looks for still-visible untried images after a rejection and checks their current locations. It never changes the requested count. Replaying this trace offline identified another candidate after the rejection. The previous flamingo and pear previews replayed byte-for-byte. The final workspace run passed 223 tests with 13 ignored. Formatting, strict Clippy, diff checks, the separate startup interruption test, CUDA build and configuration check passed again.
+
+The final release started with a fresh snapshot, SSH ready in 139,251 ms and seven verified observations recovered from SQLite. The SHA-256 of the running binary was `bdf7588c1db6dea769b842fe369b94fd806d4611e04fe85f8af6dc49207ce284`. The measured cold load was 12,125 ms. The first request used 98 prompt and 19 completion tokens in 1,104 ms, or 17.21 output tokens/s including prefill. All seven earlier successful traces also replayed with byte-identical isolated previews through this detector.
+
+| Final live task | Subject | What happened | Preview artifact | Events |
+|---|---|---|---|---|
+| `task-1797768032-1` | three purple tulips | Verified the first result at 1440 × 900 using the swan layout from the previous session. | `art-1797768061-2` | 43 |
+| `task-1797768078-2` | three purple tulips | A fresh run of the same prompt rejected a conflicting preview count. It relocated another visible tile, opened it and verified three flowers on a green background. | `art-1797768102-1005` | 63 |
+| `task-1797768116-3` | four green pears | Reused the 800 × 600 layout from `task-1797767653-2`. Rejected the first candidate, clicked the second, scrolled once and verified the full preview. | `art-1797768136-2005` | 57 |
+
+Across the three builds that included memory, 10 of 12 live tasks completed. Both failed objectives succeeded in new tasks after fixes. The three initial baseline attempts are separate. The 10 successful tasks contained 478 matching audit events and 34 verified PNG hashes. The final service was healthy with no approvals pending and guest internet access disabled.
+
+The Control Room graph was checked at 1440 × 900, 1050 × 570 and 390 × 780. The short layout had a 272 px graph viewport with 599 px of content. End scrolled the graph to 327 px while document scroll stayed at zero. Search for the last pear task returned one node. Its evidence link opened the correct task page with its objective, result and scroll action. The expanded view at 1280 × 820 showed the two linked runs and seven connections for the scroll workflow. Refresh kept the selected node. The final browser console reported zero errors and warnings. Screenshots and private task data stay outside Git.
+
+### H. Limits
+
+The agent learned the structure of a specific browser workflow. Other successful tool paths are grouped as history. General browser instructions still use the existing reviewed skill mechanism. There is no automatic execution of stored steps, model retraining, or claim that the agent can learn every application. A graph refresh reads recent history again. The workflow view is capped at 128 completed tasks and 32 successful actions per task. Older events remain in SQLite.
+
+The verification target was the visible search preview. Watermarks are present on some images. The test did not authenticate provenance, rule out generated imagery, open publisher pages or download original media. The selector depends on light thumbnail gutters and a dark preview, evaluates up to eight thumbnails and opens at most three distinct previews. Search rankings and the model's judgments can vary.
+
+### I. Local checkpoints
+
+Branch `codex/control-room-repair-20261210-2147` started this change at `64f35f3`. The local checkpoints are `1ed7270` (test fixture), `b63cd61` (workflow memory and graph), `aa22e2b` (layout tolerance and scrolling) and `5c00b52` (rejection recovery). The workspace already contained untracked local artifacts and storage data under `crates/rusted-app`. They were left in place and excluded from the commits.
+
+### J. Reproduce
+
+Use the [CUDA release procedure](#cuda-release-procedure) with the provisioned snapshot profile and the same SQLite location. In the Control Room, start each task on a fresh desktop or with only a blank browser tab. Set the guest display and Brave window before clicking Run. Submit one prompt from the table, review the exact network query, then leave the agent alone. Inspect the screenshot, preview, approvals and Trace after the task terminates. Close only the result tab before the next task.
+
+Open Learning and select Refresh inside Knowledge graph. Click a layout to see its check and evidence. Select an example task and use Open task to inspect its history. Use Expand graph for the larger view. Run another subject on the same layout, then change the display for a further task. Compare the source task and check result on each observation. Reuse requires matching current landmarks, so a changed browser banner or new layout can cause a full scan even on the same display.
