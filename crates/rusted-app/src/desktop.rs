@@ -1,7 +1,7 @@
 //! Native Tao + Wry desktop window shell hosting the startup splash and Control Room.
 //!
 //! Creates the main OS window immediately on launch with an industrial matte-graphite
-//! startup splash, runs [`ApplicationRuntime::start_with_observer`] asynchronously on the
+//! startup splash, runs [`ApplicationRuntime::start_interruptible`] asynchronously on the
 //! Tokio runtime without blocking the Tao/GTK event loop, and transitions the existing
 //! WebView seamlessly to the loopback Control Room once ready.
 
@@ -9,8 +9,6 @@ use anyhow::Context;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -28,18 +26,12 @@ use crate::{ApplicationRuntime, StartupEvent, StartupEventStatus, StartupStage};
 
 enum DesktopEvent {
     StartupProgress(StartupEvent),
-    RuntimeReady {
-        runtime: Box<ApplicationRuntime>,
-        control_room_url: String,
-    },
+    RuntimeReady { control_room_url: String },
     RetryStartup,
     QuitApp,
     OpenDetachedVm,
     CloseDetachedVm,
-    SetFullscreen {
-        target: String,
-        fullscreen: bool,
-    },
+    SetFullscreen { target: String, fullscreen: bool },
     ScreenshotCaptured(String),
     RunMainScript(String),
     ResizeDetachedVm(f64, f64),
@@ -89,10 +81,13 @@ pub fn run_desktop_with_splash(
     let proxy: EventLoopProxy<DesktopEvent> = event_loop.create_proxy();
 
     let sig_proxy = proxy.clone();
+    let signal = {
+        let _entered = tokio_rt.enter();
+        crate::shutdown_signal()?
+    };
     tokio_rt.spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = sig_proxy.send_event(DesktopEvent::ShutdownRequested);
-        }
+        signal.await;
+        let _ = sig_proxy.send_event(DesktopEvent::ShutdownRequested);
     });
 
     let mut web_context = WebContext::default();
@@ -122,19 +117,16 @@ pub fn run_desktop_with_splash(
         "native Tao/Wry splash window visible"
     );
 
-    let init_in_flight = Arc::new(AtomicBool::new(false));
-    spawn_background_startup(
+    let mut worker = Some(spawn_background_startup(
         config_path.clone(),
         &tokio_rt,
         &proxy,
-        &init_in_flight,
         app_t0,
-    );
+    ));
 
     let mut detached_vm: Option<(Window, WebView)> = None;
     let mut main_window_opt: Option<Window> = Some(main_window);
     let mut main_webview_opt: Option<WebView> = Some(main_webview);
-    let mut runtime_opt: Option<ApplicationRuntime> = None;
     let mut vm_window_url: Option<String> = None;
 
     event_loop.run(move |event, event_loop_target, control_flow| {
@@ -152,11 +144,9 @@ pub fn run_desktop_with_splash(
                 }
             }
             Event::UserEvent(DesktopEvent::RuntimeReady {
-                runtime,
                 control_room_url,
             }) => {
                 vm_window_url = Some(format!("{control_room_url}vm-window"));
-                runtime_opt = Some(*runtime);
                 if let Some(ref view) = main_webview_opt {
                     info!(url = %control_room_url, "transitioning native WebView from splash to Control Room");
                     if let Err(err) = view.load_url(&control_room_url) {
@@ -168,15 +158,11 @@ pub fn run_desktop_with_splash(
                 }
             }
             Event::UserEvent(DesktopEvent::RetryStartup) => {
-                if !init_in_flight.load(Ordering::Acquire) && runtime_opt.is_none() {
+                if worker.as_ref().is_some_and(|w| w.task.is_finished()) {
                     info!("operator requested startup retry");
-                    spawn_background_startup(
-                        config_path.clone(),
-                        &tokio_rt,
-                        &proxy,
-                        &init_in_flight,
-                        Instant::now(),
-                    );
+                    worker = Some(spawn_background_startup(
+                        config_path.clone(), &tokio_rt, &proxy, Instant::now(),
+                    ));
                 }
             }
             Event::UserEvent(DesktopEvent::QuitApp)
@@ -292,117 +278,92 @@ pub fn run_desktop_with_splash(
                 detached_vm.take();
                 main_webview_opt.take();
                 main_window_opt.take();
-                shutdown_runtime(&tokio_rt, &mut runtime_opt);
+                if let Some(worker) = worker.take() {
+                    let _ = worker.stop.send(());
+                    if let Err(err) = tokio_rt.block_on(worker.task) {
+                        error!(error = %err, "desktop runtime worker failed");
+                    }
+                }
             }
             _ => {}
         }
     });
 }
 
+// The worker owns the runtime until the event loop has requested shutdown.
+// A queued RuntimeReady notification must never be the sole owner of a VM.
+struct DesktopWorker {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 fn spawn_background_startup(
     config_path: Option<PathBuf>,
     tokio_rt: &tokio::runtime::Runtime,
     proxy: &EventLoopProxy<DesktopEvent>,
-    init_in_flight: &Arc<AtomicBool>,
     t0: Instant,
-) {
-    if init_in_flight.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let in_flight = Arc::clone(init_in_flight);
+) -> DesktopWorker {
     let tx_proxy = proxy.clone();
-
-    tokio_rt.spawn(async move {
-        let obs_proxy = tx_proxy.clone();
-        let observer = move |ev: StartupEvent| {
-            let _ = obs_proxy.send_event(DesktopEvent::StartupProgress(ev));
+    let (stop, stop_rx) = tokio::sync::oneshot::channel();
+    let task = tokio_rt.spawn(async move {
+        let observer = |ev: StartupEvent| {
+            let _ = tx_proxy.send_event(DesktopEvent::StartupProgress(ev));
         };
+        let mut shutdown = std::pin::pin!(async { let _ = stop_rx.await; });
+        let runtime = match ApplicationRuntime::start_interruptible(
+            config_path.as_deref(), &observer, &mut shutdown,
+        ).await {
+            Ok(Some(runtime)) => runtime,
+            Ok(None) => return,
+            Err(err) => {
+                error!(error = %err, "background runtime startup failed");
+                return;
+            }
+        };
+        let bind_addr = runtime.api_handler().bind_config().socket_addr();
+        let state = runtime.control_room_app_state();
+        let server = tokio::spawn(async move {
+            if let Err(err) = rusted_api::serve_control_room(state).await {
+                error!(error = %err, "Control Room Axum server exited with error");
+            }
+        });
 
-        let result =
-            ApplicationRuntime::start_with_observer(config_path.as_deref(), &observer).await;
-        match result {
-            Ok(runtime) => {
-                let bind_addr = runtime.api_handler().bind_config().socket_addr();
-                let state = rusted_api::AppState::new(runtime.api_handler())
-                    .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
-                    .with_control_room_js(rusted_ui::CONTROL_ROOM_JS)
-                    .with_brand_mark_svg(rusted_ui::RUSTED_AI_MARK_SVG)
-                    .with_browser_credentials(
-                        runtime.session_token_for_desktop().to_string(),
-                        runtime.csrf_token_for_desktop().to_string(),
-                    );
-                tokio::spawn(async move {
-                    if let Err(err) = rusted_api::serve_control_room(state).await {
-                        error!(error = %err, "Control Room Axum server exited with error");
-                    }
-                });
-
-                let ready_res = tokio::task::spawn_blocking(move || {
-                    wait_for_loopback_ready(bind_addr, Duration::from_secs(10))
-                })
-                .await;
-
-                match ready_res {
-                    Ok(Ok(())) => {
+        let ready = tokio::task::spawn_blocking(move || {
+            wait_for_loopback_ready(bind_addr, Duration::from_secs(10))
+        });
+        tokio::select! {
+            () = &mut shutdown => {}
+            result = ready => {
+                match result.context("readiness check task failed").and_then(|result| result) {
+                    Ok(()) => {
                         let total_ms = t0.elapsed().as_millis() as u64;
-                        let mut ev_ready =
-                            StartupEvent::new(StartupStage::Ready, StartupEventStatus::Started);
-                        ev_ready.elapsed_ms = Some(total_ms);
-                        observer(ev_ready);
-                        let mut ev_done =
-                            StartupEvent::new(StartupStage::Ready, StartupEventStatus::Completed);
-                        ev_done.elapsed_ms = Some(total_ms);
-                        observer(ev_done);
-                        info!(
-                            total_startup_ms = total_ms,
-                            bind_addr = %bind_addr,
-                            "time_to_control_room_ms recorded; Control Room ready"
-                        );
-                        in_flight.store(false, Ordering::Release);
-                        let _ =
-                            proxy_send_ready(&tx_proxy, runtime, format!("http://{bind_addr}/"));
-                    }
-                    Ok(Err(err)) => {
-                        let mut fail = StartupEvent::new(
-                            StartupStage::InitializingControlRoom,
-                            StartupEventStatus::Failed,
-                        );
-                        fail.error = Some(err.to_string());
-                        observer(fail);
-                        let _ = runtime.shutdown().await;
-                        in_flight.store(false, Ordering::Release);
+                        for status in [StartupEventStatus::Started, StartupEventStatus::Completed] {
+                            let mut ev = StartupEvent::new(StartupStage::Ready, status);
+                            ev.elapsed_ms = Some(total_ms);
+                            observer(ev);
+                        }
+                        info!(total_startup_ms = total_ms, %bind_addr, "time_to_control_room_ms recorded; Control Room ready");
+                        if tx_proxy.send_event(DesktopEvent::RuntimeReady {
+                            control_room_url: format!("http://{bind_addr}/"),
+                        }).is_ok() {
+                            shutdown.await;
+                        }
                     }
                     Err(err) => {
-                        let mut fail = StartupEvent::new(
-                            StartupStage::InitializingControlRoom,
-                            StartupEventStatus::Failed,
-                        );
-                        fail.error = Some(format!("readiness check task failed: {err}"));
+                        let mut fail = StartupEvent::new(StartupStage::InitializingControlRoom, StartupEventStatus::Failed);
+                        fail.error = Some(err.to_string());
                         observer(fail);
-                        let _ = runtime.shutdown().await;
-                        in_flight.store(false, Ordering::Release);
                     }
                 }
             }
-            Err(err) => {
-                error!(error = %err, "background runtime startup failed");
-                in_flight.store(false, Ordering::Release);
-            }
+        }
+        server.abort();
+        let _ = server.await;
+        if let Err(err) = runtime.shutdown().await {
+            error!(error = %err, "error during desktop runtime shutdown");
         }
     });
-}
-
-fn proxy_send_ready(
-    proxy: &EventLoopProxy<DesktopEvent>,
-    runtime: ApplicationRuntime,
-    control_room_url: String,
-) -> Result<(), String> {
-    proxy
-        .send_event(DesktopEvent::RuntimeReady {
-            runtime: Box::new(runtime),
-            control_room_url,
-        })
-        .map_err(|_| "desktop event loop closed".to_string())
+    DesktopWorker { stop, task }
 }
 
 fn spawn_native_smoke_driver(
@@ -547,16 +508,5 @@ fn handle_ipc(proxy: &EventLoopProxy<DesktopEvent>, body: &str) {
         Err(err) => {
             warn!(error = %err, "ignored malformed desktop IPC message");
         }
-    }
-}
-
-fn shutdown_runtime(
-    tokio_rt: &tokio::runtime::Runtime,
-    runtime_opt: &mut Option<ApplicationRuntime>,
-) {
-    if let Some(rt) = runtime_opt.take()
-        && let Err(err) = tokio_rt.block_on(rt.shutdown())
-    {
-        error!(error = %err, "error during desktop runtime shutdown");
     }
 }

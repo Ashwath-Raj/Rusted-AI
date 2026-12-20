@@ -11,6 +11,8 @@ pub mod logging;
 pub mod orchestrator;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]
 pub mod splash;
+#[cfg(test)]
+mod startup_tests;
 
 use crate::config::AppConfig;
 use crate::orchestrator::{ComposedTaskService, StorageBundle, UnavailableGuestRuntimeClient};
@@ -226,6 +228,25 @@ impl StartupEvent {
     }
 }
 
+/// Install process signal listeners inside Tokio **before** starting any VM.
+/// Keep the same future through startup and serving so a signal cannot fall
+/// between the two phases. Library callers can supply their own cancellation.
+pub fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    })
+}
+
+type SharedVm = Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>;
+
 /// Full asynchronous application runtime owning the Control Room API handler,
 /// composed task service, persistence bundle, and bounded task execution loop.
 pub struct ApplicationRuntime {
@@ -236,7 +257,7 @@ pub struct ApplicationRuntime {
     api_handler: Arc<ControlRoomApiHandler>,
     session_token: String,
     csrf_token: String,
-    vm_supervisor: Option<Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>>,
+    vm_supervisor: Option<SharedVm>,
 }
 
 impl ApplicationRuntime {
@@ -255,6 +276,17 @@ impl ApplicationRuntime {
     where
         F: Fn(StartupEvent) + Send + Sync,
     {
+        Self::start_interruptible(config_path, observer, std::future::pending())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unexpected startup cancellation"))
+    }
+
+    /// Returns `None` after a requested startup cancellation has finished cleanup.
+    pub async fn start_interruptible(
+        config_path: Option<&Path>,
+        observer: &(impl Fn(StartupEvent) + Send + Sync),
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<Self>> {
         let startup_t0 = std::time::Instant::now();
         let emit_started = |stage: StartupStage, vm_status: Option<&'static str>| {
             let mut ev = StartupEvent::new(stage, StartupEventStatus::Started);
@@ -344,8 +376,22 @@ impl ApplicationRuntime {
         );
 
         // Stages 3..=6: QEMU supervisor, QMP handshake, guest boot, authenticated SSH
-        let (guest_client, vm_supervisor, vm_ready) =
-            Self::build_guest_client_with_observer(&config, startup_t0, observer).await?;
+        let prepared = Self::prepare_guest(&config, startup_t0, observer)?;
+        let vm_ready = prepared.is_some();
+        let (guest_client, vm_supervisor): (Arc<dyn GuestRuntimeClient>, Option<SharedVm>) =
+            if let Some(guest) = prepared {
+                if !guest.boot(&config, startup_t0, observer, stop).await? {
+                    return Ok(None);
+                }
+                (guest.client, Some(guest.supervisor))
+            } else {
+                (
+                    Arc::new(UnavailableGuestRuntimeClient::new(
+                        config.vm.network_egress_enabled,
+                    )),
+                    None,
+                )
+            };
 
         // Stage 7: Initializing Control Room (task service + recovery + API handler)
         let s7 = std::time::Instant::now();
@@ -356,7 +402,12 @@ impl ApplicationRuntime {
         let mut runtime =
             match Self::start_with_deps(config, inference, guest_client, storage, vm_ready).await {
                 Ok(rt) => rt,
-                Err(err) => return Err(emit_failed(StartupStage::InitializingControlRoom, &err)),
+                Err(err) => {
+                    if let Some(supervisor) = vm_supervisor {
+                        supervisor.lock().await.shutdown().await?;
+                    }
+                    return Err(emit_failed(StartupStage::InitializingControlRoom, &err));
+                }
             };
         runtime.vm_supervisor = vm_supervisor;
         emit_done(
@@ -369,18 +420,14 @@ impl ApplicationRuntime {
             vm_ready = vm_ready,
             "ApplicationRuntime initialization complete"
         );
-        Ok(runtime)
+        Ok(Some(runtime))
     }
 
-    async fn build_guest_client_with_observer<F>(
+    fn prepare_guest<F>(
         config: &AppConfig,
         startup_t0: std::time::Instant,
         observer: &F,
-    ) -> anyhow::Result<(
-        Arc<dyn GuestRuntimeClient>,
-        Option<Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>>,
-        bool,
-    )>
+    ) -> anyhow::Result<Option<PreparedGuest>>
     where
         F: Fn(StartupEvent) + Send + Sync,
     {
@@ -401,15 +448,7 @@ impl ApplicationRuntime {
 
         if base_image.exists() && overlay_image.exists() && ssh_key.exists() && known_hosts.exists()
         {
-            let fail_stage = |stage: StartupStage, msg: String| -> anyhow::Error {
-                let mut ev = StartupEvent::new(stage, StartupEventStatus::Failed);
-                ev.elapsed_ms = Some(startup_t0.elapsed().as_millis() as u64);
-                ev.vm_status = Some("Failed");
-                ev.error = Some(rusted_storage::redact_secrets(&msg));
-                observer(ev);
-                anyhow::anyhow!("{msg}")
-            };
-
+            let fail_stage = |stage, msg| startup_failure(observer, startup_t0, stage, msg);
             let s3 = std::time::Instant::now();
             let mut ev3 =
                 StartupEvent::new(StartupStage::StartingQemu, StartupEventStatus::Started);
@@ -495,128 +534,11 @@ impl ApplicationRuntime {
                 )
             })?;
 
-            let mut ev4 =
-                StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Started);
-            ev4.vm_status = Some("QMP Handshake");
-            observer(ev4);
-
-            let runtime_info = {
-                let mut guard = supervisor.lock().await;
-                guard.start().await.map_err(|err| {
-                    fail_stage(
-                        StartupStage::EstablishingQmp,
-                        format!("failed starting supervised QEMU VM: {err}"),
-                    )
-                })?
-            };
-            let time_to_qmp_ms = startup_t0.elapsed().as_millis() as u64;
-            info!(
-                vm_id = %runtime_info.vm_id,
-                pid = ?runtime_info.pid,
-                qmp_socket = %runtime_info.qmp_socket_path.display(),
-                time_to_qmp_ms = time_to_qmp_ms,
-                "QEMU supervisor started and QMP handshake succeeded"
-            );
-            let mut ev3_done =
-                StartupEvent::new(StartupStage::StartingQemu, StartupEventStatus::Completed);
-            ev3_done.elapsed_ms = Some(s3.elapsed().as_millis() as u64);
-            observer(ev3_done);
-            let mut ev4_done =
-                StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Completed);
-            ev4_done.elapsed_ms = Some(time_to_qmp_ms);
-            ev4_done.vm_status = Some("QMP Connected");
-            observer(ev4_done);
-
-            let s5 = std::time::Instant::now();
-            let mut ev5 =
-                StartupEvent::new(StartupStage::BootingGuest, StartupEventStatus::Started);
-            ev5.vm_status = Some("Booting Guest OS");
-            observer(ev5);
-
-            if config.vm.network_egress_enabled
-                && let Err(err) =
-                    client.enable_persistent_egress(rusted_vm::PROTOTYPE_PERSISTENT_EGRESS_PROFILE)
-            {
-                let mut guard = supervisor.lock().await;
-                let _ = guard.shutdown().await;
-                return Err(fail_stage(
-                    StartupStage::BootingGuest,
-                    format!("failed enabling persistent guest egress firewall: {err}"),
-                ));
-            }
-
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_secs(config.vm.startup_timeout_secs.max(30));
-            let mut ssh_ready = false;
-            let mut boot_announced = false;
-            let mut last_err = String::new();
-            let probe = rusted_vm::GuestExecRequest {
-                program: "uname".to_string(),
-                args: vec!["-a".to_string()],
-                working_dir: None,
-                max_output_bytes: 1024,
-            };
-            while tokio::time::Instant::now() < deadline {
-                let qmp_ok = {
-                    let mut guard = supervisor.lock().await;
-                    guard.health_check().await.is_ok()
-                };
-                if qmp_ok {
-                    if !boot_announced {
-                        boot_announced = true;
-                        let mut ev5_done = StartupEvent::new(
-                            StartupStage::BootingGuest,
-                            StartupEventStatus::Completed,
-                        );
-                        ev5_done.elapsed_ms = Some(s5.elapsed().as_millis() as u64);
-                        observer(ev5_done);
-                        let mut ev6 = StartupEvent::new(
-                            StartupStage::WaitingGuestSsh,
-                            StartupEventStatus::Started,
-                        );
-                        ev6.vm_status = Some("Awaiting Guest SSH");
-                        observer(ev6);
-                    }
-                    match client
-                        .exec_guest_command(&probe, Duration::from_secs(5))
-                        .await
-                    {
-                        Ok(resp) if resp.exit_code == 0 => {
-                            ssh_ready = true;
-                            break;
-                        }
-                        Ok(resp) => {
-                            last_err = format!("exit={} stderr={}", resp.exit_code, resp.stderr);
-                        }
-                        Err(err) => {
-                            last_err = err.to_string();
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            if !ssh_ready {
-                let mut guard = supervisor.lock().await;
-                let _ = guard.shutdown().await;
-                return Err(fail_stage(
-                    StartupStage::WaitingGuestSsh,
-                    format!(
-                        "supervised QEMU VM started but authenticated SSH rusted-guest-agent readiness check timed out (last_err: {last_err})"
-                    ),
-                ));
-            }
-
-            let time_to_ssh_ms = startup_t0.elapsed().as_millis() as u64;
-            info!(
-                time_to_ssh_ms = time_to_ssh_ms,
-                "QMP + authenticated SSH rusted-guest-agent readiness verified (vm_ready = true)"
-            );
-            let mut ev6_done =
-                StartupEvent::new(StartupStage::WaitingGuestSsh, StartupEventStatus::Completed);
-            ev6_done.elapsed_ms = Some(time_to_ssh_ms);
-            ev6_done.vm_status = Some("SSH Verified");
-            observer(ev6_done);
-            return Ok((client, Some(supervisor), true));
+            return Ok(Some(PreparedGuest {
+                client,
+                supervisor,
+                started: s3,
+            }));
         }
 
         warn!(
@@ -636,13 +558,7 @@ impl ApplicationRuntime {
             ev.vm_status = Some("Offline (Assets Not Provisioned)");
             observer(ev);
         }
-        Ok((
-            Arc::new(UnavailableGuestRuntimeClient::new(
-                config.vm.network_egress_enabled,
-            )),
-            None,
-            false,
-        ))
+        Ok(None)
     }
 
     /// Returns the desktop session token for the loopback Control Room.
@@ -805,9 +721,189 @@ impl ApplicationRuntime {
             .await;
         if let Some(supervisor) = &self.vm_supervisor {
             let mut guard = supervisor.lock().await;
-            let _ = guard.shutdown().await;
+            guard.shutdown().await?;
         }
         svc_res.map_err(|err| anyhow::anyhow!("graceful shutdown failed: {err}"))
+    }
+}
+
+fn startup_failure(
+    observer: &impl Fn(StartupEvent),
+    startup_t0: std::time::Instant,
+    stage: StartupStage,
+    msg: String,
+) -> anyhow::Error {
+    let mut ev = StartupEvent::new(stage, StartupEventStatus::Failed);
+    ev.elapsed_ms = Some(startup_t0.elapsed().as_millis() as u64);
+    ev.vm_status = Some("Failed");
+    ev.error = Some(rusted_storage::redact_secrets(&msg));
+    observer(ev);
+    anyhow::anyhow!("{msg}")
+}
+
+struct PreparedGuest {
+    client: Arc<rusted_vm::QemuGuestRuntimeClient>,
+    supervisor: SharedVm,
+    started: std::time::Instant,
+}
+
+impl PreparedGuest {
+    async fn boot(
+        &self,
+        config: &AppConfig,
+        startup_t0: std::time::Instant,
+        observer: &(impl Fn(StartupEvent) + Send + Sync),
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<bool> {
+        // Drop the losing future (including any supervisor mutex guard and
+        // in-flight SSH probe) before acquiring the lock for teardown.
+        let result = tokio::select! {
+            biased;
+            () = stop => Ok(false),
+            result = self.wait_ready(config, startup_t0, observer) => result.map(|()| true),
+        };
+        if !matches!(result, Ok(true)) {
+            let mut supervisor = self.supervisor.lock().await;
+            let pid = supervisor.status().pid;
+            let outcome = supervisor.abort_startup().await?;
+            info!(
+                ?pid,
+                ?outcome,
+                "startup stopped; supervised VM cleanup complete"
+            );
+        }
+        result
+    }
+
+    async fn wait_ready(
+        &self,
+        config: &AppConfig,
+        startup_t0: std::time::Instant,
+        observer: &(impl Fn(StartupEvent) + Send + Sync),
+    ) -> anyhow::Result<()> {
+        let fail_stage = |stage, msg| startup_failure(observer, startup_t0, stage, msg);
+        let Self {
+            supervisor,
+            client,
+            started: s3,
+        } = self;
+        let mut ev4 = StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Started);
+        ev4.vm_status = Some("QMP Handshake");
+        observer(ev4);
+
+        let runtime_info = {
+            let mut guard = supervisor.lock().await;
+            guard.start().await.map_err(|err| {
+                fail_stage(
+                    StartupStage::EstablishingQmp,
+                    format!("failed starting supervised QEMU VM: {err}"),
+                )
+            })?
+        };
+        let time_to_qmp_ms = startup_t0.elapsed().as_millis() as u64;
+        info!(
+            vm_id = %runtime_info.vm_id,
+            pid = ?runtime_info.pid,
+            qmp_socket = %runtime_info.qmp_socket_path.display(),
+            time_to_qmp_ms = time_to_qmp_ms,
+            "QEMU supervisor started and QMP handshake succeeded"
+        );
+        let mut ev3_done =
+            StartupEvent::new(StartupStage::StartingQemu, StartupEventStatus::Completed);
+        ev3_done.elapsed_ms = Some(s3.elapsed().as_millis() as u64);
+        observer(ev3_done);
+        let mut ev4_done =
+            StartupEvent::new(StartupStage::EstablishingQmp, StartupEventStatus::Completed);
+        ev4_done.elapsed_ms = Some(time_to_qmp_ms);
+        ev4_done.vm_status = Some("QMP Connected");
+        observer(ev4_done);
+
+        let s5 = std::time::Instant::now();
+        let mut ev5 = StartupEvent::new(StartupStage::BootingGuest, StartupEventStatus::Started);
+        ev5.vm_status = Some("Booting Guest OS");
+        observer(ev5);
+
+        if config.vm.network_egress_enabled
+            && let Err(err) =
+                client.enable_persistent_egress(rusted_vm::PROTOTYPE_PERSISTENT_EGRESS_PROFILE)
+        {
+            return Err(fail_stage(
+                StartupStage::BootingGuest,
+                format!("failed enabling persistent guest egress firewall: {err}"),
+            ));
+        }
+
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(config.vm.startup_timeout_secs.max(30));
+        let mut ssh_ready = false;
+        let mut boot_announced = false;
+        let mut last_err = String::new();
+        let probe = rusted_vm::GuestExecRequest {
+            program: "uname".to_string(),
+            args: vec!["-a".to_string()],
+            working_dir: None,
+            max_output_bytes: 1024,
+        };
+        while tokio::time::Instant::now() < deadline {
+            let qmp_ok = {
+                let mut guard = supervisor.lock().await;
+                guard.health_check().await.is_ok()
+            };
+            if qmp_ok {
+                if !boot_announced {
+                    boot_announced = true;
+                    let mut ev5_done = StartupEvent::new(
+                        StartupStage::BootingGuest,
+                        StartupEventStatus::Completed,
+                    );
+                    ev5_done.elapsed_ms = Some(s5.elapsed().as_millis() as u64);
+                    observer(ev5_done);
+                    let mut ev6 = StartupEvent::new(
+                        StartupStage::WaitingGuestSsh,
+                        StartupEventStatus::Started,
+                    );
+                    ev6.vm_status = Some("Awaiting Guest SSH");
+                    observer(ev6);
+                    info!("waiting for authenticated guest SSH readiness");
+                }
+                match client
+                    .exec_guest_command(&probe, Duration::from_secs(5))
+                    .await
+                {
+                    Ok(resp) if resp.exit_code == 0 => {
+                        ssh_ready = true;
+                        break;
+                    }
+                    Ok(resp) => {
+                        last_err = format!("exit={} stderr={}", resp.exit_code, resp.stderr);
+                    }
+                    Err(err) => {
+                        last_err = err.to_string();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !ssh_ready {
+            return Err(fail_stage(
+                StartupStage::WaitingGuestSsh,
+                format!(
+                    "supervised QEMU VM started but authenticated SSH rusted-guest-agent readiness check timed out (last_err: {last_err})"
+                ),
+            ));
+        }
+
+        let time_to_ssh_ms = startup_t0.elapsed().as_millis() as u64;
+        info!(
+            time_to_ssh_ms = time_to_ssh_ms,
+            "QMP + authenticated SSH rusted-guest-agent readiness verified (vm_ready = true)"
+        );
+        let mut ev6_done =
+            StartupEvent::new(StartupStage::WaitingGuestSsh, StartupEventStatus::Completed);
+        ev6_done.elapsed_ms = Some(time_to_ssh_ms);
+        ev6_done.vm_status = Some("SSH Verified");
+        observer(ev6_done);
+        Ok(())
     }
 }
 

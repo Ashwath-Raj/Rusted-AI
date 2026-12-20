@@ -88,6 +88,7 @@ pub enum ShutdownOutcome {
 pub struct VmSupervisor {
     config: VmConfig,
     state: VmLifecycleState,
+    runtime_prepared: bool,
     child: Option<Child>,
     qmp: Option<QmpClient>,
     event_rx: Option<mpsc::Receiver<QmpEvent>>,
@@ -101,6 +102,7 @@ impl VmSupervisor {
         Ok(Self {
             config,
             state: VmLifecycleState::Stopped,
+            runtime_prepared: false,
             child: None,
             qmp: None,
             event_rx: None,
@@ -223,8 +225,8 @@ impl VmSupervisor {
                 })
             }
             Err(err) => {
-                self.terminate_owned_child().await;
-                let _ = self.cleanup_runtime_dir().await;
+                self.terminate_owned_child().await?;
+                self.cleanup_runtime_dir().await?;
                 self.state = VmLifecycleState::Failed;
                 self.last_error = Some(err.to_string());
                 Err(err)
@@ -307,6 +309,21 @@ impl VmSupervisor {
     /// escalating to force-killing the owned child process only if needed, then cleans up
     /// the runtime directory.
     pub async fn shutdown(&mut self) -> Result<ShutdownOutcome, VmError> {
+        self.stop("system_powerdown").await
+    }
+
+    /// Stop an incomplete boot. Disposable snapshots can quit via QMP even
+    /// before the guest has an ACPI listener. Persistent disks keep normal
+    /// powerdown semantics.
+    pub async fn abort_startup(&mut self) -> Result<ShutdownOutcome, VmError> {
+        if self.config.disk.snapshot_mode {
+            self.stop("quit").await
+        } else {
+            self.shutdown().await
+        }
+    }
+
+    async fn stop(&mut self, command: &str) -> Result<ShutdownOutcome, VmError> {
         if self.state == VmLifecycleState::Stopped && self.child.is_none() {
             return Ok(ShutdownOutcome::AlreadyStopped);
         }
@@ -317,7 +334,7 @@ impl VmSupervisor {
             if let Ok(Some(exit_status)) = child.try_wait() {
                 self.child = None;
                 self.shutdown_qmp().await;
-                let _ = self.cleanup_runtime_dir().await;
+                self.cleanup_runtime_dir().await?;
                 self.state = VmLifecycleState::Stopped;
                 return Ok(ShutdownOutcome::Graceful {
                     exit_code: exit_status.code(),
@@ -325,7 +342,7 @@ impl VmSupervisor {
             }
         } else {
             self.shutdown_qmp().await;
-            let _ = self.cleanup_runtime_dir().await;
+            self.cleanup_runtime_dir().await?;
             self.state = VmLifecycleState::Stopped;
             return Ok(ShutdownOutcome::AlreadyStopped);
         }
@@ -334,12 +351,15 @@ impl VmSupervisor {
             && qmp.is_connected()
         {
             let _ = qmp
-                .execute(
-                    "system_powerdown",
-                    None,
-                    self.config.timeouts.qmp_command_timeout,
-                )
+                .execute(command, None, self.config.timeouts.qmp_command_timeout)
                 .await;
+        } else if command == "quit" {
+            // Cancellation can win before the QMP handshake has completed.
+            self.terminate_owned_child().await?;
+            self.shutdown_qmp().await;
+            self.cleanup_runtime_dir().await?;
+            self.state = VmLifecycleState::Stopped;
+            return Ok(ShutdownOutcome::ForcedKill);
         }
 
         let graceful_timeout = self.config.timeouts.graceful_shutdown_timeout;
@@ -353,7 +373,7 @@ impl VmSupervisor {
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "waiting for QEMU child failed; escalating to kill");
-                    self.terminate_owned_child().await;
+                    self.terminate_owned_child().await?;
                     ShutdownOutcome::ForcedKill
                 }
                 Err(_) => {
@@ -362,7 +382,7 @@ impl VmSupervisor {
                         timeout = ?graceful_timeout,
                         "graceful guest shutdown timed out; force-terminating owned child"
                     );
-                    self.terminate_owned_child().await;
+                    self.terminate_owned_child().await?;
                     ShutdownOutcome::ForcedKill
                 }
             }
@@ -371,12 +391,17 @@ impl VmSupervisor {
         };
 
         self.shutdown_qmp().await;
-        let _ = self.cleanup_runtime_dir().await;
+        self.cleanup_runtime_dir().await?;
         self.state = VmLifecycleState::Stopped;
         Ok(outcome)
     }
 
-    async fn prepare_runtime_dir(&self) -> Result<(), VmError> {
+    async fn prepare_runtime_dir(&mut self) -> Result<(), VmError> {
+        if self.config.qmp.socket_path.exists() {
+            return Err(VmError::InvalidConfig {
+                message: "QMP socket path is already in use; refusing to unlink it".into(),
+            });
+        }
         tokio::fs::create_dir_all(&self.config.runtime_dir)
             .await
             .map_err(|source| VmError::Io {
@@ -398,20 +423,34 @@ impl VmSupervisor {
             enforce_unix_mode(parent, 0o700, "set QMP parent dir mode 0700").await?;
         }
 
-        let _ = tokio::fs::remove_file(&self.config.qmp.socket_path).await;
+        self.runtime_prepared = true;
         Ok(())
     }
 
-    async fn cleanup_runtime_dir(&self) -> Result<(), VmError> {
-        let _ = tokio::fs::remove_file(&self.config.qmp.socket_path).await;
-        if self.config.runtime_dir.exists() {
-            tokio::fs::remove_dir_all(&self.config.runtime_dir)
-                .await
-                .map_err(|source| VmError::Io {
-                    operation: "remove VM runtime directory",
-                    source,
-                })?;
+    async fn cleanup_runtime_dir(&mut self) -> Result<(), VmError> {
+        if !self.runtime_prepared {
+            return Ok(());
         }
+        if let Err(source) = tokio::fs::remove_file(&self.config.qmp.socket_path).await
+            && source.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(VmError::Io {
+                operation: "remove QMP socket",
+                source,
+            });
+        }
+        if let Err(source) = tokio::fs::remove_dir(&self.config.runtime_dir).await
+            && !matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            return Err(VmError::Io {
+                operation: "remove VM runtime directory",
+                source,
+            });
+        }
+        self.runtime_prepared = false;
         Ok(())
     }
 
@@ -510,12 +549,22 @@ impl VmSupervisor {
         qmp.execute(command, arguments, timeout).await
     }
 
-    async fn terminate_owned_child(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ =
-                tokio::time::timeout(self.config.timeouts.force_kill_timeout, child.wait()).await;
+    async fn terminate_owned_child(&mut self) -> Result<(), VmError> {
+        if let Some(child) = self.child.as_mut() {
+            let timeout = self.config.timeouts.force_kill_timeout;
+            tokio::time::timeout(timeout, child.kill())
+                .await
+                .map_err(|_| VmError::ShutdownTimeout {
+                    timeout,
+                    detail: "waiting for the owned QEMU child to exit".into(),
+                })?
+                .map_err(|source| VmError::Io {
+                    operation: "terminate and reap QEMU child",
+                    source,
+                })?;
+            self.child = None;
         }
+        Ok(())
     }
 
     async fn shutdown_qmp(&mut self) {
@@ -528,7 +577,9 @@ impl VmSupervisor {
 
 impl Drop for VmSupervisor {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.config.qmp.socket_path);
+        if self.runtime_prepared {
+            let _ = std::fs::remove_file(&self.config.qmp.socket_path);
+        }
     }
 }
 
@@ -570,6 +621,7 @@ pub async fn verify_qemu_clipboard_support(qemu_binary: &Path) -> Result<(), VmE
         Duration::from_secs(5),
         Command::new(qemu_binary)
             .args(["-chardev", "help"])
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -612,6 +664,7 @@ pub async fn verify_qemu_clipboard_support(qemu_binary: &Path) -> Result<(), VmE
         Duration::from_secs(5),
         Command::new(qemu_binary)
             .args(["-chardev", "qemu-vdagent,help"])
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -818,6 +871,59 @@ mod tests {
         assert!(!runtime_dir.exists());
 
         let _ = qmp_srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_snapshot_before_qmp_reaps_child() -> Result<(), Box<dyn std::error::Error>> {
+        let ws = TestWorkspace::new("early-stop")?;
+        let marker = ws.root.join("launched");
+        let bin = ws.write_fake_binary(
+            "fake-qemu.sh",
+            &format!("touch '{}'\nexec sleep 60", marker.display()),
+        )?;
+        let mut cfg = ws.vm_config(bin);
+        cfg.disk.snapshot_mode = true;
+        let mut supervisor = VmSupervisor::new(cfg)?;
+        tokio::select! {
+            result = supervisor.start() => return Err(format!("unexpected start result: {result:?}").into()),
+            () = async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        let pid = supervisor.status().pid.ok_or("expected a running child")?;
+        assert!(!supervisor.status().qmp_connected);
+        assert_eq!(
+            supervisor.abort_startup().await?,
+            ShutdownOutcome::ForcedKill
+        );
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!supervisor.config().runtime_dir.exists());
+        assert_eq!(
+            supervisor.shutdown().await?,
+            ShutdownOutcome::AlreadyStopped
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_launch_preserves_existing_socket() -> Result<(), Box<dyn std::error::Error>> {
+        let ws = TestWorkspace::new("occupied")?;
+        let cfg = ws.vm_config(ws.write_fake_binary("fake-qemu.sh", "exit 1")?);
+        std::fs::create_dir(&cfg.runtime_dir)?;
+        let socket = cfg.qmp.socket_path.clone();
+        let _listener = UnixListener::bind(&socket)?;
+        drop(VmSupervisor::new(cfg.clone())?);
+        let mut supervisor = VmSupervisor::new(cfg)?;
+        assert!(matches!(
+            supervisor.start().await,
+            Err(VmError::InvalidConfig { .. })
+        ));
+        supervisor.abort_startup().await?;
+        drop(supervisor);
+        tokio::net::UnixStream::connect(socket).await?;
         Ok(())
     }
 

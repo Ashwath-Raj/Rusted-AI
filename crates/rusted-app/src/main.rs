@@ -60,18 +60,23 @@ fn main() -> anyhow::Result<()> {
         return rusted_app::desktop::run_desktop_with_splash(options.config_path, tokio_rt);
     }
 
-    let runtime = tokio_rt.block_on(rusted_app::ApplicationRuntime::start(
-        options.config_path.as_deref(),
-    ))?;
-    let bind_addr = runtime.api_handler().bind_config().socket_addr();
-
-    info!(
-        subsystems = runtime.scaffold_inventory().len(),
-        bind_addr = %bind_addr,
-        "RUSTED AI runtime ready; serving Control Room on loopback"
-    );
-
     tokio_rt.block_on(async move {
+        let mut stop = std::pin::pin!(rusted_app::shutdown_signal()?);
+        let Some(runtime) = rusted_app::ApplicationRuntime::start_interruptible(
+            options.config_path.as_deref(),
+            &|_| {},
+            &mut stop,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        info!(
+            subsystems = runtime.scaffold_inventory().len(),
+            bind_addr = %runtime.api_handler().bind_config().socket_addr(),
+            "RUSTED AI runtime ready; serving Control Room on loopback"
+        );
+
         #[cfg(feature = "axum-server")]
         {
             tokio::select! {
@@ -81,16 +86,12 @@ fn main() -> anyhow::Result<()> {
                         return Err(err);
                     }
                 }
-                sig_res = tokio::signal::ctrl_c() => {
-                    sig_res.context("failed waiting for shutdown signal")?;
-                }
+                () = &mut stop => {}
             }
         }
         #[cfg(not(feature = "axum-server"))]
         {
-            tokio::signal::ctrl_c()
-                .await
-                .context("failed waiting for shutdown signal")?;
+            stop.await;
         }
 
         info!("shutdown signal received; draining active tasks");

@@ -76,6 +76,16 @@ A test result used to mark a feature `Verified` must record:
 - Run enough repetitions to report median and spread; do not report a single best run as typical performance.
 - Compare like-for-like hardware, runtime version, model revision, context length, and image resolution.
 
+## Interrupting a guest boot
+
+Run the following test on a Linux KVM host with QEMU, OpenSSH, the provisioned Ubuntu image and guest overlay. Run it alone because it sends real process signals to its test executable.
+
+```sh
+cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --ignored --nocapture --test-threads=1
+```
+
+The test uses three disposable snapshots, a restricted user network and a private QMP socket. A loopback listener holds the OpenSSH probe before authentication without using guest credentials. For each of SIGINT, SIGTERM and SIGHUP the test requires a live QEMU PID and a connected QMP session before interruption, then checks that the PID, socket and ephemeral directory disappear and the SSH connection closes. It reuses the same paths for the next boot. The default supervisor tests cover cancellation before QMP negotiation and refusal of an occupied socket.
+
 ## Guest file acceptance
 
 Use one runtime with a disposable snapshot and its own database, QMP socket and artifact directory. Provision the private TAP, pinned SSH identity and guest agent first. The model directory must contain the E2B GGUF, matching BF16 projector and local metadata paths specified by the runtime config. Under `[vm]` set `snapshot_mode = true`, `network_egress_enabled = false` and `require_guest_write_approval = true`. Use a fresh relative filename on every run.
