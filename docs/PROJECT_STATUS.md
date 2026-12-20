@@ -5,7 +5,7 @@
 
 ## Current evidence · 2026-12-20
 
-- **Control Room and CUDA** through `ed78677`. [Browser and GPU evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md) covers the responsive panels, session recovery, persisted task history, native CUDA proposals, operator review and rejection. The workspace suite passed 207 tests with 12 ignored. Live combined CUDA and guest execution still requires a launch from an Ubuntu terminal able to run the firewall helper.
+- **Control Room and CUDA** through `ed78677`. [Browser and GPU evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md) covers the responsive panels, session recovery, persisted task history, native CUDA proposals, operator review and rejection. The workspace suite passed 207 tests with 12 ignored. The [combined CUDA and guest test](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#combined-cuda-and-qemu-acceptance--passed) passed for task `task-1797757243-1`. The browser, SQLite and SSE agreed on completion after 34 matching bytes and one explicitly approved write.
 
 M1–M6 remain **In Progress** overall. [Acceptance evidence and execution log](ACCEPTANCE_2026-12-19.md) cover code through `7a18d04`. The [audit](../PROJECT_AUDIT.md) describes the baseline defects. Earlier entries below are historical.
 

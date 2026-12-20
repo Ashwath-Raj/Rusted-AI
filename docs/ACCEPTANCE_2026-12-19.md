@@ -134,7 +134,7 @@ cargo test --release --locked -j1 -p rusted-inference --features cuda --test gem
 | Browser proposal | 4967 | 3384 |
 | Red image | 5019 | 2883 |
 
-During a separate weather-tool rerun, 31 nvidia-smi samples peaked at 4309 MiB total device memory and 25% GPU utilization. The model generated one validated native call in 2090 ms. The CUDA application and live guest were not tested together.
+During a separate weather-tool rerun, 31 nvidia-smi samples peaked at 4309 MiB total device memory and 25% GPU utilization. The model generated one validated native call in 2090 ms. The subsequent [combined guest run](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md) passed on December 20.
 
 The duplicate default-target CPU build was stopped after the separate CPU workspace build succeeded. Use the tested binary in `target/acceptance-cpu/release`. The native smoke on this release finished loading both pages and exited successfully. The private model-only configuration used unprovisioned VM paths and a fresh working directory. The guest profile used a snapshot, disabled egress and required write review.
 
