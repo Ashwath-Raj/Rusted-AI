@@ -12,6 +12,9 @@ use rusted_types::{
 use rusted_vm::{GuestRuntimeClient, sha256_hex};
 use serde_json::json;
 
+mod web;
+mod xedit;
+const CLICK: &str = "guest_gui_click";
 const EDITOR: &str = "GNU nano";
 const OPEN: &str = "guest_editor_open";
 const TYPE: &str = "guest_editor_type";
@@ -28,6 +31,8 @@ enum State {
     Selection,
     Copied,
     Material,
+    Toolbar,
+    Focus,
     Blank,
     Review,
     Draft,
@@ -38,6 +43,8 @@ enum State {
 
 pub(crate) struct Research {
     goal: String,
+    web: Option<web::Comparison>,
+    controls: Option<xedit::Controls>,
     state: State,
     url: String,
     path: String,
@@ -172,9 +179,12 @@ async fn vacant(vm: &dyn GuestRuntimeClient, path: &str) -> bool {
 
 // Recheck even after waiting for a decision. Only the restricted editor may
 // receive text. Never type into a shell, even if its terminal looks similar.
-pub(crate) async fn editor_ready(vm: &dyn GuestRuntimeClient, path: &str) -> bool {
+pub(crate) async fn editor_ready(vm: &dyn GuestRuntimeClient, path: &str, graphical: bool) -> bool {
     if !vacant(vm, path).await {
         return false;
+    }
+    if graphical {
+        return xedit::ready(vm, path).await;
     }
     let Some(id) = active(vm).await else {
         return false;
@@ -238,14 +248,18 @@ async fn measure(
     if width < 100 || height < 100 || x + width > frame.width() || y + height > frame.height() {
         return Err("Incomplete application frame".into());
     }
-    let top = if editor { y + height - 48 } else { y };
+    let top = if editor && win.class != "Xedit" {
+        y + height - 48
+    } else {
+        y
+    };
     let strip = image::imageops::crop_imm(&frame, x, top, width, 48).to_image();
     win.stamp.landmarks =
         image::imageops::resize(&strip, 16, 7, image::imageops::FilterType::Triangle)
             .pixels()
             .map(|p| ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 24) as u8)
             .collect();
-    if editor {
+    if editor && win.class != "Xedit" {
         let revision = query(vm, "stat", &["-Lc", "%s:%Y", "/usr/bin/nano"])
             .await
             .unwrap_or_default();
@@ -277,16 +291,26 @@ fn client_region(shot: &ImageInput, win: &Window, dialog: bool) -> Result<ImageI
 impl Research {
     pub(crate) fn new(goal: &str) -> Option<Self> {
         let g = words(goal).join(" ");
-        if !(g.contains("research") || g.contains("look up") || g.contains("find information"))
-            || !g.contains("summar")
-            || !g.contains("save")
-            || !g.contains("editor")
-            || !g.contains("browser")
+        let comparison =
+            (g.contains("compare") || g.contains("multiple sources") || g.contains("two sources"))
+                && (g.contains("web") || g.contains("browser"))
+                && g.contains("summar")
+                && g.contains("save");
+        if !comparison
+            && (!(g.contains("research")
+                || g.contains("look up")
+                || g.contains("find information"))
+                || !g.contains("summar")
+                || !g.contains("save")
+                || !g.contains("editor")
+                || !g.contains("browser"))
         {
             return None;
         }
         Some(Self {
             goal: goal.into(),
+            web: comparison.then(web::Comparison::default),
+            controls: None,
             state: State::Source,
             url: String::new(),
             path: String::new(),
@@ -305,12 +329,44 @@ impl Research {
         })
     }
 
+    fn identity(&self) -> (&'static str, String, &'static str) {
+        if self.web.is_some() {
+            (
+                web::EDITOR,
+                sha256_hex(b"web-comparison/xedit/v1"),
+                web::TYPE,
+            )
+        } else {
+            (EDITOR, intent(), TYPE)
+        }
+    }
+
+    fn point(&self) -> Option<(u32, u32)> {
+        let controls = self.controls.as_ref()?;
+        match self.state {
+            State::Focus => Some(controls.focus()),
+            State::Draft => controls.save,
+            _ => None,
+        }
+    }
+
+    async fn browser_matches(&self, vm: &dyn GuestRuntimeClient) -> bool {
+        match &self.web {
+            Some(web) => web.ready(vm).await.is_some(),
+            None => match self.topic() {
+                Ok(topic) => page_ready(vm, &topic).await,
+                Err(_) => false,
+            },
+        }
+    }
+
     pub(crate) fn recall(&mut self, traces: Vec<WorkflowTrace>) {
+        let (app, digest, typing) = self.identity();
         self.prior = traces.into_iter().find_map(|w| {
             let d = w.desktop?;
-            (d.intent == intent()
-                && d.application == EDITOR
-                && w.steps.iter().any(|s| s == TYPE)
+            (d.intent == digest
+                && d.application == app
+                && w.steps.iter().any(|s| s == typing)
                 && w.steps.last()?.as_str() == READ)
                 .then_some((w.task_id, d))
         });
@@ -335,7 +391,21 @@ impl Research {
     // catalog is available throughout. Withhold a rejected tool for this
     // state only, without replaying or synthesizing any operation.
     fn context(&self) -> String {
+        if let Some(w) = &self.web {
+            match self.state {
+                State::Source if w.subject.is_empty()=>return "No web search or document yet. Search phrases are plain topic words.".into(),
+                State::Source=>return w.status(),
+                State::Page=>return "Brave foreground page loaded. Evidence requires full page text. No text selected yet.".into(),
+                State::Material=>return "Two independent pages read. Xedit installed. No document exists.".into(),
+                State::Blank=>return format!("Empty Xedit file {}. Write a short comparison about {}. Attribute details from both pages explicitly using the labels Source A and Source B. Name the topic, compare what the pages say, paraphrase and preserve qualifiers. One printable ASCII paragraph, 35-65 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.path,w.subject,self.material),
+                State::Draft|State::Focus=>if let Some((x,y))=self.point(){return format!("Xedit {}. Measured {} center x={x}, y={y}.",self.path,if self.state==State::Draft{"Save button, unsaved changes"}else{"empty text area, focus unconfirmed"});},
+                State::ReadBack=>return "Read the visible text editor. Transcribe the first two sentences of the document exactly. Answer NONE if unreadable.".into(),
+                _=>{}
+            }
+        }
         match self.state {
+            State::Toolbar=>"Transcribe all visible button labels in order, separated by spaces. Only the button words.".into(),
+            State::Focus=>"No identified editor control.".into(),
             State::Source => "New task. No browser evidence or document yet.".into(),
             State::Loading => "Navigation submitted. Page readiness unknown.".into(),
             State::Page => "Brave article in foreground. No source text collected. No selection.".into(),
@@ -355,9 +425,16 @@ impl Research {
     fn catalog(&self, tools: &[ToolDefinition]) -> Vec<ToolDefinition> {
         if matches!(
             self.state,
-            State::Transcribe | State::ReadBack | State::Review
+            State::Transcribe | State::ReadBack | State::Review | State::Toolbar
         ) {
             return vec![];
+        }
+        if let Some((x, y)) = self.point() {
+            return tools
+                .iter()
+                .filter(|t| t.name == CLICK)
+                .map(|t| crate::app_learning::menu::click_definition(t, x, y))
+                .collect();
         }
         let mut defs: Vec<_> = tools
             .iter()
@@ -393,6 +470,34 @@ impl Research {
             ToolDefinition::new(TYPE,"Type a summary in the open guest document.",json!({"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]})),
             ToolDefinition::new(CLIP,"Read article text copied in Brave.",json!({"type":"object","properties":{}})),
         ]);
+        if let Some(w) = &self.web {
+            for d in &mut defs {
+                match d.name.as_str() {
+                    OPEN => {
+                        d.name = web::OPEN.into();
+                        d.description =
+                            "Open a new Xedit .txt document, simple bare filename.".into();
+                    }
+                    TYPE => {
+                        d.name = web::TYPE.into();
+                        d.description =
+                            "Type a comparison paragraph into the open Xedit file.".into();
+                    }
+                    "guest_browser_open" => {
+                        d.description =
+                            "Visit one exact unused search result link in Brave.".into();
+                        d.parameters_schema = json!({"type":"object","properties":{"url":{"type":"string","enum":w.options()}},"required":["url"]});
+                    }
+                    "guest_screenshot" => {
+                        d.description = "Observe a newly loaded page in Brave.".into()
+                    }
+                    _ => {}
+                }
+            }
+            if w.subject.is_empty() {
+                defs.push(ToolDefinition::new(web::SEARCH,"Search the public web in Brave using a short topic query.",json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})));
+            }
+        }
         defs.retain(|d| {
             // During write-out the only safe input surface is the dialog.
             if self.state == State::Filename {
@@ -402,7 +507,12 @@ impl Research {
                 return false;
             }
             match d.name.as_str() {
-                "guest_browser_open" => self.url.is_empty(),
+                "guest_browser_open" => self.web.as_ref().map_or(self.url.is_empty(), |w| {
+                    self.state == State::Source && !w.subject.is_empty()
+                }),
+                web::OPEN => self.path.is_empty(),
+                web::TYPE => self.draft.is_empty(),
+                "guest_gui_press_key" if self.web.is_some() => false,
                 "guest_screenshot" => {
                     self.shot.is_none()
                         || self.state == State::Loading
@@ -435,6 +545,7 @@ impl Research {
         if self.attempts > 0 {
             prompt.push_str(match self.state {
                 State::Blank => "\nPrevious draft failed source or format checks. Use only the clearest supported facts in the opening passage. Avoid unqualified claims.",
+                State::Source if self.web.is_some()=>"\nUse only the requested topic or a complete displayed link.",
                 State::Source => {
                     "\nOnly English Wikipedia article URLs matching the topic can be approved."
                 }
@@ -449,7 +560,10 @@ impl Research {
                 _ => "\nPrevious proposal failed validation. Check the path and arguments.",
             });
         }
-        let blind = matches!(self.state, State::ReadBack | State::Transcribe);
+        let blind = matches!(
+            self.state,
+            State::ReadBack | State::Transcribe | State::Toolbar
+        );
         let mut user = InferenceMessage::text(
             InferenceRole::User,
             if blind || matches!(self.state, State::Filename | State::Review) {
@@ -458,7 +572,11 @@ impl Research {
                 format!("Task: {}\nCurrent state: {prompt}", self.goal)
             },
         );
-        if (blind || self.state == State::Filename)
+        if self.state == State::Toolbar
+            && let Some(c) = &self.controls
+        {
+            user.images.push(c.strip.clone());
+        } else if (blind || self.state == State::Filename)
             && let Some(shot) = &self.shot
         {
             user.images.push(shot.clone());
@@ -492,6 +610,21 @@ impl Research {
     }
 
     fn compatible(&self, tool: &str) -> bool {
+        if let Some(w) = &self.web {
+            match self.state {
+                State::Source => {
+                    return if w.subject.is_empty() {
+                        tool == web::SEARCH
+                    } else {
+                        tool == "guest_browser_open"
+                    };
+                }
+                State::Focus | State::Draft => return tool == CLICK,
+                State::Material => return tool == web::OPEN,
+                State::Blank => return tool == web::TYPE,
+                _ => {}
+            }
+        }
         matches!(
             (self.state, tool),
             (State::Source, "guest_browser_open")
@@ -516,6 +649,9 @@ impl Research {
     }
 
     fn topic(&self) -> Result<String, String> {
+        if let Some(w) = &self.web {
+            return Ok(w.subject.clone());
+        }
         title(&self.url, &self.goal).ok_or_else(|| "Article must match the research subject".into())
     }
 
@@ -524,6 +660,23 @@ impl Research {
         vm: &dyn GuestRuntimeClient,
         r: &mut InferenceResponse,
     ) -> Result<Decision, String> {
+        if self.state == State::Toolbar {
+            if !r.tool_proposals.is_empty() {
+                return Err("Input during toolbar inspection".into());
+            }
+            if !self.controls.as_mut().is_some_and(|c| c.read(&r.content)) {
+                self.attempts += 1;
+                if self.attempts > 2 {
+                    return Err("No unambiguous visible Save control".into());
+                }
+                return Ok(Decision::Inspect("Unreadable editor toolbar".into()));
+            }
+            self.state = State::Focus;
+            self.attempts = 0;
+            return Ok(Decision::Inspect(
+                "Mapped Xedit controls from current labels and geometry".into(),
+            ));
+        }
         if self.state == State::Review {
             // The verifier has no tools. Only an unchanged original proposal
             // can enter the normal validation and approval pipeline.
@@ -588,6 +741,18 @@ impl Research {
                 self.url,
                 self.draft
             );
+            let report = if let Some(w) = &self.web {
+                format!(
+                    "Verified {} ({} bytes, SHA-256 {}) in Xedit and by exact guest read-back.\n{}\n\n{}",
+                    self.path,
+                    self.draft.len(),
+                    sha256_hex(self.draft.as_bytes()),
+                    w.citations(),
+                    self.draft
+                )
+            } else {
+                report
+            };
             self.summary = Some(report.clone());
             return Ok(Decision::Verified(report));
         }
@@ -616,7 +781,48 @@ impl Research {
         {
             return Err("Foreground window changed".into());
         }
+        if let Some((x, y)) = self.point() {
+            let coord = |k: &str| call.arguments.get(k).and_then(|n| n.as_u64());
+            if call.tool_name != CLICK
+                || coord("x") != Some(x.into())
+                || coord("y") != Some(y.into())
+                || !matches!(arg("button"), "" | "left")
+            {
+                self.attempts += 1;
+                if self.attempts > 2 {
+                    return Err("Unconfirmed Xedit click".into());
+                }
+                return Ok(Decision::Inspect(
+                    "Click outside measured control rejected before dispatch".into(),
+                ));
+            }
+            if !editor_ready(vm, &self.path, true).await {
+                return Err("Xedit or document changed".into());
+            }
+            let win = self.window.as_ref().ok_or("Missing editor window")?;
+            self.actions.push(action_for(call, win.stamp.clone()));
+            return Ok(Decision::Dispatch);
+        }
         match self.state {
+            State::Source if self.web.is_some() => {
+                let w = self.web.as_mut().ok_or("Missing web evidence")?;
+                let ok = call.arguments.len() == 1
+                    && if w.subject.is_empty() {
+                        w.search(&self.goal, arg("query"))
+                    } else {
+                        w.choose(arg("url"))
+                    };
+                if !ok {
+                    self.attempts += 1;
+                    if self.attempts > 2 {
+                        return Err("No eligible query or live result link".into());
+                    }
+                    return Ok(Decision::Inspect(
+                        "Unrelated query or unobserved destination rejected before navigation"
+                            .into(),
+                    ));
+                }
+            }
             State::Source => {
                 if title(arg("url"), &self.goal).is_none() {
                     self.attempts += 1;
@@ -645,10 +851,10 @@ impl Research {
                     return Err("Unsafe or unexpected editor/browser shortcut".into());
                 }
                 if self.state == State::Draft {
-                    if !editor_ready(vm, &self.path).await {
+                    if !editor_ready(vm, &self.path, self.web.is_some()).await {
                         return Err("Editor or destination changed before save".into());
                     }
-                } else if !page_ready(vm, &self.topic()?).await {
+                } else if !self.browser_matches(vm).await {
                     return Err("Browser changed before collecting evidence".into());
                 }
                 if self.prior.is_some() {
@@ -661,7 +867,7 @@ impl Research {
                 self.actions.push(action);
             }
             State::Copied => {
-                if !page_ready(vm, &self.topic()?).await || !call.arguments.is_empty() {
+                if !self.browser_matches(vm).await || !call.arguments.is_empty() {
                     return Err("No bounded article selection".into());
                 }
             }
@@ -681,6 +887,7 @@ impl Research {
                 if arg("path") != self.path
                     || !text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
                     || !text.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    || self.web.as_ref().is_some_and(|w| !w.compared(text))
                     || !supported(text, &self.topic()?, &self.material)
                 {
                     self.attempts += 1;
@@ -711,7 +918,7 @@ impl Research {
                     }
                     return Err("Cannot confirm filename".into());
                 }
-                if !editor_ready(vm, &self.path).await {
+                if !editor_ready(vm, &self.path, self.web.is_some()).await {
                     return Err("Editor or destination changed at filename prompt".into());
                 }
             }
@@ -743,7 +950,7 @@ impl Research {
         if result.tool_name == "guest_screenshot" && self.state == State::Page {
             let current = measure(vm, shot()?, false).await?;
             if self.window.as_ref().is_none_or(|old| old.id != current.id)
-                || !page_ready(vm, &self.topic()?).await
+                || !self.browser_matches(vm).await
             {
                 return Err("Browser changed before reading".into());
             }
@@ -763,7 +970,17 @@ impl Research {
         self.state = match self.state {
             State::Source => State::Loading,
             State::Loading => {
-                if !page_ready(vm, &self.topic()?).await {
+                let ready = if let Some(w) = &mut self.web {
+                    if let Some(title) = w.ready(vm).await {
+                        w.title = title;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.browser_matches(vm).await
+                };
+                if !ready {
                     self.attempts += 1;
                     if self.attempts > 5 {
                         return Err(
@@ -773,6 +990,7 @@ impl Research {
                     return Ok(());
                 }
                 self.attempts = 0;
+                self.unreadable = self.web.is_some();
                 self.window = Some(measure(vm, shot()?, false).await?);
                 State::Page
             }
@@ -788,6 +1006,16 @@ impl Research {
                 shot()?;
                 State::Copied
             }
+            State::Copied if self.web.is_some() => {
+                let w = self.web.as_mut().ok_or("Missing comparison")?;
+                self.window = None;
+                if w.collect(observed()?)? {
+                    self.material = w.material();
+                    State::Material
+                } else {
+                    State::Source
+                }
+            }
             State::Copied => {
                 self.material = excerpt(observed()?, &self.topic()?)
                     .ok_or("No matching article paragraphs copied from Brave")?;
@@ -795,10 +1023,30 @@ impl Research {
                 State::Material
             }
             State::Material => {
-                if !editor_ready(vm, &self.path).await {
+                if !editor_ready(vm, &self.path, self.web.is_some()).await {
                     return Err("No new restricted editor at the requested filename".into());
                 }
-                self.window = Some(measure(vm, shot()?, true).await?);
+                let win = measure(vm, shot()?, true).await?;
+                if self.web.is_some() {
+                    self.controls = Some(
+                        xedit::Controls::inspect(vm, &win, shot()?)
+                            .await
+                            .ok_or("Cannot identify Xedit toolbar and text pane")?,
+                    );
+                }
+                self.window = Some(win);
+                if self.web.is_some() {
+                    State::Toolbar
+                } else {
+                    State::Blank
+                }
+            }
+            State::Focus => {
+                if !editor_ready(vm, &self.path, true).await {
+                    return Err("Xedit focus changed".into());
+                }
+                let win = self.window.as_ref().ok_or("Missing focused editor")?;
+                self.shot = Some(client_region(shot()?, win, false)?);
                 State::Blank
             }
             State::Blank => {
@@ -823,12 +1071,16 @@ impl Research {
                 State::Saved
             }
             State::Saved => {
+                if self.web.is_some() && observed()?.strip_suffix('\n') == Some(self.draft.as_str())
+                {
+                    self.draft.push('\n');
+                }
                 if observed()?.as_bytes() != self.draft.as_bytes() {
                     return Err("Saved document differs from approved text".into());
                 }
                 State::ReadBack
             }
-            State::ReadBack | State::Transcribe | State::Review => {
+            State::ReadBack | State::Transcribe | State::Review | State::Toolbar => {
                 return Err("No action during visual verification".into());
             }
         };
@@ -854,8 +1106,8 @@ impl Research {
     pub(crate) fn observation(&self, evidence: &str) -> Option<AppWorkflow> {
         self.summary.as_ref()?;
         Some(AppWorkflow {
-            application: EDITOR.into(),
-            intent: intent(),
+            application: self.identity().0.into(),
+            intent: self.identity().1,
             actions: self.actions.clone(),
             source: self.prior.as_ref().map(|p| p.0.clone()),
             check: self.check,

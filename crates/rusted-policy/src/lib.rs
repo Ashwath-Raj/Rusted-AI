@@ -296,9 +296,12 @@ impl PolicyEngine {
                     requires_approval: false,
                 })
             }
-            "guest_editor_open" | "guest_editor_type" => {
+            "guest_editor_open" | "guest_editor_type" | "guest_xedit_open" | "guest_xedit_type" => {
                 require_non_empty_string(proposal, "path")?;
-                let typing = proposal.tool_name == "guest_editor_type";
+                let typing = matches!(
+                    proposal.tool_name.as_str(),
+                    "guest_editor_type" | "guest_xedit_type"
+                );
                 capabilities.insert(Capability::GuestGuiObserve);
                 capabilities.insert(Capability::GuestGuiInput);
                 capabilities.insert(Capability::GuestRead);
@@ -449,7 +452,7 @@ impl PolicyEngine {
                     requires_approval: true,
                 })
             }
-            "guest_browser_search_images" => {
+            "guest_browser_search_images" | "guest_browser_search_web" => {
                 require_non_empty_string(proposal, "query")?;
                 capabilities.insert(Capability::GuestGuiInput);
                 capabilities.insert(Capability::GuestGuiObserve);

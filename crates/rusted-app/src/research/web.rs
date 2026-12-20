@@ -1,0 +1,374 @@
+//! Public web evidence from the user's visible Brave session. Search hits
+//! are navigation candidates only. Never use their snippets as sources.
+use super::{active, query, words};
+use rusted_vm::GuestRuntimeClient;
+
+pub(super) const SEARCH: &str = "guest_browser_search_web";
+pub(super) const OPEN: &str = "guest_xedit_open";
+pub(super) const TYPE: &str = "guest_xedit_type";
+pub(super) const EDITOR: &str = "Xedit";
+
+#[derive(Default)]
+pub(super) struct Comparison {
+    pub subject: String,
+    hits: Vec<String>,
+    tried: Vec<String>,
+    sources: Vec<(String, String)>,
+    pub current: String,
+    pub title: String,
+    pub previous: String,
+}
+
+fn publisher(url: &str) -> Option<String> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    let mut labels = host.rsplit('.');
+    let suffix = labels.next()?;
+    if suffix.len() < 2
+        || !suffix.bytes().all(|b| b.is_ascii_alphabetic())
+        || host.split('.').any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || l.starts_with('-')
+                || l.ends_with('-')
+                || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || matches!(
+            suffix,
+            "internal" | "localhost" | "onion" | "local" | "lan" | "home" | "test" | "invalid"
+        )
+        || path.is_empty()
+        || path.contains("..")
+        || path.len() > 180
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+        || [
+            ".zip", ".pdf", ".exe", ".doc", ".jpg", ".png", ".mp4", ".dmg", ".deb",
+        ]
+        .iter()
+        .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+    {
+        return None;
+    }
+    let mut name = labels.next()?;
+    if suffix.len() == 2 && matches!(name, "co" | "com" | "org" | "gov" | "edu" | "ac" | "net") {
+        name = labels.next()?;
+    }
+    if matches!(
+        name,
+        "wikipedia"
+            | "wikimedia"
+            | "duckduckgo"
+            | "youtube"
+            | "facebook"
+            | "instagram"
+            | "reddit"
+            | "tiktok"
+            | "google"
+            | "bing"
+            | "localhost"
+            | "nip"
+            | "sslip"
+    ) {
+        return None;
+    }
+    Some(name.into())
+}
+
+// DuckDuckGo Lite places the destination on its own line in copied results.
+// Require a complete path. A shortened display URL is not safe to reconstruct.
+fn candidates(page: &str) -> Vec<String> {
+    let mut found = vec![];
+    if !page.to_ascii_lowercase().contains("duckduckgo") {
+        return found;
+    }
+    for raw in page.lines().map(str::trim) {
+        let raw = raw.strip_prefix("https://").unwrap_or(raw);
+        let Some((host, path)) = raw.split_once('/') else {
+            continue;
+        };
+        let url = format!("https://{}/{path}", host.to_ascii_lowercase());
+        if publisher(&url).is_some() && !found.contains(&url) {
+            found.push(url);
+        }
+        if found.len() >= 24 {
+            break;
+        }
+    }
+    found
+}
+
+fn passage(page: &str, subject: &str) -> Option<String> {
+    let mut parts = vec![];
+    for line in page.lines().map(str::trim) {
+        let lower = line.to_lowercase();
+        if line.len() < 65
+            || line.split_whitespace().count() < 10
+            || line.contains("://")
+            || [
+                "cookie",
+                "privacy policy",
+                "all rights reserved",
+                "sign up",
+                "subscribe",
+                "javascript",
+                "access denied",
+                "captcha",
+                "accept all",
+                "advertisement",
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
+            || !lower.contains(subject)
+        {
+            continue;
+        }
+        if !parts.contains(&line) {
+            parts.push(line);
+        }
+        if parts.len() >= 5 {
+            break;
+        }
+    }
+    let text = parts
+        .join(" ")
+        .split_whitespace()
+        .take(130)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.len() < 140 {
+        return None;
+    }
+    Some(text.chars().take(780).collect())
+}
+
+impl Comparison {
+    pub fn search(&mut self, goal: &str, phrase: &str) -> bool {
+        let goal = words(goal);
+        let terms = words(phrase);
+        if phrase.len() > 128
+            || phrase.is_empty()
+            || !phrase
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -".contains(c))
+        {
+            return false;
+        }
+        let Some(subject) = terms
+            .iter()
+            .map(|t| t.trim_end_matches('s'))
+            .filter(|s| {
+                s.len() >= 3
+                    && !matches!(
+                        *s,
+                        "web"
+                            | "open"
+                            | "compare"
+                            | "comparison"
+                            | "summary"
+                            | "source"
+                            | "search"
+                            | "about"
+                            | "write"
+                            | "research"
+                            | "save"
+                            | "xedit"
+                            | "information"
+                            | "two"
+                            | "the"
+                            | "independent"
+                            | "editor"
+                            | "short"
+                            | "how"
+                            | "what"
+                            | "and"
+                            | "browser"
+                            | "multiple"
+                            | "different"
+                            | "using"
+                    )
+                    && goal.iter().any(|w| w.trim_end_matches('s') == *s)
+            })
+            .max_by_key(|s| s.len())
+        else {
+            return false;
+        };
+        self.subject = subject.to_string();
+        true
+    }
+    pub fn options(&self) -> Vec<String> {
+        let mut sites = Vec::new();
+        let mut options = Vec::new();
+        for link in &self.hits {
+            let Some(site) = publisher(link) else {
+                continue;
+            };
+            if sites.contains(&site)
+                || self.tried.contains(link)
+                || self
+                    .sources
+                    .iter()
+                    .any(|(url, _)| publisher(url).as_ref() == Some(&site))
+            {
+                continue;
+            }
+            sites.push(site);
+            options.push(link.clone());
+            if options.len() == 8 {
+                break;
+            }
+        }
+        options
+    }
+    pub fn choose(&mut self, url: &str) -> bool {
+        if !self.options().iter().any(|s| s == url) {
+            return false;
+        }
+        self.current = url.into();
+        self.tried.push(url.into());
+        self.previous = std::mem::take(&mut self.title);
+        true
+    }
+    pub fn status(&self) -> String {
+        format!(
+            "{} independent pages read. Search results with unused publishers (untrusted URLs, choose a relevant complete one verbatim):\n{}",
+            self.sources.len(),
+            self.options().join("\n")
+        )
+    }
+    pub async fn ready(&self, vm: &dyn GuestRuntimeClient) -> Option<String> {
+        let id = active(vm).await?;
+        let props = query(
+            vm,
+            "xprop",
+            &["-display", ":0", "-id", &id, "WM_CLASS", "_NET_WM_NAME"],
+        )
+        .await?;
+        let title = props
+            .lines()
+            .find(|l| l.starts_with("_NET_WM_NAME("))?
+            .split_once(" = ")?
+            .1
+            .to_ascii_lowercase();
+        if !props.contains("Brave-browser")
+            || title == self.previous
+            || title.contains("about:blank")
+            || title.contains("new tab")
+            || (self.current.is_empty() != title.contains("duckduckgo"))
+            || (!self.title.is_empty() && self.title != title)
+        {
+            return None;
+        }
+        Some(title)
+    }
+    pub fn more(&self) -> Result<(), String> {
+        if self.tried.len() >= 6 || self.options().is_empty() {
+            return Err(
+                "No more independent readable search results within the navigation budget".into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn collect(&mut self, page: &str) -> Result<bool, String> {
+        if self.current.is_empty() {
+            self.hits = candidates(page);
+            if self.options().len() < 2 {
+                return Err("Search results did not expose two full public article links".into());
+            }
+        } else if !page.to_ascii_lowercase().contains("at duckduckgo")
+            && let Some(text) = passage(page, &self.subject)
+            && !self.sources.iter().any(|(_, prior)| prior == &text)
+        {
+            self.sources.push((self.current.clone(), text));
+        }
+        if self.sources.len() == 2 {
+            return Ok(true);
+        }
+        self.more()?;
+        Ok(false)
+    }
+    pub fn material(&self) -> String {
+        self.sources
+            .iter()
+            .zip(["A", "B"])
+            .map(|((url, p), id)| {
+                format!("Source {id} ({}): {p}", publisher(url).unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn citations(&self) -> String {
+        self.sources
+            .iter()
+            .zip(["A", "B"])
+            .map(|((url, _), id)| format!("{id} {url}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn compared(&self, text: &str) -> bool {
+        if self.sources.len() != 2 {
+            return false;
+        }
+        let body = words(text);
+        let lower = text.to_lowercase();
+        let sites = self
+            .sources
+            .iter()
+            .filter_map(|(url, _)| publisher(url))
+            .collect::<Vec<_>>();
+        let named = sites.iter().all(|s| lower.contains(s))
+            || (lower.contains("source a") && lower.contains("source b"))
+            || (lower.contains("first") && lower.contains("second"));
+        let both = self.sources.iter().all(|(_, p)| {
+            words(p)
+                .iter()
+                .filter(|w| w.len() >= 4 && !w.contains(&self.subject))
+                .any(|w| body.contains(w))
+        });
+        named && both
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn visible_results_only_and_separate_publishers() -> Result<(), String> {
+        let mut w = Comparison::default();
+        assert!(w.search("Compare the impact of erosion", "erosion"));
+        assert!(!w.collect("DuckDuckGo\n  a.school.edu/erosion\nb.school.edu/land\nnews.org/soil\nfoo.co.uk/erosion")?);
+        assert!(!w.choose("https://invented.org/soil"));
+        assert!(w.choose("https://a.school.edu/erosion"));
+        let text = "Erosion can transport soil particles across large distances as water runs downhill. The effects of erosion can vary with rainfall, slope, vegetation and local geology.";
+        assert!(!w.collect(text)?);
+        assert!(!w.choose("https://b.school.edu/land"));
+        assert!(w.choose("https://news.org/soil"));
+        assert!(!w.collect(text)?);
+        assert!(w.choose("https://foo.co.uk/erosion"));
+        assert!(w.collect(&text.replace("soil", "mineral"))?);
+        assert!(!w.compared("Erosion transports particles."));
+        assert!(w.compared(
+            "Source A describes soil particles while Source B focuses on mineral particles."
+        ));
+        Ok(())
+    }
+    #[test]
+    fn do_not_repair_or_follow_unsafe_display_links() {
+        for link in [
+            "127.0.0.1/status",
+            "internal.local/status",
+            "en.wikipedia.org/wiki/Water",
+            "a.example.org/a...",
+            "a.example.org/a?next=1",
+            "a.example.org@b.com/path",
+            "a.example.org/../status",
+            "example.org/paper.pdf",
+            "localhost/admin",
+        ] {
+            assert!(candidates(&format!("DuckDuckGo\n{link}")).is_empty());
+        }
+        assert_eq!(
+            publisher("https://a.example.co.uk/guide").as_deref(),
+            Some("example")
+        );
+    }
+}

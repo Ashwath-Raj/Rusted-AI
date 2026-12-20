@@ -1229,7 +1229,10 @@ impl ToolDispatcher for ComposedToolDispatcher {
             });
         }
 
-        if call.proposal().tool_name == "guest_editor_type" {
+        if matches!(
+            call.proposal().tool_name.as_str(),
+            "guest_editor_type" | "guest_xedit_type"
+        ) {
             let path = call
                 .proposal()
                 .arguments
@@ -1239,6 +1242,7 @@ impl ToolDispatcher for ComposedToolDispatcher {
                 self.rt.block_on(crate::research::editor_ready(
                     self.backend.guest_client.as_ref(),
                     p,
+                    call.proposal().tool_name == "guest_xedit_type",
                 ))
             }) {
                 return Ok(ToolExecutionResult {
@@ -5187,6 +5191,7 @@ fn summarize_tool_target(proposal: &ToolProposal) -> String {
 fn is_gui_or_browser_tool(tool_name: &str) -> bool {
     tool_name.starts_with("guest_gui_")
         || tool_name.starts_with("guest_editor_")
+        || tool_name.starts_with("guest_xedit_")
         || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
@@ -6178,7 +6183,10 @@ async fn run_task_loop_inner(
                     || (write && (verified_write || contents != Some(expected)))
             });
             if (proposal.tool_name == "guest_app_open" && desktop.is_none())
-                || (proposal.tool_name.starts_with("guest_editor_") && research.is_none())
+                || ((proposal.tool_name.starts_with("guest_editor_")
+                    || proposal.tool_name.starts_with("guest_xedit_")
+                    || proposal.tool_name == "guest_browser_search_web")
+                    && research.is_none())
                 || invalid_goal
                 || (write
                     && (contents.is_none()

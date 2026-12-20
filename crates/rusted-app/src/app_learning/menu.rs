@@ -7,7 +7,7 @@ use rusted_types::{ImageInput, learning::MenuItem};
 
 /// Advertise only the freshly measured point. The controller still validates
 /// the model's actual arguments against the row before policy evaluation.
-pub(super) fn click_definition(
+pub(crate) fn click_definition(
     tool: &rusted_types::ToolDefinition,
     x: u32,
     y: u32,

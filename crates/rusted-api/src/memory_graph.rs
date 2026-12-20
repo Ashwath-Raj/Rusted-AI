@@ -98,7 +98,10 @@ impl Graph {
                 || format!("flow/{}", w.steps.join("/")),
                 |d| format!("flow/{app}/{}/{}", d.intent, w.steps.join("/")),
             );
-            let document = w.steps.iter().any(|s| s == "guest_editor_type")
+            let document = w
+                .steps
+                .iter()
+                .any(|s| matches!(s.as_str(), "guest_editor_type" | "guest_xedit_type"))
                 && w.steps.iter().any(|s| s == "guest_browser_open");
             let label = if document {
                 "Research → save summary".into()

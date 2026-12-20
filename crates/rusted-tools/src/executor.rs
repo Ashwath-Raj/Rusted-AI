@@ -233,6 +233,22 @@ impl GuestToolExecutor {
                 self.run_shell(step_id, "guest_shell", &req, deadline, cancel)
                     .await
             }
+            GuestToolRequest::GuestXeditOpen { path } => {
+                let req = GuestExecRequest {
+                    command: "setsid".into(),
+                    args: vec![
+                        "-f".into(),
+                        "xedit".into(),
+                        "-xrm".into(),
+                        "*editWindow.wrap: word".into(),
+                        path,
+                    ],
+                    working_dir: None,
+                    max_output_bytes: 4096,
+                };
+                self.run_shell(step_id, "guest_xedit_open", &req, deadline, cancel)
+                    .await
+            }
             GuestToolRequest::GuestEditorOpen { path } => {
                 // The guest agent sets cwd to the confined workspace. No shell is
                 // involved and the terminal exits with its sole child.
@@ -334,9 +350,27 @@ impl GuestToolExecutor {
                 )
                 .await
             }
+            GuestToolRequest::GuestBrowserSearchWeb { url } => {
+                self.run_browser_open(
+                    step_id,
+                    "guest_browser_search_web",
+                    Some(&url),
+                    Some("public web search"),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
             GuestToolRequest::GuestBrowserOpen { url, purpose, .. } => {
-                self.run_browser_open(step_id, url.as_ref(), purpose.as_deref(), deadline, cancel)
-                    .await
+                self.run_browser_open(
+                    step_id,
+                    "guest_browser_open",
+                    url.as_ref(),
+                    purpose.as_deref(),
+                    deadline,
+                    cancel,
+                )
+                .await
             }
             GuestToolRequest::GuestNetworkRequest {
                 method,
@@ -734,12 +768,12 @@ impl GuestToolExecutor {
     async fn run_browser_open(
         &self,
         step_id: &PlanStepId,
+        tool_name: &str,
         url: Option<&ValidatedHttpsUrl>,
         purpose: Option<&str>,
         deadline: Duration,
         cancel: &CancellationToken,
     ) -> ToolExecutionOutcome {
-        let tool_name = "guest_browser_open";
         if url.is_some() && matches!(self.backend.egress_state(), NetworkEgressState::Disabled) {
             let err = ToolError::PolicyDenied {
                 reason: "guest network egress is disabled by default policy".to_string(),
@@ -1199,9 +1233,12 @@ impl GuestToolExecutor {
     ) -> ToolExecutionOutcome {
         // A dispatched input can return before the compositor paints the new frame.
         // Keep the redraw allowance inside the cancellable observation deadline.
-        let redraw = if matches!(tool_name, "guest_app_open" | "guest_editor_open") {
+        let redraw = if matches!(
+            tool_name,
+            "guest_app_open" | "guest_editor_open" | "guest_xedit_open"
+        ) {
             Duration::from_millis(1600).min(self.observation_timeout / 2)
-        } else if tool_name == "guest_editor_type"
+        } else if matches!(tool_name, "guest_editor_type" | "guest_xedit_type")
             || (tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait")
         {
             Duration::from_millis(600).min(self.observation_timeout / 3)

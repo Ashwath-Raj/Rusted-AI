@@ -1,6 +1,6 @@
 //! Learn a checked path through a foreground X11 application. Only the inference
 //! engine proposes inputs. Stored actions are never converted into tool calls.
-mod menu;
+pub(crate) mod menu;
 use crate::discovery::{Decision, decode};
 use rusted_types::{
     ImageInput, InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole, TaskId,
@@ -218,14 +218,23 @@ pub(crate) async fn inspect(vm: &dyn GuestRuntimeClient, shot: &ImageInput) -> O
     if !rusted_tools::schema::valid_desktop_id(&class) {
         return None;
     }
-    let pid = properties
-        .lines()
-        .find(|l| l.starts_with("_NET_WM_PID("))?
-        .split_once(" = ")?
-        .1
-        .trim()
-        .parse::<u32>()
-        .ok()?;
+    let pid = if class == "Xedit" && !properties.contains("_NET_WM_PID(") {
+        // Classic Xt clients predate EWMH. Require an unambiguous process.
+        query(vm, "ps", &["-C", "xedit", "-o", "pid="])
+            .await?
+            .trim()
+            .parse::<u32>()
+            .ok()?
+    } else {
+        properties
+            .lines()
+            .find(|l| l.starts_with("_NET_WM_PID("))?
+            .split_once(" = ")?
+            .1
+            .trim()
+            .parse::<u32>()
+            .ok()?
+    };
     let flags = properties
         .lines()
         .find(|l| l.starts_with("_NET_WM_STATE("))

@@ -307,6 +307,60 @@ mod tests {
     }
 
     #[test]
+    fn web_search_and_xedit_stay_scoped() -> Result<(), Box<dyn std::error::Error>> {
+        let mut ctx = PolicyContext::with_standard_guest_capabilities();
+        let task = TaskId::new("browse")?;
+        let step = PlanStepId::new("collect")?;
+        let search = |phrase: &str| {
+            make_proposal("guest_browser_search_web", vec![("query", json!(phrase))])
+        };
+        let query = search("soil & clay");
+        assert!(matches!(
+            PolicyEngine::evaluate(&ctx, &task, &step, &query),
+            PolicyDecision::Denied { .. }
+        ));
+        ctx.allow_network_egress_via_approval = true;
+        let draft = make_proposal(
+            "guest_xedit_type",
+            vec![
+                ("path", json!("paper.txt")),
+                ("text", json!("A paragraph.")),
+            ],
+        );
+        for p in [&query, &draft] {
+            assert!(matches!(
+                PolicyEngine::evaluate(&ctx, &task, &step, p),
+                PolicyDecision::RequiresApproval { .. }
+            ));
+        }
+        let GuestToolRequest::GuestBrowserSearchWeb { url } =
+            GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &query)?)?
+        else {
+            return Err("expected web search".into());
+        };
+        assert_eq!(
+            url.as_str(),
+            "https://lite.duckduckgo.com/lite/?q=soil+%26+clay"
+        );
+        assert_eq!(
+            GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &draft)?)?.tool_name(),
+            "guest_xedit_type"
+        );
+        for p in [
+            search("a\nb"),
+            search(&"x".repeat(129)),
+            make_proposal("guest_xedit_open", vec![("path", json!("../bad.txt"))]),
+            make_proposal(
+                "guest_xedit_type",
+                vec![("path", json!("paper.txt")), ("text", json!("title\n"))],
+            ),
+        ] {
+            assert!(GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &p)?).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn editor_requires_scoped_approval_and_plain_text() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = PolicyContext::with_standard_guest_capabilities();
         let task = TaskId::new("research")?;
