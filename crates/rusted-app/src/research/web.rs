@@ -1,4 +1,4 @@
-//! Public web evidence from the user's visible Brave session. Search hits
+//! Public web evidence from the user's visible browser session. Search hits
 //! are navigation candidates only. Never use their snippets as sources.
 use super::{active, query, words};
 use rusted_vm::GuestRuntimeClient;
@@ -243,12 +243,24 @@ impl Comparison {
             self.options().join("\n")
         )
     }
-    pub async fn ready(&self, vm: &dyn GuestRuntimeClient) -> Option<String> {
+    pub async fn ready(
+        &self,
+        vm: &dyn GuestRuntimeClient,
+        browser: Option<&super::apps::Entry>,
+    ) -> Option<String> {
         let id = active(vm).await?;
         let props = query(
             vm,
             "xprop",
-            &["-display", ":0", "-id", &id, "WM_CLASS", "_NET_WM_NAME"],
+            &[
+                "-display",
+                ":0",
+                "-id",
+                &id,
+                "WM_CLASS",
+                "_NET_WM_PID",
+                "_NET_WM_NAME",
+            ],
         )
         .await?;
         let title = props
@@ -257,7 +269,11 @@ impl Comparison {
             .split_once(" = ")?
             .1
             .to_ascii_lowercase();
-        if !props.contains("Brave-browser")
+        let matches = match browser {
+            Some(b) => b.browser_active(vm, &id, &props).await,
+            None => props.contains("Brave-browser"),
+        };
+        if !matches
             || title == self.previous
             || title.contains("about:blank")
             || title.contains("new tab")

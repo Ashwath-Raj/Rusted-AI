@@ -233,6 +233,30 @@ impl GuestToolExecutor {
                 self.run_shell(step_id, "guest_shell", &req, deadline, cancel)
                     .await
             }
+            GuestToolRequest::GuestDocumentOpen { launcher, path } => {
+                self.launch_registered(step_id, &tool_name, launcher, path, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestBrowserIn { launcher, url, .. } => {
+                if matches!(self.backend.egress_state(), NetworkEgressState::Disabled) {
+                    return failed_outcome(
+                        step_id,
+                        &tool_name,
+                        ErrorCategory::Denied,
+                        "guest network egress is disabled".into(),
+                        None,
+                    );
+                }
+                self.launch_registered(
+                    step_id,
+                    &tool_name,
+                    launcher,
+                    url.as_str().to_owned(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
             GuestToolRequest::GuestXeditOpen { path } => {
                 let req = GuestExecRequest {
                     command: "setsid".into(),
@@ -564,6 +588,25 @@ impl GuestToolExecutor {
                 .await
             }
         }
+    }
+
+    async fn launch_registered(
+        &self,
+        step_id: &PlanStepId,
+        tool_name: &str,
+        launcher: String,
+        target: String,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> ToolExecutionOutcome {
+        let req = GuestExecRequest {
+            command: "setsid".into(),
+            args: vec!["-f".into(), "gio".into(), "launch".into(), launcher, target],
+            working_dir: None,
+            max_output_bytes: 4096,
+        };
+        self.run_shell(step_id, tool_name, &req, deadline, cancel)
+            .await
     }
 
     async fn run_shell(
@@ -1235,11 +1278,18 @@ impl GuestToolExecutor {
         // Keep the redraw allowance inside the cancellable observation deadline.
         let redraw = if matches!(
             tool_name,
-            "guest_app_open" | "guest_editor_open" | "guest_xedit_open"
+            "guest_app_open"
+                | "guest_editor_open"
+                | "guest_xedit_open"
+                | "guest_document_open"
+                | "guest_browser_search_in"
+                | "guest_browser_open_in"
         ) {
             Duration::from_millis(1600).min(self.observation_timeout / 2)
-        } else if matches!(tool_name, "guest_editor_type" | "guest_xedit_type")
-            || (tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait")
+        } else if matches!(
+            tool_name,
+            "guest_editor_type" | "guest_xedit_type" | "guest_document_type"
+        ) || (tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait")
         {
             Duration::from_millis(600).min(self.observation_timeout / 3)
         } else {

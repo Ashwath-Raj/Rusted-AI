@@ -296,11 +296,19 @@ impl PolicyEngine {
                     requires_approval: false,
                 })
             }
-            "guest_editor_open" | "guest_editor_type" | "guest_xedit_open" | "guest_xedit_type" => {
+            "guest_editor_open"
+            | "guest_editor_type"
+            | "guest_xedit_open"
+            | "guest_xedit_type"
+            | "guest_document_open"
+            | "guest_document_type" => {
                 require_non_empty_string(proposal, "path")?;
+                if proposal.tool_name.starts_with("guest_document_") {
+                    require_non_empty_string(proposal, "desktop_id")?;
+                }
                 let typing = matches!(
                     proposal.tool_name.as_str(),
-                    "guest_editor_type" | "guest_xedit_type"
+                    "guest_editor_type" | "guest_xedit_type" | "guest_document_type"
                 );
                 capabilities.insert(Capability::GuestGuiObserve);
                 capabilities.insert(Capability::GuestGuiInput);
@@ -452,8 +460,21 @@ impl PolicyEngine {
                     requires_approval: true,
                 })
             }
-            "guest_browser_search_images" | "guest_browser_search_web" => {
-                require_non_empty_string(proposal, "query")?;
+            "guest_browser_search_images"
+            | "guest_browser_search_web"
+            | "guest_browser_search_in"
+            | "guest_browser_open_in" => {
+                if proposal.tool_name.ends_with("_in") {
+                    require_non_empty_string(proposal, "desktop_id")?;
+                }
+                require_non_empty_string(
+                    proposal,
+                    if proposal.tool_name == "guest_browser_open_in" {
+                        "url"
+                    } else {
+                        "query"
+                    },
+                )?;
                 capabilities.insert(Capability::GuestGuiInput);
                 capabilities.insert(Capability::GuestGuiObserve);
                 capabilities.insert(Capability::GuestNetworkEgress);

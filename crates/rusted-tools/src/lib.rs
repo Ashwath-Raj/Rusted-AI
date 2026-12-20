@@ -307,6 +307,73 @@ mod tests {
     }
 
     #[test]
+    fn registered_apps_preserve_review_and_argument_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ctx = PolicyContext::with_standard_guest_capabilities();
+        let task = TaskId::new("roles")?;
+        let step = PlanStepId::new("launch")?;
+        let search = make_proposal(
+            "guest_browser_search_in",
+            vec![
+                ("query", json!("clear sky")),
+                ("desktop_id", json!("snap:orbit")),
+            ],
+        );
+        let visit = make_proposal(
+            "guest_browser_open_in",
+            vec![
+                ("url", json!("https://example.org/sky")),
+                ("desktop_id", json!("snap:orbit")),
+            ],
+        );
+        let entry = |id: &str, path: &str| {
+            make_proposal(
+                "guest_document_open",
+                vec![("desktop_id", json!(id)), ("path", json!(path))],
+            )
+        };
+        let draft = make_proposal(
+            "guest_document_type",
+            vec![
+                ("desktop_id", json!("system:folio")),
+                ("path", json!("new.txt")),
+                ("text", json!("Plain text.")),
+            ],
+        );
+        for p in [&search, &visit] {
+            assert!(matches!(
+                PolicyEngine::evaluate(&ctx, &task, &step, p),
+                PolicyDecision::Denied { .. }
+            ));
+        }
+        ctx.allow_network_egress_via_approval = true;
+        for p in [&search, &visit, &draft] {
+            assert!(matches!(
+                PolicyEngine::evaluate(&ctx, &task, &step, p),
+                PolicyDecision::RequiresApproval { .. }
+            ));
+            assert_eq!(
+                GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, p)?)?.tool_name(),
+                p.tool_name
+            );
+        }
+        for p in [
+            entry("system:../evil", "safe.txt"),
+            entry("system:folio.desktop", "safe.txt"),
+            entry("user:folio", "safe.txt"),
+            entry("system:folio", "../bad.txt"),
+            entry("snap:folio", "-flags.txt"),
+        ] {
+            assert!(GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &p)?).is_err());
+        }
+        let approved = authorize_direct(&ctx, &entry("system:folio", "safe.txt"))?;
+        assert!(
+            matches!(GuestToolRequest::from_authorized_call(&approved)?,GuestToolRequest::GuestDocumentOpen{launcher,..} if launcher=="/usr/share/applications/folio.desktop")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn web_search_and_xedit_stay_scoped() -> Result<(), Box<dyn std::error::Error>> {
         let mut ctx = PolicyContext::with_standard_guest_capabilities();
         let task = TaskId::new("browse")?;

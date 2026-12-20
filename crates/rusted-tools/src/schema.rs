@@ -562,6 +562,27 @@ pub fn valid_desktop_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// Resolve a qualified launcher ID only within the two system-owned XDG roots.
+/// Personal desktop entries and arbitrary command lines are never accepted.
+pub const DESKTOP_ROOTS: [(&str, &str); 2] = [
+    ("system", "/usr/share/applications"),
+    ("snap", "/var/lib/snapd/desktop/applications"),
+];
+
+/// The launcher is passed as one argument to GIO, never to a shell.
+pub fn launcher_path(id: &str) -> Option<String> {
+    let (scope, name) = id.split_once(':')?;
+    let (_, root) = DESKTOP_ROOTS.iter().find(|(key, _)| *key == scope)?;
+    valid_desktop_id(name).then(|| format!("{root}/{name}.desktop"))
+}
+
+fn checked_launcher(id: &str) -> Result<String, ToolError> {
+    launcher_path(id).ok_or_else(|| ToolError::Validation {
+        field: "desktop_id".into(),
+        reason: "expected a qualified system application ID".into(),
+    })
+}
+
 /// Validates that a `guest_shell` command is a bounded, bare executable name without shell syntax.
 pub fn validate_shell_executable(command: &str) -> Result<(), ToolError> {
     if command.trim().is_empty() {
@@ -780,6 +801,22 @@ pub enum GuestToolRequest {
     GuestXeditOpen {
         /// Validated bare filename.
         path: String,
+    },
+    /// Open an unused workspace document with a selected system launcher.
+    GuestDocumentOpen {
+        /// Resolved system desktop entry.
+        launcher: String,
+        /// Validated bare filename.
+        path: String,
+    },
+    /// Approved HTTPS navigation in a discovered browser.
+    GuestBrowserIn {
+        /// Resolved system desktop entry.
+        launcher: String,
+        /// Search results or one observed article.
+        url: ValidatedHttpsUrl,
+        /// Distinguishes a search from an article visit in audit evidence.
+        search: bool,
     },
     /// A public web search rendered in guest Brave.
     GuestBrowserSearchWeb {
@@ -1289,15 +1326,35 @@ impl GuestToolRequest {
                     purpose: raw.purpose,
                 }
             }
-            "guest_editor_open" | "guest_editor_type" | "guest_xedit_open" | "guest_xedit_type" => {
+            "guest_editor_open"
+            | "guest_editor_type"
+            | "guest_xedit_open"
+            | "guest_xedit_type"
+            | "guest_document_open"
+            | "guest_document_type" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Document {
                     path: String,
+                    desktop_id: Option<String>,
                     #[serde(default)]
                     text: Option<String>,
                 }
-                let Document { path, text } = parse_args(proposal_name, call)?;
+                let Document {
+                    path,
+                    text,
+                    desktop_id,
+                } = parse_args(proposal_name, call)?;
+                let launcher = if proposal_name.starts_with("guest_document_") {
+                    Some(checked_launcher(desktop_id.as_deref().unwrap_or_default())?)
+                } else if desktop_id.is_some() {
+                    return Err(ToolError::Validation {
+                        field: "desktop_id".into(),
+                        reason: "unexpected launcher".into(),
+                    });
+                } else {
+                    None
+                };
                 let valid = path.strip_suffix(".txt").is_some_and(|stem| {
                     stem.len() <= 60
                         && stem.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -1314,10 +1371,19 @@ impl GuestToolRequest {
                 match (proposal_name, text) {
                     ("guest_editor_open", None) => Self::GuestEditorOpen { path },
                     ("guest_xedit_open", None) => Self::GuestXeditOpen { path },
-                    ("guest_editor_type" | "guest_xedit_type", Some(text))
-                        if text.len() <= 640
-                            && text.starts_with(|c: char| c.is_ascii_alphanumeric())
-                            && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) =>
+                    ("guest_document_open", None) => Self::GuestDocumentOpen {
+                        launcher: launcher.ok_or_else(|| ToolError::Validation {
+                            field: "desktop_id".into(),
+                            reason: "missing launcher".into(),
+                        })?,
+                        path,
+                    },
+                    (
+                        "guest_editor_type" | "guest_xedit_type" | "guest_document_type",
+                        Some(text),
+                    ) if text.len() <= 640
+                        && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) =>
                     {
                         let action = GuiAction::TypeText {
                             text: BoundedString::new(text)?,
@@ -1379,13 +1445,28 @@ impl GuestToolRequest {
                     timeout_secs: raw.timeout_secs,
                 }
             }
-            "guest_browser_search_web" => {
+            "guest_browser_open_in" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Navigation {
+                    desktop_id: String,
+                    url: ValidatedHttpsUrl,
+                }
+                let Navigation { desktop_id, url } = parse_args(proposal_name, call)?;
+                Self::GuestBrowserIn {
+                    launcher: checked_launcher(&desktop_id)?,
+                    url,
+                    search: false,
+                }
+            }
+            "guest_browser_search_web" | "guest_browser_search_in" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Search {
                     query: BoundedString<128>,
+                    desktop_id: Option<String>,
                 }
-                let Search { query } = parse_args(proposal_name, call)?;
+                let Search { query, desktop_id } = parse_args(proposal_name, call)?;
                 let q = query.as_str();
                 if q.trim().is_empty() || q.chars().any(char::is_control) {
                     return Err(ToolError::Validation {
@@ -1393,11 +1474,23 @@ impl GuestToolRequest {
                         reason: "expected a bounded web search phrase".into(),
                     });
                 }
-                Self::GuestBrowserSearchWeb {
-                    url: ValidatedHttpsUrl::new(format!(
-                        "https://lite.duckduckgo.com/lite/?q={}",
-                        percent_encode_query(q)
-                    ))?,
+                let url = ValidatedHttpsUrl::new(format!(
+                    "https://lite.duckduckgo.com/lite/?q={}",
+                    percent_encode_query(q)
+                ))?;
+                if proposal_name == "guest_browser_search_in" {
+                    Self::GuestBrowserIn {
+                        launcher: checked_launcher(desktop_id.as_deref().unwrap_or_default())?,
+                        url,
+                        search: true,
+                    }
+                } else if desktop_id.is_none() {
+                    Self::GuestBrowserSearchWeb { url }
+                } else {
+                    return Err(ToolError::Validation {
+                        field: "desktop_id".into(),
+                        reason: "unexpected launcher".into(),
+                    });
                 }
             }
             "guest_browser_search_images" => {
@@ -1442,6 +1535,9 @@ impl GuestToolRequest {
             Self::GuestClipboardRead { .. } => "guest_clipboard_read",
             Self::GuestClipboardWrite { .. } => "guest_clipboard_write",
             Self::GuestXeditOpen { .. } => "guest_xedit_open",
+            Self::GuestDocumentOpen { .. } => "guest_document_open",
+            Self::GuestBrowserIn { search: true, .. } => "guest_browser_search_in",
+            Self::GuestBrowserIn { search: false, .. } => "guest_browser_open_in",
             Self::GuestBrowserSearchWeb { .. } => "guest_browser_search_web",
             Self::GuestEditorOpen { .. } => "guest_editor_open",
             Self::GuestAppOpen { .. } => "guest_app_open",
@@ -1462,6 +1558,8 @@ impl GuestToolRequest {
                 | Self::GuestGuiClick { .. }
                 | Self::GuestGuiWait { .. }
                 | Self::GuestXeditOpen { .. }
+                | Self::GuestDocumentOpen { .. }
+                | Self::GuestBrowserIn { .. }
                 | Self::GuestBrowserSearchWeb { .. }
                 | Self::GuestEditorOpen { .. }
                 | Self::GuestAppOpen { .. }
@@ -1487,6 +1585,8 @@ impl GuestToolRequest {
             | Self::GuestClipboardRead { .. }
             | Self::GuestClipboardWrite { .. }
             | Self::GuestXeditOpen { .. }
+            | Self::GuestDocumentOpen { .. }
+            | Self::GuestBrowserIn { .. }
             | Self::GuestBrowserSearchWeb { .. }
             | Self::GuestEditorOpen { .. }
             | Self::GuestAppOpen { .. }

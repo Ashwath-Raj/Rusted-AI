@@ -953,6 +953,7 @@ impl Desktop {
     pub(crate) fn observation(&self, evidence: &str) -> Option<AppWorkflow> {
         let window = self.current.as_ref()?;
         Some(AppWorkflow {
+            browser: None,
             application: window.class.clone(),
             intent: intent(&self.goal),
             actions: self.actions.clone(),
@@ -1131,6 +1132,7 @@ mod tests {
             summary: None,
         };
         let mut flow = AppWorkflow {
+            browser: None,
             application: "Other".into(),
             intent: intent(goal),
             actions: vec![step.clone(), step.clone()],

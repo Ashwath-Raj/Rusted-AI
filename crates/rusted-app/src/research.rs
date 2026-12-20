@@ -12,6 +12,8 @@ use rusted_types::{
 use rusted_vm::{GuestRuntimeClient, sha256_hex};
 use serde_json::json;
 
+mod apps;
+pub(crate) use apps::dispatch_ready;
 mod web;
 mod xedit;
 const CLICK: &str = "guest_gui_click";
@@ -44,6 +46,7 @@ enum State {
 pub(crate) struct Research {
     goal: String,
     web: Option<web::Comparison>,
+    apps: Option<apps::Inventory>,
     controls: Option<xedit::Controls>,
     state: State,
     url: String,
@@ -310,6 +313,7 @@ impl Research {
         Some(Self {
             goal: goal.into(),
             web: comparison.then(web::Comparison::default),
+            apps: None,
             controls: None,
             state: State::Source,
             url: String::new(),
@@ -329,7 +333,30 @@ impl Research {
         })
     }
 
-    fn identity(&self) -> (&'static str, String, &'static str) {
+    pub(crate) async fn discover(&mut self, vm: &dyn GuestRuntimeClient) -> Result<(), String> {
+        if self.web.is_none() || words(&self.goal).contains(&web::EDITOR.to_lowercase()) {
+            return Ok(());
+        }
+        let inventory = apps::Inventory::scan(vm, &self.goal).await;
+        if inventory.browsers.is_empty() || inventory.editors.is_empty() {
+            return Err("No suitable registered guest browser and plain text editor pair".into());
+        }
+        self.apps = Some(inventory);
+        Ok(())
+    }
+
+    fn identity(&self) -> (&str, String, &'static str) {
+        if let Some(a) = &self.apps {
+            let browser = a.browser.as_ref().or_else(|| a.browsers.first());
+            let editor = a.editor.as_ref().or_else(|| a.editors.first());
+            if let (Some(b), Some(e)) = (browser, editor) {
+                return (
+                    &e.name,
+                    sha256_hex(format!("desktop-comparison/v1/{}/{}", b.id, e.id).as_bytes()),
+                    apps::TYPE,
+                );
+            }
+        }
         if self.web.is_some() {
             (
                 web::EDITOR,
@@ -352,7 +379,10 @@ impl Research {
 
     async fn browser_matches(&self, vm: &dyn GuestRuntimeClient) -> bool {
         match &self.web {
-            Some(web) => web.ready(vm).await.is_some(),
+            Some(web) => web
+                .ready(vm, self.apps.as_ref().and_then(|a| a.browser.as_ref()))
+                .await
+                .is_some(),
             None => match self.topic() {
                 Ok(topic) => page_ready(vm, &topic).await,
                 Err(_) => false,
@@ -360,7 +390,44 @@ impl Research {
         }
     }
 
+    // The launcher can return before even the first window exists. Poll only
+    // metadata here. The model still requests a fresh screenshot and we check
+    // the foreground again before accepting it or dispatching any input.
+    pub(crate) async fn await_navigation(
+        &self,
+        vm: &dyn GuestRuntimeClient,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        if self.apps.is_none() || self.state != State::Loading {
+            return Ok(());
+        }
+        use tokio::time::{Duration, sleep, timeout};
+        let mut cancelled = cancel.clone();
+        let ready = async {
+            loop {
+                if self.browser_matches(vm).await {
+                    sleep(Duration::from_millis(900)).await;
+                    if self.browser_matches(vm).await {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(450)).await;
+            }
+        };
+        tokio::select! {
+            _=cancelled.wait_for(|value|*value)=> Err("Cancelled while waiting for browser".into()),
+            result=timeout(Duration::from_secs(45),ready)=> result.map_err(|_|"Selected browser did not display the requested page in time".to_owned()),
+        }
+    }
+
     pub(crate) fn recall(&mut self, traces: Vec<WorkflowTrace>) {
+        if self
+            .apps
+            .as_ref()
+            .is_some_and(|a| a.browsers.len() != 1 || a.editors.len() != 1)
+        {
+            return;
+        }
         let (app, digest, typing) = self.identity();
         self.prior = traces.into_iter().find_map(|w| {
             let d = w.desktop?;
@@ -382,22 +449,77 @@ impl Research {
             .then_some(old)
     }
 
+    async fn document_ready(&self, vm: &dyn GuestRuntimeClient) -> bool {
+        match &self.apps {
+            Some(a) => a.focused(vm, &self.path).await,
+            None => editor_ready(vm, &self.path, self.web.is_some()).await,
+        }
+    }
     fn permits(&self, keys: &[String]) -> bool {
+        if self.apps.is_some() && self.state == State::Draft {
+            return keys == ["ctrl", "s"];
+        }
         matches!(keys,[modifier,key] if modifier=="ctrl" && matches!((self.state,key.as_str()),
             (State::Page,"a") | (State::Selection,"c") | (State::Draft,"s"|"o")))
     }
 
-    // Observations describe the evidence, not the next operation. The same
-    // catalog is available throughout. Withhold a rejected tool for this
-    // state only, without replaying or synthesizing any operation.
+    // Expose current evidence and applicable tools without synthesizing
+    // input on behalf of the model.
     fn context(&self) -> String {
+        if let Some(a) = &self.apps {
+            let browser = a
+                .browser
+                .as_ref()
+                .map(|e| e.name.as_str())
+                .unwrap_or_default();
+            let editor = a
+                .editor
+                .as_ref()
+                .map(|e| e.name.as_str())
+                .unwrap_or_default();
+            match self.state {
+                State::Source if a.browser.is_none() => {
+                    return format!(
+                        "Installed HTTPS browsers: {}. No search yet. Use plain topic words.",
+                        apps::Inventory::describe(&a.browsers)
+                    );
+                }
+                State::Page => {
+                    return format!(
+                        "{browser} has loaded a new page. Clipboard evidence requires a selection of all page text. Nothing selected."
+                    );
+                }
+                State::Selection => {
+                    return format!("All page text in {browser} is selected. The selection has not yet been copied to the clipboard.");
+                }
+                State::Copied => {
+                    return format!("The clipboard now holds selected page text from {browser}. Evidence not yet collected.");
+                }
+                State::Material => {
+                    return format!(
+                        "Two independent articles collected in {browser}. Registered plain text editors: {}. No document yet.",
+                        apps::Inventory::describe(&a.editors)
+                    );
+                }
+
+                State::ReadBack=>return "Transcribe the visible words in the text area in order, even if the line is scrolled. Omit menus and toolbar labels. Answer NONE if unreadable.".into(),
+                State::Draft => {
+                    return format!(
+                        "Unsaved changes in {editor}, document {}. The filename is already set.",
+                        self.path
+                    );
+                }
+
+                _ => {}
+            }
+        }
         if let Some(w) = &self.web {
             match self.state {
                 State::Source if w.subject.is_empty()=>return "No web search or document yet. Search phrases are plain topic words.".into(),
                 State::Source=>return w.status(),
                 State::Page=>return "Brave foreground page loaded. Evidence requires full page text. No text selected yet.".into(),
                 State::Material=>return "Two independent pages read. Xedit installed. No document exists.".into(),
-                State::Blank=>return format!("Empty Xedit file {}. Contrast the focus of the two articles in your own words. Write two short sentences starting with Source A and Source B in that order. Use an active verb after each label. Include the topic word '{}' and at least two key terms from each article. Paraphrase one fact per page, preserve qualifiers and avoid copying long phrases. Omit opinions and joint conclusions. One printable ASCII paragraph of about 35 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.path,w.subject,self.material),
+                State::Blank=>return format!("Empty {} file {}. Contrast the focus of the two articles in your own words. Write two short sentences starting with Source A and Source B in that order. Use an active verb after each label. Include the topic word '{}' and at least two key terms from each article. Paraphrase one fact per page, preserve qualifiers and avoid copying long phrases. Omit opinions and joint conclusions. One printable ASCII paragraph of about 35 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.identity().0,self.path,w.subject,self.material),
                 State::Review=>return w.review(&self.draft).unwrap_or_else(||"Missing evidence. Answer NO.".into()),
                 State::Draft|State::Focus=>if let Some((x,y))=self.point(){return format!("Xedit {}. Measured {} center x={x}, y={y}.",self.path,if self.state==State::Draft{"Save button, unsaved changes"}else{"empty text area, focus unconfirmed"});},
                 State::ReadBack=>return "Read the visible text editor. Transcribe the first two sentences of the document exactly. Answer NONE if unreadable.".into(),
@@ -526,6 +648,9 @@ impl Research {
                 _ => true,
             }
         });
+        if let Some(a) = &self.apps {
+            return a.tools(self.state, &self.path, defs);
+        }
         defs
     }
 
@@ -558,6 +683,7 @@ impl Research {
                     "\nThe page has no selection. Clipboard access requires selected article text."
                 }
                 State::Selection => "\nThe text is already selected. The clipboard is empty.",
+                State::Draft if self.apps.is_some()=> "\nThe standard Save shortcut is available.",
                 State::Draft => "\nThe editor supports Save and Write Out shortcuts.",
                 _ => "\nPrevious proposal failed validation. Check the path and arguments.",
             });
@@ -568,7 +694,18 @@ impl Research {
         );
         let mut user = InferenceMessage::text(
             InferenceRole::User,
-            if blind || matches!(self.state, State::Filename | State::Review) {
+            if blind
+                || matches!(self.state, State::Filename | State::Review)
+                || (self.apps.is_some()
+                    && matches!(
+                        self.state,
+                        State::Page
+                            | State::Selection
+                            | State::Copied
+                            | State::Draft
+                            | State::Loading
+                    ))
+            {
                 prompt
             } else {
                 format!("Task: {}\nCurrent state: {prompt}", self.goal)
@@ -612,6 +749,23 @@ impl Research {
     }
 
     fn compatible(&self, tool: &str) -> bool {
+        if let Some(a) = &self.apps {
+            match self.state {
+                State::Source => {
+                    return if a.browser.is_some() {
+                        tool == apps::VISIT
+                    } else {
+                        tool == apps::SEARCH
+                    };
+                }
+                State::Material => return tool == apps::OPEN,
+                State::Blank => return tool == apps::TYPE,
+
+                State::Draft => return tool == HOTKEY,
+
+                _ => {}
+            }
+        }
         if let Some(w) = &self.web {
             match self.state {
                 State::Source => {
@@ -741,9 +895,14 @@ impl Research {
             ));
         }
         if self.state == State::ReadBack {
-            if !r.tool_proposals.is_empty() || !words(&r.content).join(" ").contains(&self.topic()?)
-            {
-                return Err("Could not confirm the saved topic on screen".into());
+            let visible = words(&r.content);
+            let confirmed = if self.apps.is_some() {
+                apps::matches_text(&visible, &words(&self.draft))
+            } else {
+                visible.join(" ").contains(&self.topic()?)
+            };
+            if !r.tool_proposals.is_empty() || !confirmed {
+                return Err("Could not confirm the saved document on screen".into());
             }
             let report = format!(
                 "Saved {} ({} bytes, SHA-256 {}). Verified against the editor and exact guest read-back. Source: {}\n\n{}",
@@ -755,10 +914,11 @@ impl Research {
             );
             let report = if let Some(w) = &self.web {
                 format!(
-                    "Verified {} ({} bytes, SHA-256 {}) in Xedit and by exact guest read-back.\n{}\n\n{}",
+                    "Verified {} ({} bytes, SHA-256 {}) in {} and by exact guest read-back.\n{}\n\n{}",
                     self.path,
                     self.draft.len(),
                     sha256_hex(self.draft.as_bytes()),
+                    self.identity().0,
                     w.citations(),
                     self.draft
                 )
@@ -788,6 +948,11 @@ impl Research {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
         };
+        if let Some(a) = &mut self.apps
+            && !a.select_call(&call.tool_name, arg("desktop_id"))
+        {
+            return Err("Launcher does not match a discovered application for this action".into());
+        }
         if let Some(win) = &self.window
             && active(vm).await.as_ref() != Some(&win.id)
         {
@@ -818,13 +983,18 @@ impl Research {
         match self.state {
             State::Source if self.web.is_some() => {
                 let w = self.web.as_mut().ok_or("Missing web evidence")?;
-                let ok = call.arguments.len() == 1
+                let ok = call.arguments.len() == 1 + usize::from(self.apps.is_some())
                     && if w.subject.is_empty() {
                         w.search(&self.goal, arg("query"))
                     } else {
                         w.choose(arg("url"))
                     };
                 if !ok {
+                    if w.subject.is_empty()
+                        && let Some(a) = &mut self.apps
+                    {
+                        a.browser = None;
+                    }
                     self.attempts += 1;
                     if self.attempts > 2 {
                         return Err("No eligible query or live result link".into());
@@ -863,7 +1033,7 @@ impl Research {
                     return Err("Unsafe or unexpected editor/browser shortcut".into());
                 }
                 if self.state == State::Draft {
-                    if !editor_ready(vm, &self.path, self.web.is_some()).await {
+                    if !self.document_ready(vm).await {
                         return Err("Editor or destination changed before save".into());
                     }
                 } else if !self.browser_matches(vm).await {
@@ -895,6 +1065,9 @@ impl Research {
                 self.path = path.into();
             }
             State::Blank => {
+                if self.apps.is_some() && !self.document_ready(vm).await {
+                    return Err("Document changed before review".into());
+                }
                 let text = arg("text");
                 if arg("path") != self.path
                     || !text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
@@ -986,7 +1159,10 @@ impl Research {
             State::Source => State::Loading,
             State::Loading => {
                 let ready = if let Some(w) = &mut self.web {
-                    if let Some(title) = w.ready(vm).await {
+                    if let Some(title) = w
+                        .ready(vm, self.apps.as_ref().and_then(|a| a.browser.as_ref()))
+                        .await
+                    {
                         w.title = title;
                         true
                     } else {
@@ -999,7 +1175,7 @@ impl Research {
                     self.attempts += 1;
                     if self.attempts > 5 {
                         return Err(
-                            "Expected foreground reference article never appeared in Brave".into(),
+                            "Expected foreground reference article never appeared in the selected browser".into(),
                         );
                     }
                     return Ok(());
@@ -1037,11 +1213,23 @@ impl Research {
                 self.window = None;
                 State::Material
             }
+            State::Material if self.apps.is_some() => {
+                let apps = self.apps.as_mut().ok_or("No desktop inventory")?;
+                let editor = apps.editor.as_ref().ok_or("No selected editor")?;
+                apps.target = Some(
+                    editor
+                        .document(vm, &self.path)
+                        .await
+                        .ok_or("Cannot confirm selected editor process and document")?,
+                );
+                self.window = Some(measure(vm, shot()?, false).await?);
+                State::Blank
+            }
             State::Material => {
                 if !editor_ready(vm, &self.path, self.web.is_some()).await {
                     return Err("No new restricted editor at the requested filename".into());
                 }
-                let win = measure(vm, shot()?, true).await?;
+                let win = measure(vm, shot()?, self.web.is_none()).await?;
                 if self.web.is_some() {
                     self.controls = Some(
                         xedit::Controls::inspect(vm, &win, shot()?)
@@ -1065,7 +1253,7 @@ impl Research {
                 State::Blank
             }
             State::Blank => {
-                let win = measure(vm, shot()?, true).await?;
+                let win = measure(vm, shot()?, self.web.is_none()).await?;
                 if self.window.as_ref().is_none_or(|old| old.id != win.id) {
                     return Err("Input left the editor".into());
                 }
@@ -1102,7 +1290,7 @@ impl Research {
         self.attempts = 0;
         if let Some(s) = frame {
             self.shot = Some(if matches!(self.state, State::Filename | State::Saved) {
-                let current = measure(vm, s, true).await?;
+                let current = measure(vm, s, self.web.is_none()).await?;
                 if self
                     .window
                     .as_ref()
@@ -1121,6 +1309,11 @@ impl Research {
     pub(crate) fn observation(&self, evidence: &str) -> Option<AppWorkflow> {
         self.summary.as_ref()?;
         Some(AppWorkflow {
+            browser: self
+                .apps
+                .as_ref()
+                .and_then(|a| a.browser.as_ref())
+                .map(|b| b.name.clone()),
             application: self.identity().0.into(),
             intent: self.identity().1,
             actions: self.actions.clone(),
@@ -1156,6 +1349,35 @@ mod tests {
         assert!(offers(&task, web::TYPE));
         task.state = State::Review;
         assert!(task.catalog(&[]).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn selection_turn_does_not_restart_the_search_or_supply_a_shortcut() -> Result<(), String> {
+        let mut session =
+            Research::new("Search the web about gemstones, compare sources and save a summary.")
+                .ok_or("session")?;
+        session.apps = Some(apps::Inventory::default());
+        assert!(
+            session
+                .web
+                .as_mut()
+                .ok_or("comparison")?
+                .search(&session.goal, "gemstones")
+        );
+        session.state = State::Selection;
+        let hotkey =
+            ToolDefinition::new(HOTKEY, "shortcut", json!({"type":"object","properties":{}}));
+        let mut request =
+            InferenceRequest::new(None, vec![], rusted_types::SamplingProfile::default());
+        session.configure(&mut request, &[hotkey]);
+        let user = &request.messages[1].content;
+        assert!(user.contains("selected") && user.contains("clipboard"));
+        assert!(!user.contains("gemstones") && !user.to_lowercase().contains("ctrl"));
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, HOTKEY);
+        assert!(!session.permits(&["ctrl".into(), "f".into()]));
+        assert!(session.permits(&["ctrl".into(), "c".into()]));
         Ok(())
     }
 
@@ -1272,6 +1494,7 @@ mod tests {
             stamp: stamp.clone(),
         });
         let workflow = AppWorkflow {
+            browser: None,
             application: EDITOR.into(),
             intent: intent(),
             actions: vec![AppStep {

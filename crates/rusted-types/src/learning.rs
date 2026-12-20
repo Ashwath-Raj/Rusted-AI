@@ -314,6 +314,9 @@ pub struct MenuItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppWorkflow {
+    /// Registered browser paired with the document app, if discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
     /// Window class, independent of title and per-session window ID.
     pub application: String,
     /// Digest of the normalized objective.

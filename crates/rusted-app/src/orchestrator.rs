@@ -1229,6 +1229,24 @@ impl ToolDispatcher for ComposedToolDispatcher {
             });
         }
 
+        let name = call.proposal().tool_name.as_str();
+        if (name.starts_with("guest_document_")
+            || matches!(name, "guest_browser_search_in" | "guest_browser_open_in"))
+            && !self.rt.block_on(crate::research::dispatch_ready(
+                self.backend.guest_client.as_ref(),
+                call.proposal(),
+            ))
+        {
+            return Ok(ToolExecutionResult {
+                step_id: step_id.clone(),
+                tool_name: name.to_owned(),
+                status: ToolExecutionStatus::Failed,
+                error_category: Some(ErrorCategory::Denied),
+                summary: "Registered app, focus or document did not match the approved action"
+                    .into(),
+                observed_state: None,
+            });
+        }
         if matches!(
             call.proposal().tool_name.as_str(),
             "guest_editor_type" | "guest_xedit_type"
@@ -5192,6 +5210,7 @@ fn is_gui_or_browser_tool(tool_name: &str) -> bool {
     tool_name.starts_with("guest_gui_")
         || tool_name.starts_with("guest_editor_")
         || tool_name.starts_with("guest_xedit_")
+        || tool_name.starts_with("guest_document_")
         || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
@@ -5428,6 +5447,12 @@ async fn run_task_loop_inner(
     }
 
     let mut research = crate::research::Research::new(objective);
+    if let Some(session) = &mut research
+        && let Err(reason) = session.discover(ctx.guest_client.as_ref()).await
+    {
+        let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &reason).await;
+        return;
+    }
     let mut discovery = research
         .is_none()
         .then(|| Discovery::new(objective))
@@ -5562,6 +5587,16 @@ async fn run_task_loop_inner(
         if let Some(search) = &discovery {
             search.configure(&mut inf_req, &ctx.allowed_tools);
         } else if let Some(session) = &research {
+            if let Err(reason) = session
+                .await_navigation(ctx.guest_client.as_ref(), inference_cancel_rx)
+                .await
+            {
+                if !is_task_cancelled(&ctx.active_tasks, task_id) {
+                    let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &reason)
+                        .await;
+                }
+                return;
+            }
             session.configure(&mut inf_req, &ctx.allowed_tools);
         } else if let Some(session) = &desktop {
             session.configure(&mut inf_req, &ctx.allowed_tools);
@@ -6185,6 +6220,11 @@ async fn run_task_loop_inner(
             if (proposal.tool_name == "guest_app_open" && desktop.is_none())
                 || ((proposal.tool_name.starts_with("guest_editor_")
                     || proposal.tool_name.starts_with("guest_xedit_")
+                    || proposal.tool_name.starts_with("guest_document_")
+                    || matches!(
+                        proposal.tool_name.as_str(),
+                        "guest_browser_search_in" | "guest_browser_open_in"
+                    )
                     || proposal.tool_name == "guest_browser_search_web")
                     && research.is_none())
                 || invalid_goal

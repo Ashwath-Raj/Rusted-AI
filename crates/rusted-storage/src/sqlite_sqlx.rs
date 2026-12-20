@@ -1737,6 +1737,7 @@ mod tests {
             evidence: "art-1".into(),
         };
         let app = rusted_types::learning::AppWorkflow {
+            browser: None,
             application: "Sample".into(),
             intent: "digest".into(),
             actions: vec![],

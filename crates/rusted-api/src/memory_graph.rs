@@ -98,11 +98,15 @@ impl Graph {
                 || format!("flow/{}", w.steps.join("/")),
                 |d| format!("flow/{app}/{}/{}", d.intent, w.steps.join("/")),
             );
-            let document = w
+            let document = w.steps.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "guest_editor_type" | "guest_xedit_type" | "guest_document_type"
+                )
+            }) && w
                 .steps
                 .iter()
-                .any(|s| matches!(s.as_str(), "guest_editor_type" | "guest_xedit_type"))
-                && w.steps.iter().any(|s| s == "guest_browser_open");
+                .any(|s| matches!(s.as_str(), "guest_browser_open" | "guest_browser_open_in"));
             let label = if document {
                 "Research → save summary".into()
             } else if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
@@ -141,7 +145,12 @@ impl Graph {
             }
             graph.node(&flow, "workflow", &label, &description);
             graph.link(app, &flow, "workflow", "observed in");
-            if document {
+            if let Some(name) = w.desktop.as_ref().and_then(|d| d.browser.as_ref()) {
+                let browser = format!("app/{name}");
+                graph.node(&browser, "app", name, "Discovered web browser");
+                graph.link("desktop", &browser, "application", "runs in");
+                graph.link(&browser, &flow, "workflow", "observed in");
+            } else if document {
                 graph.link("brave", &flow, "workflow", "observed in");
             }
             for (step, title) in w.steps.iter().zip(&path) {
@@ -424,6 +433,7 @@ mod tests {
                 steps: vec!["guest_app_open".into(), "guest_gui_hotkey".into()],
                 grid: None,
                 desktop: Some(rusted_types::learning::AppWorkflow {
+                    browser: None,
                     application: app.into(),
                     intent: "same".into(),
                     actions: vec![],
@@ -446,6 +456,42 @@ mod tests {
             task.links
                 .contains(&("task/task-one".into(), "checked against"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn research_links_the_discovered_browser_and_editor() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut snapshot = LearningMemorySnapshot::default();
+        snapshot.workflows.push(WorkflowTrace {
+            task_id: TaskId::new("paired")?,
+            updated_at_epoch_secs: 1,
+            grid: None,
+            steps: vec![
+                "guest_browser_open_in".into(),
+                "guest_document_type".into(),
+                "guest_fs_read".into(),
+            ],
+            desktop: Some(rusted_types::learning::AppWorkflow {
+                browser: Some("Orbit".into()),
+                application: "Folio".into(),
+                intent: "pair".into(),
+                actions: vec![],
+                check: LayoutCheck::New,
+                source: None,
+                evidence: "proof".into(),
+            }),
+        });
+        let graph = Graph::project(&snapshot);
+        let (flow, _) = graph
+            .0
+            .iter()
+            .find(|(_, n)| n.title == "Research → save summary")
+            .ok_or("missing workflow")?;
+        for id in ["app/Orbit", "app/Folio"] {
+            assert!(graph.0[id].links.contains(&(flow.clone(), "workflow")));
+        }
+        assert!(!graph.0["brave"].links.contains(&(flow.clone(), "workflow")));
         Ok(())
     }
 
