@@ -11,7 +11,9 @@ pub(super) const EDITOR: &str = "Xedit";
 #[derive(Default)]
 pub(super) struct Comparison {
     pub reviewed_first: bool,
+    // Matching can use a stem, but generation must see the original word.
     pub subject: String,
+    pub topic_word: String,
     hits: Vec<String>,
     tried: Vec<String>,
     sources: Vec<(String, String)>,
@@ -200,6 +202,11 @@ impl Comparison {
         else {
             return false;
         };
+        self.topic_word = terms
+            .iter()
+            .find(|term| term.trim_end_matches('s') == subject)
+            .cloned()
+            .unwrap_or_default();
         self.subject = subject.to_string();
         true
     }

@@ -5712,6 +5712,13 @@ async fn run_task_loop_inner(
                     Some(task_id.as_str().to_string()),
                     format!("Inference turn failed: {err}"),
                 );
+                if iteration < max_tool_steps
+                    && research
+                        .as_mut()
+                        .is_some_and(|session| session.retry_missing_draft(&err))
+                {
+                    continue;
+                }
                 let target = if is_task_cancelled(&ctx.active_tasks, task_id) {
                     TaskState::Cancelled
                 } else if matches!(err, InferenceError::Timeout { .. }) {

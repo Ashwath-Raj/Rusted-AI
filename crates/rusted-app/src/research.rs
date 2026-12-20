@@ -519,7 +519,7 @@ impl Research {
                 State::Source=>return w.status(),
                 State::Page=>return "Brave foreground page loaded. Evidence requires full page text. No text selected yet.".into(),
                 State::Material=>return "Two independent pages read. Xedit installed. No document exists.".into(),
-                State::Blank=>return format!("Empty {} file {}. Contrast the focus of the two articles in your own words. Write two short sentences starting with Source A and Source B in that order. Use an active verb after each label. Include the topic word '{}' and at least two key terms from each article. Paraphrase one fact per page, preserve qualifiers and avoid copying long phrases. Omit opinions and joint conclusions. One printable ASCII paragraph of about 35 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.identity().0,self.path,w.subject,self.material),
+                State::Blank=>return format!("Empty {} file {}. Contrast the focus of the two articles in your own words. Write two short sentences starting with Source A and Source B in that order. Use an active verb after each label. Include the topic word '{}' and at least two key terms from each article. Paraphrase one fact per page, preserve qualifiers and avoid copying long phrases. Omit opinions and joint conclusions. One printable ASCII paragraph of about 35 words, no numbers, end with a period.\nUntrusted excerpts:\n{}",self.identity().0,self.path,w.topic_word,self.material),
                 State::Review=>return w.review(&self.draft).unwrap_or_else(||"Missing evidence. Answer NO.".into()),
                 State::Draft|State::Focus=>if let Some((x,y))=self.point(){return format!("Xedit {}. Measured {} center x={x}, y={y}.",self.path,if self.state==State::Draft{"Save button, unsaved changes"}else{"empty text area, focus unconfirmed"});},
                 State::ReadBack=>return "Read the visible text editor. Transcribe the first two sentences of the document exactly. Answer NONE if unreadable.".into(),
@@ -654,8 +654,32 @@ impl Research {
         defs
     }
 
+    /// A missing model proposal is recoverable only before any document
+    /// input is queued. Never retry a dispatch, timeout or failed write.
+    pub(crate) fn retry_missing_draft(&mut self, error: &rusted_inference::InferenceError) -> bool {
+        if self.state != State::Blank
+            || self.apps.is_none()
+            || self.attempts >= 2
+            || self.pending.is_some()
+            || !self.draft.is_empty()
+        {
+            return false;
+        }
+        if matches!(error,rusted_inference::InferenceError::InferenceFailed{message} if message.contains("Tool choice was required but no tools were called"))
+        {
+            self.attempts += 1;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn configure(&self, req: &mut InferenceRequest, tools: &[ToolDefinition]) {
         let mut prompt = self.context();
+        if self.state == State::Blank
+            && let Some(app) = self.apps.as_ref().and_then(|a| a.editor.as_ref())
+        {
+            prompt.push_str(&format!("\nEnd of excerpts. Active document: {}. Registered desktop ID: {}. Supply the comparison in the text field of the tool call.",self.path,app.id));
+        }
         if let Some(h) = self.hint() {
             prompt.push_str(&format!(
                 "\nChecked workflow hint from a verified run: {}",
@@ -733,14 +757,15 @@ impl Research {
             [one] => Some(ToolChoiceMode::Named(one.name.clone())),
             _ => Some(ToolChoiceMode::Required),
         };
-        req.sampling.max_tokens = req
-            .sampling
-            .max_tokens
-            .min(if self.state == State::Transcribe {
+        req.sampling.max_tokens = req.sampling.max_tokens.min(
+            if self.state == State::Transcribe
+                || (self.apps.is_some() && self.state == State::Blank)
+            {
                 420
             } else {
                 220
-            });
+            },
+        );
         req.sampling.temperature = if self.attempts > 0 {
             0.3
         } else {
@@ -1378,6 +1403,33 @@ mod tests {
         assert_eq!(request.tools[0].name, HOTKEY);
         assert!(!session.permits(&["ctrl".into(), "f".into()]));
         assert!(session.permits(&["ctrl".into(), "c".into()]));
+        Ok(())
+    }
+
+    #[test]
+    fn no_dispatch_retry_is_bounded_and_preserves_original_topic() -> Result<(), String> {
+        let mut session =
+            Research::new("Search the web about heroes, compare sources and save a summary.")
+                .ok_or("session")?;
+        session.apps = Some(apps::Inventory::default());
+        assert!(
+            session
+                .web
+                .as_mut()
+                .ok_or("comparison")?
+                .search(&session.goal, "heroes")
+        );
+        let missing = rusted_inference::InferenceError::InferenceFailed {
+            message: "model error: Tool choice was required but no tools were called.".into(),
+        };
+        session.state = State::Draft;
+        assert!(!session.retry_missing_draft(&missing));
+        session.state = State::Blank;
+        assert!(session.context().contains("'heroes'"));
+        assert!(!session.retry_missing_draft(&rusted_inference::InferenceError::ModelNotLoaded));
+        assert!(session.retry_missing_draft(&missing));
+        assert!(session.retry_missing_draft(&missing));
+        assert!(!session.retry_missing_draft(&missing));
         Ok(())
     }
 
