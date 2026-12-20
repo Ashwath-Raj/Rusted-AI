@@ -5,6 +5,8 @@
 
 ## Current evidence · 2026-12-21
 
+- **M4 and M5 registered desktop applications** through `a0d4c75`. [Discovery, saved summaries and restart evidence](DESKTOP_DISCOVERY_ACCEPTANCE_2026-12-21.md) cover live Firefox and Mousepad research on glaciers and photosynthesis. Each final task used one prompt, two source pages, four approvals and 19 successful actions. Both saved documents passed independent hash and visual checks. Memory stopped offering hints when a layout changed and reused seven checked shortcuts after the final cold restart. The workspace suite passed 257 tests with 13 ignored. The separate QEMU startup interruption test passed. Coverage is limited to compatible registered graphical browsers and editors.
+
 - **M4 and M5 open web comparisons** through `5db25ea`. [Live evidence and reproduction](OPEN_WEB_ACCEPTANCE_2026-12-21.md) cover one prompt each for rainbows and ocean tides on the same CUDA binary across a full app and QEMU restart. Gemma searched in guest Brave, read two non-Wikipedia articles per task and saved each comparison through Xedit. Both exact guest hashes, all 32 screenshot hashes and API / SQLite event counts matched. Each task had four action approvals and no additional operator instructions. The graph linked the two tasks and recorded changed observations on the second. The workspace passed 249 tests with 13 ignored. The separate startup interrupt test also passed. Guest egress was disabled after both tasks.
 
 ## Evidence · 2026-12-20
