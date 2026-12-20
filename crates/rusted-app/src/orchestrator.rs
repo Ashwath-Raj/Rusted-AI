@@ -5633,7 +5633,7 @@ async fn run_task_loop_inner(
                 }
             }
         }
-        let inf_resp = match inf_res {
+        let mut inf_resp = match inf_res {
             Ok(resp) => {
                 let (p_tok, c_tok) = resp
                     .usage
@@ -5725,7 +5725,11 @@ async fn run_task_loop_inner(
         }
 
         let decision = if let Some(session) = &mut research {
-            Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
+            Some(
+                session
+                    .assess(ctx.guest_client.as_ref(), &mut inf_resp)
+                    .await,
+            )
         } else if let Some(session) = &mut desktop {
             Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
         } else {
