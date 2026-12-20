@@ -1,6 +1,6 @@
 //! Discover text groups in the current application header. Read their labels
 //! from pixels with the same model. No application-specific accelerators.
-use super::{intent, words};
+use super::{geometry, intent, query, words};
 use crate::discovery::encode;
 use image::{RgbImage, imageops};
 use rusted_types::{ImageInput, learning::MenuItem};
@@ -13,6 +13,59 @@ pub(super) struct Row {
 }
 
 impl Row {
+    // X11 menus are often override-redirect windows. Check the topmost
+    // guest surfaces without trusting a window title or retaining it.
+    pub async fn visible_for(&self, vm: &dyn rusted_vm::GuestRuntimeClient, pid: u32) -> bool {
+        let Some((x, y)) = self.point() else {
+            return false;
+        };
+        let Some(tree) = query(vm, "xwininfo", &["-display", ":0", "-root", "-children"]).await
+        else {
+            return false;
+        };
+        for id in tree
+            .lines()
+            .filter_map(|line| line.split_whitespace().next()?.strip_prefix("0x"))
+            .filter_map(|hex| u32::from_str_radix(hex, 16).ok())
+            .take(4)
+        {
+            let id = format!("0x{id:x}");
+            let Some(props) = query(
+                vm,
+                "xprop",
+                &[
+                    "-display",
+                    ":0",
+                    "-id",
+                    &id,
+                    "_NET_WM_WINDOW_TYPE",
+                    "_NET_WM_PID",
+                ],
+            )
+            .await
+            else {
+                continue;
+            };
+            if !props.lines().any(|l| {
+                matches!(
+                    l.split_once(" = ").map(|(_, v)| v),
+                    Some("_NET_WM_WINDOW_TYPE_POPUP_MENU" | "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")
+                )
+            }) || !props
+                .lines()
+                .any(|l| l == format!("_NET_WM_PID(CARDINAL) = {pid}"))
+            {
+                continue;
+            }
+            if let Some(stats) =
+                query(vm, "xwininfo", &["-display", ":0", "-id", &id, "-stats"]).await
+                && popup_at(&stats, x, y)
+            {
+                return true;
+            }
+        }
+        false
+    }
     pub fn preview(&self, image: &ImageInput) -> Option<ImageInput> {
         let (x, y) = self.point()?;
         let frame = crate::discovery::decode(image).ok()?;
@@ -185,10 +238,39 @@ impl Row {
     }
 }
 
+fn popup_at(stats: &str, x: u32, y: u32) -> bool {
+    let (Some(left), Some(top), Some(width), Some(height)) = (
+        geometry(stats, "Absolute upper-left X:"),
+        geometry(stats, "Absolute upper-left Y:"),
+        geometry(stats, "Width:"),
+        geometry(stats, "Height:"),
+    ) else {
+        return false;
+    };
+    stats.lines().any(|l| l.trim() == "Map State: IsViewable")
+        && width > 12
+        && height > 15
+        && (left..left.saturating_add(width)).contains(&(x as i32))
+        && top.abs_diff(y as i32) <= 40
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn popup_must_be_mapped_at_the_selected_heading() {
+        let stats = "Absolute upper-left X: 32\nAbsolute upper-left Y: 55\nWidth: 200\nHeight: 90\nMap State: IsViewable";
+        assert!(popup_at(stats, 62, 45));
+        assert!(!popup_at(stats, 240, 45));
+        assert!(!popup_at(stats, 62, 120));
+        assert!(!popup_at(
+            &stats.replace("IsViewable", "IsUnMapped"),
+            62,
+            45
+        ));
+    }
 
     #[test]
     fn menu_is_measured_afresh_and_needs_a_visible_dropdown() -> Result<(), String> {
