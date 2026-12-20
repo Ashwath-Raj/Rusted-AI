@@ -192,7 +192,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
   function updateConnectionChip() {
     const chip = el("hdr-conn-chip");
     if (!chip) return;
-    const label = state.sseConnected ? "System Online" : "Reconnecting";
+    const label = state.sseConnected ? "Events connected" : "Reconnecting";
     chip.textContent = label;
     chip.className = state.sseConnected
       ? "cr-pill cr-pill-ok"
@@ -428,8 +428,8 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
           </div>
           <div class="cr-kv"><span>Model</span><strong>${esc(t.inference.model_name)}</strong></div>
           <div class="cr-kv"><span>Backend / Ctx</span><strong>${esc(t.inference.backend.toUpperCase())} · ${t.inference.context_length}</strong></div>
-          <div class="cr-kv"><span>Last Latency</span><strong>${t.inference.last_ttft_ms != null ? t.inference.last_ttft_ms + " ms" : "—"}</strong></div>
-          <div class="cr-kv"><span>Decode Rate</span><strong>${t.inference.last_tokens_per_sec != null ? t.inference.last_tokens_per_sec.toFixed(1) + " tok/s" : "—"}</strong></div>
+          <div class="cr-kv"><span>Last Latency</span><strong>${t.inference.last_latency_ms != null ? t.inference.last_latency_ms + " ms" : "—"}</strong></div>
+          <div class="cr-kv"><span>Output rate (full turn)</span><strong>${t.inference.last_tokens_per_sec != null ? t.inference.last_tokens_per_sec.toFixed(1) + " tok/s" : "—"}</strong></div>
           <div class="cr-kv"><span>Last Tokens</span><strong>${t.inference.last_prompt_tokens != null ? `${t.inference.last_prompt_tokens} in / ${t.inference.last_completion_tokens} out` : "—"}</strong></div>
           <div class="cr-tsource">Source: ${esc(t.inference.source)} · ${t.inference.last_run_epoch_secs ? "Last run " + formatEpoch(t.inference.last_run_epoch_secs) : "No runs yet"}</div>
         </section>
@@ -605,8 +605,10 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
                   <strong>Approval Required</strong>
                   <span class="cr-badge cr-badge-danger">${esc(req.risk_tier)}</span>
                 </div>
-                <p class="cr-approval-summary">${esc(req.action_summary)}</p>
+                <p class="cr-approval-summary">${esc(req.reason)}</p>
                 <div class="cr-mono cr-muted-val">Tool: ${esc(req.tool_name)} · Step: ${esc(req.step_id)}</div>
+                <pre aria-label="Exact tool arguments">${esc(JSON.stringify(req.arguments, null, 2))}</pre>
+                <div>Expires at ${esc(formatEpoch(req.expires_at_epoch_secs))}</div>
                 <input type="text" class="cr-input cr-approval-note" placeholder="Optional reviewer note" maxlength="512">
                 ${highRisk ? `<label class="cr-check"><input type="checkbox" class="cr-approval-confirm"> Confirm high-risk action</label>` : ""}
                 <div class="cr-btn-row">

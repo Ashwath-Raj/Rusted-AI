@@ -1,6 +1,6 @@
 # RUSTED AI — Control Room Functional Specification
 
-**Status:** Owner-approved UX defaults applied in `crates/rusted-ui` (pending compilation & runtime verification)  
+**Status:** Owner-approved UX defaults applied in `crates/rusted-ui`. See [verification evidence](../PROJECT_STATUS.md).
 **Date:** 2026-12-09  
 **Governing ADRs & Rules:**
 - [`ADR-0005`](../decisions/ADR-0005-LEPTOS-AXUM-CONTROL-ROOM.md) (Leptos + Axum local-only Control Room)
@@ -30,6 +30,12 @@ All Control Room operations flow through `rusted_api::ControlRoomService` (and i
 
 ---
 
+### Operator evidence
+
+The connection indicator reports SSE connectivity. Service, inference and VM readiness come from health checks. Settings displays the configured loopback socket. Telemetry uses the header drawer at desktop width, the shared inspector between 960 and 1279 pixels, and the workspace navigation below 960 pixels.
+
+Inference latency covers the full request. Output rate divides completion tokens by that duration, including prompt processing. A missing first-token measurement stays unset. A pending review displays the policy reason, tool, step, exact arguments and expiry. Trace exposes the ordered audit records under Developer Details.
+
 ## 2. Security & Trust-Boundary Invariants
 
 1. **Loopback-Only Binding (`NFR-005`, `ADR-0005`):**
@@ -37,7 +43,7 @@ All Control Room operations flow through `rusted_api::ControlRoomService` (and i
 2. **Host, Origin, CSRF, and Per-Session Token Flow (`ADR-0005`, `THREAT_MODEL.md`):**
    - `ApiSecurityGuard` enforces exact `Host` matching (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
    - Wildcard CORS (`*`) is forbidden. State-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) require both a matching `Origin` (`http://<allowed_host>`) and a valid `X-CSRF-Token` header.
-   - All authenticated endpoints require `Authorization: Bearer <SessionToken>`, compared in constant time against an unguessable per-session token (`>= MIN_SECURITY_TOKEN_LEN` = 16 bytes) with redacted `Debug` formatting.
+   - The versioned API uses bearer authentication. Browser requests use an HttpOnly, SameSite=Strict session cookie. A fresh HTML task link establishes a session and offers an Open task link before reading any task data. The JSON task endpoint still rejects requests without a valid session.
    - Request bodies are bounded (`DEFAULT_MAX_BODY_BYTES` = 1 MiB) before deserialization, and errors return `RedactedErrorResponse` without leaking stack traces, secrets, or host paths.
 3. **Zero Privileged Access from `rusted-ui` (`ADR-0004`, `ADR-0005`, `ADR-0006`):**
    - `rusted-ui` depends only on `rusted-types` (plus Leptos in M5).

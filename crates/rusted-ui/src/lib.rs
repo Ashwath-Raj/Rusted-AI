@@ -97,10 +97,16 @@ mod tests {
     fn control_room_refreshes_on_emitted_sse_event_and_renders_audit_summary_fields() {
         assert!(CONTROL_ROOM_JS.contains("addEventListener(\"control_room_event\""));
         assert!(CONTROL_ROOM_JS.contains("refreshHealth()"));
+        assert!(CONTROL_ROOM_JS.contains("Events connected"));
         assert!(CONTROL_ROOM_JS.contains("refreshTasks();"));
         assert!(CONTROL_ROOM_JS.contains("Promise.all([refreshHealth(), refreshTelemetry()])"));
         assert!(CONTROL_ROOM_JS.contains("ev.summary"));
         assert!(CONTROL_ROOM_JS.contains("ev.sequence"));
+        assert!(CONTROL_ROOM_JS.contains("t.inference.last_latency_ms"));
+        assert!(CONTROL_ROOM_JS.contains("esc(JSON.stringify(req.arguments"));
+        assert!(CONTROL_ROOM_JS.contains("esc(req.reason)"));
+        assert!(!CONTROL_ROOM_JS.contains("req.action_summary"));
+        assert!(!CONTROL_ROOM_JS.contains("Decode Rate"));
         assert!(CONTROL_ROOM_JS.contains("ev.state"));
         assert!(!CONTROL_ROOM_JS.contains("ev.detail"));
         assert!(CONTROL_ROOM_JS.contains("vm_screenshot_captured"));
@@ -333,5 +339,6 @@ mod tests {
         assert!(CONTROL_ROOM_CSS.contains(".cr-dev-details"));
         assert!(CONTROL_ROOM_CSS.contains(".cr-lesson-card"));
         assert!(CONTROL_ROOM_CSS.contains(r#".cr-grid[data-telemetry="closed"]"#));
+        assert!(CONTROL_ROOM_CSS.contains("@media (min-width: 1280px)"));
     }
 }

@@ -588,7 +588,9 @@ pub struct InferenceTelemetry {
     pub context_length: u32,
     /// Last recorded time-to-first-token in milliseconds.
     pub last_ttft_ms: Option<u64>,
-    /// Last recorded decode rate in tokens/second.
+    /// Last full inference request duration, including prompt processing.
+    pub last_latency_ms: Option<u64>,
+    /// Completion tokens per second across the full request.
     pub last_tokens_per_sec: Option<f32>,
     /// Last recorded prompt token count.
     pub last_prompt_tokens: Option<u32>,

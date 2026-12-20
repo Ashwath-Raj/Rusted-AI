@@ -255,18 +255,15 @@ impl HierarchicalPlanState {
             SubtaskRecord {
                 subtask_id: s2.clone(),
                 parent_task_id: task_id.clone(),
-                title: "Observe & execute guest interactions".to_string(),
-                description:
-                    "Perform visually grounded interactions inside the isolated Ubuntu guest"
-                        .to_string(),
+                title: "Execute authorized actions".to_string(),
+                description: "Use the permitted tools and inspect their results".to_string(),
                 status: SubtaskStatus::Ready,
                 priority: 2,
                 dependencies: vec![s1],
                 attempts: 0,
                 latest_observation: None,
                 current_hypothesis: None,
-                completion_criteria:
-                    "Required guest actions completed with screenshot verification".to_string(),
+                completion_criteria: "Record observations for the requested actions".to_string(),
                 evidence_refs: Vec::new(),
                 created_at_epoch_secs: now,
                 started_at_epoch_secs: None,
@@ -825,6 +822,7 @@ mod tests {
         let mut state = HierarchicalPlanState::default();
         state.ensure_initialized(&tid, "Find honeybees on violet flowers", 10);
         assert_eq!(state.subtasks.len(), 3);
+        assert!(!state.subtasks[1].completion_criteria.contains("screenshot"));
 
         let mut args = BTreeMap::new();
         args.insert("action".to_string(), json!("create_subtasks"));

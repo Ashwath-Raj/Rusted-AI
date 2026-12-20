@@ -372,6 +372,19 @@ async fn task_detail_page_handler(
     Path(raw_task_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiRejection> {
+    // An external link does not carry the Strict session cookie. Establish the
+    // same session as the console shell before reading any task data.
+    if state.browser_session_token.is_some() && validate_browser_session(&state, &headers).is_err()
+    {
+        return Ok(html_response(&state, r#"<!doctype html><html lang="en"><head>
+            <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Open task — RUSTED AI</title><link rel="stylesheet" href="/assets/control_room.css">
+            </head><body><main class="cr-main"><section class="cr-card">
+            <p class="cr-eyebrow">RUSTED AI</p><h1>Local session ready</h1>
+            <p>Continue to the task in this browser. Cookies must be enabled for this local site.</p>
+            <a class="cr-btn cr-btn-primary" href="">Open task</a>
+            </section></main></body></html>"#.to_owned()));
+    }
     validate_browser_session(&state, &headers)?;
     let task_id = TaskId::new(raw_task_id).map_err(ApiError::from)?;
     let detail = state.handler.service().get_task_detail(&task_id).await?;
@@ -572,6 +585,7 @@ fn render_control_room_page(
     } else {
         "cr-pill cr-pill-muted"
     };
+    let bind_address = state.bind_config.socket_addr();
     let vm_pill_label = if vm_ready { "VM: Ready" } else { "VM: Offline" };
     let inf_label = if inf_ready { "Ready" } else { "Not loaded" };
     let vm_label = if vm_ready { "Ready" } else { "Offline" };
@@ -612,7 +626,7 @@ fn render_control_room_page(
         <button type="button" id="hdr-profile-btn" class="cr-btn" aria-haspopup="true" title="Operator profile">Profile</button>
         <div id="hdr-settings-pop" class="cr-popover" hidden>
           <div class="cr-tcard-head"><span>Runtime Settings</span></div>
-          <div class="cr-kv"><span>Bind Address</span><strong>127.0.0.1:8484</strong></div>
+          <div class="cr-kv"><span>Bind Address</span><strong>{bind_address}</strong></div>
           <div class="cr-kv"><span>Auth Mode</span><strong>HttpOnly + CSRF</strong></div>
           <div class="cr-kv"><span>Network Egress</span><strong>Policy-Gated</strong></div>
           <a class="cr-btn" href="/health" target="_blank" rel="noopener">Open Health JSON</a>
@@ -2323,6 +2337,34 @@ mod tests {
 
         Ok(())
     }
+    #[tokio::test]
+    async fn fresh_task_link_establishes_session_without_disclosing_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+        for path in ["/ui/tasks/private-task", "/ui/api/tasks/private-task"] {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8484")
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            if path.starts_with("/ui/api/") {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()?
+                    .contains("SameSite=Strict")
+            );
+            let html = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
+            assert!(html.contains("Open task"));
+            assert!(!html.contains("private-task"));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn browser_control_room_renders_live_server_data_and_sets_http_only_session_cookie()
     -> Result<(), Box<dyn std::error::Error>> {

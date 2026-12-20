@@ -1357,6 +1357,7 @@ const MAX_CONTROL_ROOM_LOGS: usize = 500;
 struct InferenceRunMetrics {
     active: bool,
     last_ttft_ms: Option<u64>,
+    last_latency_ms: Option<u64>,
     last_tokens_per_sec: Option<f32>,
     last_prompt_tokens: Option<u32>,
     last_completion_tokens: Option<u32>,
@@ -4209,6 +4210,7 @@ impl ComposedTaskService {
             backend,
             context_length: self.config.inference.context_length,
             last_ttft_ms: snapshot.last_ttft_ms,
+            last_latency_ms: snapshot.last_latency_ms,
             last_tokens_per_sec: snapshot.last_tokens_per_sec,
             last_prompt_tokens: snapshot.last_prompt_tokens,
             last_completion_tokens: snapshot.last_completion_tokens,
@@ -5447,6 +5449,7 @@ async fn run_task_loop_inner(
             if let Ok(ref resp) = inf_res {
                 // Non-streaming inference measures total latency, never TTFT.
                 guard.last_ttft_ms = None;
+                guard.last_latency_ms = Some(inf_elapsed_ms);
                 guard.last_tokens_per_sec = None;
                 guard.last_run_epoch_secs = Some(epoch_secs());
                 if let Some(usage) = resp.usage {
