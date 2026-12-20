@@ -609,13 +609,10 @@ impl Desktop {
                         question.push_str("\nChecked workflow hint from a verified run: the same menu is present.");
                     }
                     question.push_str(&format!("\nMatching header label measured at x={x}, y={y}. Click the visible label once, left button."));
+                    if let Some(tool) = tools.iter().find(|t| t.name == "guest_gui_click") {
+                        defs.push(menu::click_definition(tool, x, y));
+                    }
                 }
-                defs.extend(
-                    tools
-                        .iter()
-                        .filter(|t| t.name == "guest_gui_click")
-                        .cloned(),
-                );
             }
             Phase::Act => {
                 let wm = self
@@ -674,7 +671,9 @@ impl Desktop {
             && let Some(image) = self.shot.as_ref().and_then(|shot| row.preview(shot))
         {
             user.images.push(image);
-        } else if let Some(shot) = &self.shot {
+        } else if self.phase != Phase::SelectMenu
+            && let Some(shot) = &self.shot
+        {
             user.images.push(shot.clone());
         }
         req.messages = vec![

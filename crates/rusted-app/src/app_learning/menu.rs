@@ -5,6 +5,27 @@ use crate::discovery::encode;
 use image::{RgbImage, imageops};
 use rusted_types::{ImageInput, learning::MenuItem};
 
+/// Advertise only the freshly measured point. The controller still validates
+/// the model's actual arguments against the row before policy evaluation.
+pub(super) fn click_definition(
+    tool: &rusted_types::ToolDefinition,
+    x: u32,
+    y: u32,
+) -> rusted_types::ToolDefinition {
+    let mut scoped = tool.clone();
+    scoped.parameters_schema = serde_json::json!({
+        "type":"object",
+        "properties":{
+            "x":{"type":"integer","enum":[x]},
+            "y":{"type":"integer","enum":[y]},
+            "button":{"type":"string","enum":["left"]}
+        },
+        "required":["x","y"],
+        "additionalProperties":false
+    });
+    scoped
+}
+
 pub(super) struct Row {
     y: u32,
     spans: Vec<(u32, u32)>,
@@ -258,6 +279,19 @@ fn popup_at(stats: &str, x: u32, y: u32) -> bool {
 mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn click_schema_tracks_current_menu_position() {
+        let tool =
+            rusted_types::ToolDefinition::new("guest_gui_click", "Click.", serde_json::json!({}));
+        for (x, y) in [(151, 71), (251, 40)] {
+            let scoped = click_definition(&tool, x, y);
+            let props = &scoped.parameters_schema["properties"];
+            assert_eq!(props["x"]["enum"], serde_json::json!([x]));
+            assert_eq!(props["y"]["enum"], serde_json::json!([y]));
+            assert_eq!(props["button"]["enum"], serde_json::json!(["left"]));
+        }
+    }
 
     #[test]
     fn popup_must_be_mapped_at_the_selected_heading() {
