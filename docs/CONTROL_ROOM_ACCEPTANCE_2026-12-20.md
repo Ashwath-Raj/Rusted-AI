@@ -445,3 +445,104 @@ sha256sum --check cuda.sha256
 ```
 
 Open `http://127.0.0.1:18485/`, submit one objective from the table and wait for completion. Stop the app normally, restart from the same directory with the same database and a new guest snapshot, and submit that objective unchanged. Open Learning, refresh the graph and search for the app. Inspect the example task, its source, the Trace and current screenshot. For a negative check change the guest display between finished tasks. Review the new observation for a changed comparison and check that the old hint is absent from the model request.
+
+## Browser research and editor saves
+
+### A. Executive result
+
+M4 and M5, FR-001 through FR-009 and FR-012 through FR-016. The acceptance test uses one operator objective per task. Reviews of the proposed public URL and guest document are explicit Control Room decisions. They do not send messages to Gemma. The app and QEMU both restart between topics. The private SQLite store persists and the guest disk resets.
+
+### B. Architecture
+
+The [document workflow](architecture/AGENT_LIFECYCLE.md#browser-research-and-guest-documents) uses the existing orchestration, embedded inference, typed guest tools, approval flow, screenshots and workflow projection. The model proposes the article, browser actions, filename, draft, save and read-back. Rust checks preconditions, permissions and results. The research controller retains application metadata and checked shortcuts for subsequent runs. The Control Room graph links both applications to the workflow.
+
+### C. Defects and corrections
+
+- A native shortcut sometimes contained a whole control chord in one array element. The input mapper now handles both encodings of a control chord while preserving original proposals in the audit.
+- The model could repeatedly request an unchanged screenshot. The controller limits new frames and uses a fresh article frame as a request for visual transcription.
+- Nano's Write Out opens a filename dialog. The initial model proposed Write Out again. The updated controller isolates the active dialog and offers single-key input there. The visual check sees the editor client alone. Neither an unrelated browser title nor a successful input is enough to complete the task.
+- The first candidate restricted tool choice at most steps. The expanded catalog lets Gemma select actions and use either a fresh visual read or a copied article. Premature actions are rejected without dispatch. The save dialog retains its narrower input contract.
+
+- An earlier origami draft confused a widespread practice with a known origin. Lexical checks now reject certain dropped uncertainty qualifiers. A separate tool-free turn of the same model reviews the draft against current evidence. It cannot dispatch, grant approval or substitute a different proposal. The final origami draft omitted the unsupported claim.
+
+### D. Embedded inference
+
+Both final runs used Gemma 4 E2B Q4_K_M with its BF16 projector and embedded mistral.rs on CUDA, with a 2,048-token context. Each request was independently bounded. Token totals below sum all turns, including rejected proposals, source review and visual verification. Time to first token was null in telemetry.
+
+| Topic | Model load | Turns | Input / generated tokens | Sum of inference latency | Final visual turn |
+|---|---:|---:|---:|---:|---:|
+| Evaporation | 15,774 ms | 13 | 4,904 / 271 | 23,381 ms | 9.71 tokens/s |
+| Origami | 12,751 ms | 15 | 5,273 / 296 | 26,751 ms | 9.79 tokens/s |
+
+The initial navigation request offered seven tools. The model selected Brave. It chose page selection and clipboard reading in both runs. The alternate screenshot-only source route has unit coverage for availability but no live acceptance result. The saved-document visual read ran live on both. One premature clipboard read per task and two additional key proposals after the second save were blocked before dispatch. All 20 actual tool invocations succeeded. Each reviewer returned YES before the approved native proposal proceeded.
+
+### E. Guest and security
+
+The test machine ran Ubuntu 26.04.1 LTS with a GeForce RTX 3050 6 GB Laptop GPU, KVM, QMP, a private TAP, pinned SSH and the unprivileged guest agent. Guest egress began disabled and was enabled through the reviewed task operation. Each live decision used the Control Room approval UI. No blanket approval, host file export, UI scripting inside the guest or direct guest write supplied the document. Nano ran in its own terminal with no interactive shell. Task evidence is retained locally. Runtime files and screenshots are outside Git.
+
+### F. Commands and checks
+
+```bash
+cargo fmt --all -- --check
+git diff --check
+cargo clippy --workspace --all-targets --locked -j1 -- -D warnings
+cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --ignored --nocapture --test-threads=1
+cargo test --workspace --locked -j1 --no-fail-fast
+export CUDA_HOME=/usr/local/cuda-13.1 CUDA_ROOT=/usr/local/cuda-13.1 CUDA_PATH=/usr/local/cuda-13.1
+export PATH="$CUDA_HOME/bin:$PATH" LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+cargo build --release --locked -j1 -p rusted-app --features cuda
+D="$HOME/.local/state/rusted-app-verification-20261220"
+(cd "$D" && ./rusted-cuda --config cuda.toml --check-config && sha256sum --check cuda.sha256)
+```
+
+Formatting, whitespace, strict workspace Clippy, CUDA build and the configuration and checksum checks passed. The workspace suite passed 242 tests with 13 ignored and no failures. The separate ignored interrupt test reaped QEMU and closed paths for INT, TERM and HUP before SSH readiness. Cargo also reported a future compatibility warning in the upstream proc-macro-error2 2.0.1 package.
+
+### G. Live demonstration
+
+The two final objectives were submitted verbatim, one per task.
+
+1. Research evaporation in the browser, write a short summary in a text editor and save it.
+2. Research origami in the browser, write a short summary in a text editor and save it.
+
+The same release was used before and after shutdown. Its SHA-256 was `1b3e6c4a7c9f588572abc40ac963448c6d606cee74cbc965762128582eafcb68`. The first app and QEMU processes, 107571 and 107614, exited before the new pair, 109856 and 109900, started. The old QMP socket was gone. The new guest had no evaporation file.
+
+| Evidence | Evaporation | Origami |
+|---|---|---|
+| Task | `task-1797789320-1` | `task-1797789552-1` |
+| Selected reference | [Evaporation](https://en.wikipedia.org/wiki/Evaporation) | [Origami](https://en.wikipedia.org/wiki/Origami) |
+| Workspace file | `evaporation_research.txt` | `origami_summary.txt` |
+| Bytes | 253 | 177 |
+| Saved editor artifact | `art-1797789394-6` | `art-1797789625-6` |
+| SHA-256 of file | `be56157b6fbaec99d79e3fb5e538d56cc29c24706bdbf338af71ba3773c1d6d8` | `c10c307de30eba97f695bff1661b046da02661f5b0877fea5c21c71e4f8a849a` |
+| API / SQLite events | 120 / 120 | 126 / 126 |
+| Operator messages / additional instructions | 1 / 0 | 1 / 0 |
+| Reviewed actions / checked PNG hashes | 2 / 8 | 2 / 8 |
+
+The dispatched path in each run was Brave navigation, screenshot, Select All, Copy, clipboard read, editor launch, reviewed typing, Write Out, filename confirmation and confined file read. Both final frames showed the matching text in nano with “Wrote 1 line”. The approved draft, read-back and independent guest `sha256sum` agreed. The model's visual transcript sometimes rendered underscores as spaces. The exact path was verified separately. Each task used fresh research. The model requests contained no example from the other topic. The saved summaries cover surface vaporization and cooling, and paper folding into two- and three-dimensional forms. They agree with the selected passages.
+
+The [origami memory record](http://127.0.0.1:18485/ui/memory?node=task%2Ftask-1797789552-1) shows checked reuse with the preceding evaporation task as its source. The workflow graph linked Brave and GNU nano to six completed examples across builds. Both final tasks used previously observed shortcut hints. The database was retained across tests. The release was healthy, with no pending approvals and guest egress disabled at the end. Evidence remains in `$D/artifacts/<task-id>/<artifact-id>.png` and `$D/data/rusted-ai.sqlite3`.
+
+Earlier attempts are excluded from the final pair. The first four attempts encountered combined shortcut syntax, GPU memory pressure, repeated observation and a filename-dialog failure. Photosynthesis and Saturn passed on the bounded candidate. An expanded-choice run exposed the dialog problem again. The next evaporation and origami runs verified file storage but exposed the inaccurate origami statement. The final two tasks used the reviewed build. An unrelated GPU cache was released only when idle.
+
+Changed implementation files were `rusted-app/src/{app_learning,lib,orchestrator,research}.rs`, `rusted-tools/src/{executor,lib,schema}.rs`, `rusted-policy/src/lib.rs` and `rusted-api/src/memory_graph.rs` under `crates/`. Documentation changed in `docs/architecture/AGENT_LIFECYCLE.md`, this report and `docs/PROJECT_STATUS.md`.
+
+### H. Known limitations
+
+This is a bounded, single-reference workflow for direct English or Simple English Wikipedia article titles matching the prompt. It does not demonstrate open-web search, source comparison or arbitrary editor support. The text adapter uses restricted GNU nano in an Xfce terminal and one printable ASCII paragraph. The source and editor are real guest applications. A workflow match offers shortcuts after checks. The model still proposes each input. A task cannot proceed past policy decisions unattended. Lexical checks and transcription do not guarantee factual accuracy. The final visual check confirms the subject. Exact filename and bytes come from the confined read. The guest is disposable, so only the final guest file is expected to remain live.
+
+### I. Local checkpoints
+
+On `codex/control-room-repair-20261210-2147`, recovery branch `codex/recovery-research-20261220` points to `d46f273`. Local implementation checkpoints were `9851f76` (typed tools and controller), `40f80c8` (bounded screenshots and window isolation) `f579c31` (model tool selection and evidence boundaries) and `4b54ade` (source review). This report is in the subsequent documentation checkpoint. Only the pre-existing untracked `crates/rusted-app/artifacts/` and `crates/rusted-app/data/` remained outside Git. Nothing was pushed.
+
+### J. Repeat on the provisioned workstation
+
+The profile and its checksum manifest are private machine-local assets. The starter requires the existing TAP and firewall helper. From the checked release in section F, use the existing service if live. To start when the profile is stopped, run the following commands.
+
+```bash
+D="$HOME/.local/state/rusted-app-verification-20261220"
+unit="rusted-app-research-$(date +%s)"
+systemd-run --user --unit="$unit" --collect --service-type=exec \
+  --property=KillMode=mixed --property=TimeoutStopSec=90s "$D/launch.sh"
+```
+
+Open [Control Room](http://127.0.0.1:18485/) and start one new task with the first objective in section G. Review the exact browser URL, confirm high risk and approve, then review the document name and paragraph and approve the guest-only input. Do not add any messages. Compare the terminal summary, approvals, last editor frame and read-back. While the guest is still running, verify the guest file hash via the pinned guest agent. After preserving the evidence and checking that there are no other live tasks, stop the test unit with `systemctl --user stop "$unit"`. This discards the snapshot. Repeat the startup block with the same SQLite store, submit the second objective, then inspect the [knowledge graph](http://127.0.0.1:18485/ui/memory) and compare the source task ID and evidence links.
