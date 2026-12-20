@@ -331,3 +331,117 @@ Branch `codex/control-room-repair-20261210-2147` started this change at `64f35f3
 Use the [CUDA release procedure](#cuda-release-procedure) with the provisioned snapshot profile and the same SQLite location. In the Control Room, start each task on a fresh desktop or with only a blank browser tab. Set the guest display and Brave window before clicking Run. Submit one prompt from the table, review the exact network query, then leave the agent alone. Inspect the screenshot, preview, approvals and Trace after the task terminates. Close only the result tab before the next task.
 
 Open Learning and select Refresh inside Knowledge graph. Click a layout to see its check and evidence. Select an example task and use Open task to inspect its history. Use Expand graph for the larger view. Run another subject on the same layout, then change the display for a further task. Compare the source task and check result on each observation. Reuse requires matching current landmarks, so a changed browser banner or new layout can cause a full scan even on the same display.
+
+## Desktop workflow memory across restarts
+
+### A. Result
+
+All seven tasks on the last CUDA release passed across Thunar, Xfce Terminal and Settings Manager. The persistent matrix contains 23 completed tasks and three earlier failures. All three failed objectives subsequently passed. The test exercises FR-001 through FR-009 and FR-012 through FR-016 in M4 and M5. Each task receives one ordinary objective. The operator instruction array must be empty. A successful repeat counts as reuse only if a checked hint reached Gemma, the model returned a matching proposal, and the source task and new evidence survived in SQLite.
+
+### B. Architecture
+
+The application discovers guest system desktop entries or starts with the focused X11 window. The new app launcher accepts a single constrained system ID, has no file or URL parameters, and uses the guest GUI policy. See [desktop workflow learning](architecture/AGENT_LIFECYCLE.md#learning-a-desktop-workflow) and the [Control Room graph](architecture/CONTROL_ROOM_FUNCTIONAL_SPEC.md).
+
+### C. Failures and fixes
+
+- The original app could remember Brave grids. Its other tool sequences lacked checked per-step preconditions. The new typed observations bind a sequence to an actual window class and objective digest.
+- The guest accepted lowercase function keys but the desktop stayed unchanged. Canonical X11 key names fixed dispatch. Unchanged screenshots failed verification.
+- A guessed accelerator opened the wrong menu. Fresh visual transcription and label measurement replaced shortcut guessing for named menus. No app names, requested subjects or fixed click positions are in the matching logic.
+- Gemma sometimes rejected an already fullscreen or maximized terminal. Window-only objectives now use the observed flags, client size, screen size and a follow-up foreground check alongside visual description.
+- In the persistent test database, `task-1797783894-1` and `task-1797783942-2` failed on build `c702024`. Gemma transcribed the visible commands and simultaneously answered NO to the presence of a popup. Both failed records were excluded from learning. Build `14555a9` checks the native popup, position, visibility and process ownership and asks the model to read the commands.
+- A host reboot cleared an earlier temporary run directory. The acceptance database was recreated in a private persistent directory. The pre-reboot records are excluded from this matrix. A separate GPU workload competed for memory. Its cached model was unloaded while idle, without disabling its service.
+
+### D. Inference
+
+The embedded mistral.rs backend loaded the local Gemma 4 E2B Q4_K_M model and BF16 projector with 2048 tokens of context on the RTX 3050 Laptop GPU. The first two persistent sessions reported load times of 16,779 and 22,365 ms. Per-turn rates below include prefill. Nonstreaming responses supplied no independent first-token or decode-only timings.
+
+| Model proposal | Prompt tokens | Output tokens | Turn ms | Output tokens/s |
+|---|---:|---:|---:|---:|
+| Terminal fullscreen from guest bindings | 768 | 22 | 5001 | 4.4 |
+| Same task after checked recall | 480 | 22 | 2354 | 9.3 |
+| Thunar maximize from guest bindings | 760 | 22 | 8649 | 2.5 |
+| Same task after checked recall | 472 | 22 | 3070 | 7.2 |
+
+These are individual observations with changing host load. The model had 288 fewer input tokens for each checked shortcut. There is no controlled speed benchmark.
+
+### E. Guest and isolation
+
+Ubuntu 26.04.1 host, QEMU/KVM, two vCPUs, 3072 MiB, private TAP, snapshot mode, authenticated guest agent, loopback Control Room on port 18485. The original guest configuration was copied with CUDA selected and a separate private QMP socket path. The guest used no shared home mount or inbound port forwarding. Egress stayed disabled. The tests involved no guest file write, shell command typed by the model or change to system settings.
+
+The first persistent session used app PID 21967 and QEMU PID 22015. The second used 33393 and 33442. The third used 36319 and 36362. The old child process and QMP socket disappeared on both stops. The second and third sessions ran the same executable, independently checked at `/proc/<pid>/exe`, with SHA-256 `2ffd582edcfe99e0e5d0d9ea3a20bc4226cf89696f4e19e4e3499acf732aecd9`.
+
+The last session on `b650bc8` used app PID 42812 and QEMU PID 42855. Its executable matched the checked SHA-256 `4f581ba4e7a803ae0d753a6d484eca3e66aeb93bfafee810626bbbc150085822`. Authenticated SSH took 138,746 ms and model load took 20,579 ms.
+
+### F. Checks
+
+```bash
+cargo fmt --all -- --check
+git diff --check
+cargo clippy --workspace --all-targets --locked -j1 -- -D warnings
+cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --ignored --nocapture --test-threads=1
+cargo test --workspace --locked -j1 --no-fail-fast
+cargo build --release --locked -j1 -p rusted-app --features cuda
+```
+
+All passed. The workspace suite reported 233 passed, 0 failed and 13 ignored. The separate pre-SSH interrupt test reaped QEMU for INT, TERM and HUP. Cargo reported the existing future compatibility warning for `proc-macro-error2` 2.0.1.
+
+### G. One-prompt demonstrations
+
+Between tasks the harness closed finished windows, retained a focused window for an active-app test, changed display size or restarted the app and guest. Each task was submitted once through the authenticated Control Room. There was no input from the operator during a task. The model proposed the launcher and the input. The system checked the app identity, observed screen and prerequisites. After a click or keyboard input it verified the new screen and recorded the evidence before completion.
+
+| Objective | First verified task | Checked repeat after restart |
+|---|---|---|
+| Open Thunar and maximize its window. | `task-1797783999-4` | `task-1797784442-4` |
+| Open Xfce Terminal and put its window in fullscreen. | `task-1797783965-3` | `task-1797784418-3` |
+| Open Thunar and show its Help menu. | `task-1797784349-1` | `task-1797784643-1` |
+| Open Xfce Terminal and show its Terminal menu. | `task-1797784396-2` | `task-1797784681-2` |
+| Open Settings Manager and maximize its window. | `task-1797784465-5` | `task-1797784704-3` |
+
+The first two successful window examples were on `c702024`. Both were reused on `14555a9`. The next three pairs used two cold starts of `14555a9`. New menu tasks read six labels. A matching repeat read one label from the freshly located candidate before proposing a click. Thunar showed Contents and About. Xfce Terminal showed Set Title and Set Title Color. No terminal commands were typed.
+
+After the display changed from 1280 × 800 to 1024 × 768, `task-1797784726-4` compared against `task-1797784643-1`, withheld the old hint and read the full row. The next run `task-1797784749-5` reused the smaller layout and checked one label. The graph in the authenticated Control Room showed the four runs, the change, its source and subsequent reuse. The File menu in the terminal also passed on the smaller display in `task-1797784772-6`. The display was returned to 1280 × 800.
+
+A second test used the same objective in different foreground apps, **In the active window, show the Edit menu.** The terminal launch and maximize task `task-1797784798-7` and Edit task `task-1797784837-8` succeeded. In Thunar, after `task-1797784858-9`, the model proposed x=43 for an observed x=59 in task `task-1797784881-10`. The controller rejected it before any click. There was no cross-app hint. The fix scopes the click schema to the fresh measurement and separates visual identification from argument generation. The model still has to request the click. The executor never substitutes its own coordinates.
+
+**Final repeat on `b650bc8`.** After a fourth cold boot the following seven tasks all passed. The same active-window objective learned a fresh record in Thunar and recalled the correct terminal example even though the menu label, window size and point were identical.
+
+| Task | Result |
+|---|---|
+| `task-1797785185-1` | Thunar maximize reused `task-1797784858-9`. |
+| `task-1797785228-2` | Focused Thunar Edit opened at the measured center. Undo and Redo appeared. No terminal hint was supplied. |
+| `task-1797785247-3` | Terminal maximize reused `task-1797784798-7`. |
+| `task-1797785270-4` | Focused terminal Edit reused `task-1797784837-8`. Copy and Copy as HTML appeared. |
+| `task-1797785287-5` | Settings Manager maximize reused `task-1797784704-3`. |
+| `task-1797785309-6` | Changed Thunar layout. No hint. It reread all six labels, measured Help at (275, 62) instead of (280, 67), then verified the popup. |
+| `task-1797785330-7` | Read just Help, reused `task-1797785309-6` and verified the commands. |
+
+The 26 retained tasks had zero operator instructions and zero approvals. All 23 completed records had a checked evidence ID and two screenshots with matching SHA-256 digests. The API and SQLite audit event counts matched for every task. There were nine new records, twelve checked reuses and two detected changes. Every source link matched the app and objective. Inference requests contained checked hints only for those twelve reuses. The graph showed six examples of the Thunar Help path and the change linked to both its source and the subsequent reuse. The guest display was restored to 1280 × 800.
+
+### H. Limits
+
+The agent learns through stored examples. The model weights stay fixed. Lookup considers the most recent 128 completed tasks, at most ten input steps per desktop session and the same whitespace-normalized objective digest. New wording or changed parameters can cause a cold start. A checked hint does not grant authority or execute an input. The helper omits raw typed text, window titles, paths and click coordinates. The ordinary audit and screenshots retain task evidence.
+
+The discovery path uses guest X11 metadata and up to 256 system desktop entries. A focused app can also be inspected without a launcher. In-app menu recognition relies on a horizontal row of text groups and native popup metadata. The executable check uses size and modification time, and the visual check uses coarse landmarks. Neither can detect every possible change. Cross-application handoffs, arbitrary custom widgets, Wayland, software upgrades on a live guest and long multi-step jobs have not been demonstrated.
+
+### I. Local checkpoints
+
+This change started at `ac6bf84` on `codex/control-room-repair-20261210-2147`. The existing untracked `crates/rusted-app/artifacts/` and `crates/rusted-app/data/` were left untouched. No push.
+
+| Local checkpoint | Changes |
+|---|---|
+| `58a7d8d04613ff76dd9bd01185ce420912f4015c` | Application memory, storage projection, graph and launcher policy |
+| `c7020240a02844775da008ea2f4ebe849893ed75` | Key names, menu discovery and window verification |
+| `14555a91386ea81c7ca8319bf11f99534c292e3f` | Popup ownership, visibility and command checks |
+| `b650bc80fc3640cac1d8fc5fbb14af200a00f640` | Click constraints derived from the current header |
+
+### J. Reproduction
+
+On this provisioned Ubuntu machine, use the existing private TAP and installed default-deny helper. Only one supervisor can own the TAP. The recreated NetworkManager profile was in memory for this boot only. The repository's normal host setup is required again if that TAP is absent. For a stopped instance, run the checked local launcher.
+
+```bash
+cd "$HOME/.local/state/rusted-app-verification-20261220"
+sha256sum --check cuda.sha256
+./launch.sh
+```
+
+Open `http://127.0.0.1:18485/`, submit one objective from the table and wait for completion. Stop the app normally, restart from the same directory with the same database and a new guest snapshot, and submit that objective unchanged. Open Learning, refresh the graph and search for the app. Inspect the example task, its source, the Trace and current screenshot. For a negative check change the guest display between finished tasks. Review the new observation for a changed comparison and check that the old hint is absent from the model request.
