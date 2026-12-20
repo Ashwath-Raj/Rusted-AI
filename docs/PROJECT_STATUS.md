@@ -1,9 +1,13 @@
 # RUSTED AI — Project Status
 
-**Last updated:** 2026-12-20
+**Last updated:** 2026-12-21
 **Status source:** Repository inspection and local build/test verification
 
-## Current evidence · 2026-12-20
+## Current evidence · 2026-12-21
+
+- **M4 and M5 open web comparisons** through `5db25ea`. [Live evidence and reproduction](OPEN_WEB_ACCEPTANCE_2026-12-21.md) cover one prompt each for rainbows and ocean tides on the same CUDA binary across a full app and QEMU restart. Gemma searched in guest Brave, read two non-Wikipedia articles per task and saved each comparison through Xedit. Both exact guest hashes, all 32 screenshot hashes and API / SQLite event counts matched. Each task had four action approvals and no additional operator instructions. The graph linked the two tasks and recorded changed observations on the second. The workspace passed 249 tests with 13 ignored. The separate startup interrupt test also passed. Guest egress was disabled after both tasks.
+
+## Evidence · 2026-12-20
 
 - **M4 and M5 browser research and editor saves** through `4b54ade`. [Live evidence and restart procedure](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#browser-research-and-editor-saves) cover two one-prompt tasks on the same CUDA release. Gemma researched evaporation in Brave, saved and verified a nano document, then repeated the workflow for origami after a full app and QEMU restart. Both tasks used explicit URL and document approvals, with no follow-up instructions. The graph linked the second task to the first after fresh checks. All 16 screenshot hashes and both independent guest file hashes matched. The workspace suite passed 242 tests with 13 ignored. The separate QEMU interrupt test also passed. The evidence covers a bounded encyclopedia workflow in a disposable guest.
 
