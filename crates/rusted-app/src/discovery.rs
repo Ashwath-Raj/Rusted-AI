@@ -172,7 +172,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 // Coarse colour coverage is a ranking hint. It cannot verify a result.
-fn color_rank(tile: &RgbImage, color: &str) -> u32 {
+fn color_rank(tile: &RgbImage, color: &str) -> u64 {
     let hits = tile
         .pixels()
         .step_by(5)
@@ -190,7 +190,8 @@ fn color_rank(tile: &RgbImage, color: &str) -> u32 {
             }
         })
         .count();
-    5000 * hits as u32 / (tile.width() * tile.height())
+    // Multiplication can exceed u32 for a large tile on a 4K desktop.
+    5000 * hits as u64 / (u64::from(tile.width()) * u64::from(tile.height())).max(1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -549,6 +550,12 @@ mod tests {
         search.assess(&answer("Four birds"))?;
         assert!(search.assess(&answer("no")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn large_tiles_do_not_overflow_color_ranking() {
+        let tile = RgbImage::from_pixel(2500, 1800, Rgb([30, 160, 40]));
+        assert_eq!(color_rank(&tile, "green"), 1000);
     }
 
     #[test]
