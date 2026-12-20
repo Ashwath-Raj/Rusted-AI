@@ -98,7 +98,11 @@ impl Graph {
                 || format!("flow/{}", w.steps.join("/")),
                 |d| format!("flow/{app}/{}/{}", d.intent, w.steps.join("/")),
             );
-            let label = if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
+            let document = w.steps.iter().any(|s| s == "guest_editor_type")
+                && w.steps.iter().any(|s| s == "guest_browser_open");
+            let label = if document {
+                "Research → save summary".into()
+            } else if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
                 "Image preview".into()
             } else if w.steps
                 == [
@@ -134,6 +138,9 @@ impl Graph {
             }
             graph.node(&flow, "workflow", &label, &description);
             graph.link(app, &flow, "workflow", "observed in");
+            if document {
+                graph.link("brave", &flow, "workflow", "observed in");
+            }
             for (step, title) in w.steps.iter().zip(&path) {
                 let action = format!("action/{step}");
                 graph.node(&action, "action", title, step);

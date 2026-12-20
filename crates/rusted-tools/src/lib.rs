@@ -307,6 +307,48 @@ mod tests {
     }
 
     #[test]
+    fn editor_requires_scoped_approval_and_plain_text() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+        let task = TaskId::new("research")?;
+        let step = PlanStepId::new("draft")?;
+        let draft = |text: &str| {
+            make_proposal(
+                "guest_editor_type",
+                vec![("path", json!("note.txt")), ("text", json!(text))],
+            )
+        };
+        assert!(matches!(
+            PolicyEngine::evaluate(&ctx, &task, &step, &draft("Draft.")),
+            PolicyDecision::RequiresApproval { .. }
+        ));
+        assert!(matches!(
+            PolicyEngine::evaluate(&PolicyContext::default(), &task, &step, &draft("Draft.")),
+            PolicyDecision::Denied { .. }
+        ));
+        GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &draft("Draft."))?)?;
+        for text in ["Draft.\n", "a\u{1b}b", "--help", &"w".repeat(641)] {
+            assert!(
+                GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &draft(text))?)
+                    .is_err()
+            );
+        }
+        for path in [
+            "../note.txt",
+            "/tmp/note.txt",
+            "-o.txt",
+            "file.sh",
+            "file .txt",
+            "a.txt.txt",
+        ] {
+            let open = make_proposal("guest_editor_open", vec![("path", json!(path))]);
+            assert!(
+                GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &open)?).is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn schema_rejects_unknown_fields_and_invalid_bounds() -> Result<(), Box<dyn std::error::Error>>
     {
         let ctx = PolicyContext::with_standard_guest_capabilities();

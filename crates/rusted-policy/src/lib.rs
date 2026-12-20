@@ -296,6 +296,24 @@ impl PolicyEngine {
                     requires_approval: false,
                 })
             }
+            "guest_editor_open" | "guest_editor_type" => {
+                require_non_empty_string(proposal, "path")?;
+                let typing = proposal.tool_name == "guest_editor_type";
+                capabilities.insert(Capability::GuestGuiObserve);
+                capabilities.insert(Capability::GuestGuiInput);
+                capabilities.insert(Capability::GuestRead);
+                if typing {
+                    require_non_empty_string(proposal, "text")?;
+                    capabilities.insert(Capability::GuestFilesystemWrite);
+                }
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: RiskTier::Medium,
+                    idempotent: false,
+                    requires_approval: typing,
+                })
+            }
             "guest_browser_open" => {
                 capabilities.insert(Capability::GuestGuiInput);
                 capabilities.insert(Capability::GuestGuiObserve);

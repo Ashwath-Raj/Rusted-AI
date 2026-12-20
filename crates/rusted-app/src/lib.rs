@@ -11,6 +11,7 @@ mod discovery;
 pub mod learning_memory;
 pub mod logging;
 pub mod orchestrator;
+mod research;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]
 pub mod splash;
 #[cfg(test)]

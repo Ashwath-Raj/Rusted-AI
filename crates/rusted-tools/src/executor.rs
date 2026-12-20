@@ -233,6 +233,26 @@ impl GuestToolExecutor {
                 self.run_shell(step_id, "guest_shell", &req, deadline, cancel)
                     .await
             }
+            GuestToolRequest::GuestEditorOpen { path } => {
+                // The guest agent sets cwd to the confined workspace. No shell is
+                // involved and the terminal exits with its sole child.
+                let req = GuestExecRequest {
+                    command: "setsid".into(),
+                    args: vec![
+                        "-f".into(),
+                        "xfce4-terminal".into(),
+                        "--disable-server".into(),
+                        "--execute".into(),
+                        "nano".into(),
+                        "-IRSL".into(),
+                        path,
+                    ],
+                    working_dir: None,
+                    max_output_bytes: 4096,
+                };
+                self.run_shell(step_id, "guest_editor_open", &req, deadline, cancel)
+                    .await
+            }
             GuestToolRequest::GuestAppOpen { desktop_id } => {
                 let req = GuestExecRequest {
                     command: "setsid".into(),
@@ -1179,9 +1199,11 @@ impl GuestToolExecutor {
     ) -> ToolExecutionOutcome {
         // A dispatched input can return before the compositor paints the new frame.
         // Keep the redraw allowance inside the cancellable observation deadline.
-        let redraw = if tool_name == "guest_app_open" {
+        let redraw = if matches!(tool_name, "guest_app_open" | "guest_editor_open") {
             Duration::from_millis(1600).min(self.observation_timeout / 2)
-        } else if tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait" {
+        } else if tool_name == "guest_editor_type"
+            || (tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait")
+        {
             Duration::from_millis(600).min(self.observation_timeout / 3)
         } else {
             Duration::ZERO

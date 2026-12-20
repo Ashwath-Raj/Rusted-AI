@@ -616,7 +616,10 @@ fn map_gui_action(action: &ToolsGuiAction) -> VmGuiAction {
                 .join("+"),
         },
         ToolsGuiAction::Hotkey { keys } => VmGuiAction::Hotkey {
-            keys: keys.iter().map(|k| x11_key(k.as_str())).collect(),
+            keys: crate::app_learning::chord(keys.iter().map(|k| k.as_str()))
+                .iter()
+                .map(|k| x11_key(k))
+                .collect(),
         },
         ToolsGuiAction::Scroll { dx, dy } => VmGuiAction::Scroll { dx: *dx, dy: *dy },
     }
@@ -1226,6 +1229,28 @@ impl ToolDispatcher for ComposedToolDispatcher {
             });
         }
 
+        if call.proposal().tool_name == "guest_editor_type" {
+            let path = call
+                .proposal()
+                .arguments
+                .get("path")
+                .and_then(|p| p.as_str());
+            if !path.is_some_and(|p| {
+                self.rt.block_on(crate::research::editor_ready(
+                    self.backend.guest_client.as_ref(),
+                    p,
+                ))
+            }) {
+                return Ok(ToolExecutionResult {
+                    step_id: step_id.clone(),
+                    tool_name: call.proposal().tool_name.clone(),
+                    status: ToolExecutionStatus::Failed,
+                    error_category: Some(ErrorCategory::Denied),
+                    summary: "Editor or destination changed while awaiting approval".into(),
+                    observed_state: None,
+                });
+            }
+        }
         let outcome = self.rt.block_on(self.executor.execute_with_cancel(
             step_id,
             call,
@@ -5161,6 +5186,7 @@ fn summarize_tool_target(proposal: &ToolProposal) -> String {
 
 fn is_gui_or_browser_tool(tool_name: &str) -> bool {
     tool_name.starts_with("guest_gui_")
+        || tool_name.starts_with("guest_editor_")
         || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
@@ -5396,8 +5422,13 @@ async fn run_task_loop_inner(
         );
     }
 
-    let mut discovery = Discovery::new(objective);
-    let mut desktop = if discovery.is_none()
+    let mut research = crate::research::Research::new(objective);
+    let mut discovery = research
+        .is_none()
+        .then(|| Discovery::new(objective))
+        .flatten();
+    let mut desktop = if research.is_none()
+        && discovery.is_none()
         && exact_file_goal(objective).is_none()
         && screenshot_question(objective).is_none()
         && ctx.vm_ready.load(Ordering::Acquire)
@@ -5415,6 +5446,15 @@ async fn run_task_loop_inner(
             .await
             .unwrap_or_default();
         search.recall(browser_version, recent);
+        (String::new(), Vec::new())
+    } else if let Some(session) = &mut research {
+        session.recall(
+            ctx.storage
+                .hierarchy
+                .recent_workflows()
+                .await
+                .unwrap_or_default(),
+        );
         (String::new(), Vec::new())
     } else if desktop.is_some() {
         (String::new(), Vec::new())
@@ -5491,6 +5531,10 @@ async fn run_task_loop_inner(
         let prior_messages = messages.len();
         drain_operator_instructions(ctx, task_id, &mut messages).await;
         if messages.len() != prior_messages {
+            if research.is_some() {
+                let _=transition_and_persist(ctx, task_id,TaskState::Failed,None,"Document objective changed. Start a new task for fresh source and approval checks.").await;
+                return;
+            }
             // Do not continue a pending visual selection under changed instructions.
             discovery = None;
             desktop = None;
@@ -5512,6 +5556,8 @@ async fn run_task_loop_inner(
             .with_enable_thinking(enable_thinking_retry);
         if let Some(search) = &discovery {
             search.configure(&mut inf_req, &ctx.allowed_tools);
+        } else if let Some(session) = &research {
+            session.configure(&mut inf_req, &ctx.allowed_tools);
         } else if let Some(session) = &desktop {
             session.configure(&mut inf_req, &ctx.allowed_tools);
         } else if !reading_frame {
@@ -5678,7 +5724,9 @@ async fn run_task_loop_inner(
             return;
         }
 
-        let decision = if let Some(session) = &mut desktop {
+        let decision = if let Some(session) = &mut research {
+            Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
+        } else if let Some(session) = &mut desktop {
             Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
         } else {
             discovery.as_mut().map(|search| search.assess(&inf_resp))
@@ -5873,16 +5921,22 @@ async fn run_task_loop_inner(
                 desktop
                     .as_ref()
                     .and_then(|s| s.summary.as_deref())
+                    .or_else(|| research.as_ref().and_then(|s| s.summary.as_deref()))
                     .unwrap_or_else(|| {
                         discovery
                             .as_ref()
                             .map_or(inf_resp.content.as_str(), Discovery::summary)
                     }),
             );
-            if let Some(session) = &desktop {
+            if desktop.is_some() || research.is_some() {
                 let Some(json) = latest_screenshot_id
                     .as_deref()
-                    .and_then(|id| session.observation(id))
+                    .and_then(|id| {
+                        desktop
+                            .as_ref()
+                            .and_then(|s| s.observation(id))
+                            .or_else(|| research.as_ref().and_then(|s| s.observation(id)))
+                    })
                     .and_then(|o| serde_json::to_string(&o).ok())
                 else {
                     let _ = transition_and_persist(
@@ -6120,6 +6174,7 @@ async fn run_task_loop_inner(
                     || (write && (verified_write || contents != Some(expected)))
             });
             if (proposal.tool_name == "guest_app_open" && desktop.is_none())
+                || (proposal.tool_name.starts_with("guest_editor_") && research.is_none())
                 || invalid_goal
                 || (write
                     && (contents.is_none()
@@ -6724,6 +6779,25 @@ async fn run_task_loop_inner(
                 }
             };
             // Approved and directly authorized calls share the same verification gate.
+            if let Some(session) = &mut research
+                && let Err(reason) = session
+                    .observe(
+                        ctx.guest_client.as_ref(),
+                        &step_result,
+                        screenshot_observations.last().map(|(_, shot)| shot),
+                    )
+                    .await
+            {
+                let _ = transition_and_persist(
+                    ctx,
+                    task_id,
+                    TaskState::Failed,
+                    Some(step.id.clone()),
+                    &redact_secrets(&reason),
+                )
+                .await;
+                return;
+            }
             if let Some(session) = &mut desktop {
                 let Some((_, shot)) = screenshot_observations
                     .last()

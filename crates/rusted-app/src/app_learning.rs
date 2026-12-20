@@ -25,7 +25,11 @@ const INPUTS: &[&str] = &[
 const DIR: &str = "/usr/share/applications";
 const MAX_ACTIONS: usize = 10;
 
-async fn query(vm: &dyn GuestRuntimeClient, program: &str, args: &[&str]) -> Option<String> {
+pub(crate) async fn query(
+    vm: &dyn GuestRuntimeClient,
+    program: &str,
+    args: &[&str],
+) -> Option<String> {
     let req = GuestExecRequest {
         program: program.into(),
         args: args.iter().map(|s| s.to_string()).collect(),
@@ -140,7 +144,7 @@ async fn installed(vm: &dyn GuestRuntimeClient, goal: &str) -> Option<Target> {
     select(goal, &entries)
 }
 
-async fn active(vm: &dyn GuestRuntimeClient) -> Option<String> {
+pub(crate) async fn active(vm: &dyn GuestRuntimeClient) -> Option<String> {
     let root = query(
         vm,
         "xprop",
@@ -156,12 +160,12 @@ async fn active(vm: &dyn GuestRuntimeClient) -> Option<String> {
     (number != 0).then(|| format!("0x{number:x}"))
 }
 
-struct Window {
-    pid: u32,
-    origin: (i32, i32),
-    id: String,
-    class: String,
-    stamp: WindowStamp,
+pub(crate) struct Window {
+    pub(crate) pid: u32,
+    pub(crate) origin: (i32, i32),
+    pub(crate) id: String,
+    pub(crate) class: String,
+    pub(crate) stamp: WindowStamp,
 }
 
 impl Window {
@@ -189,7 +193,7 @@ fn geometry(info: &str, field: &str) -> Option<i32> {
         .find_map(|l| l.trim().strip_prefix(field)?.trim().parse().ok())
 }
 
-async fn inspect(vm: &dyn GuestRuntimeClient, shot: &ImageInput) -> Option<Window> {
+pub(crate) async fn inspect(vm: &dyn GuestRuntimeClient, shot: &ImageInput) -> Option<Window> {
     let id = active(vm).await?;
     let properties = query(
         vm,
@@ -281,7 +285,7 @@ async fn inspect(vm: &dyn GuestRuntimeClient, shot: &ImageInput) -> Option<Windo
     })
 }
 
-fn agrees(a: &WindowStamp, b: &WindowStamp) -> bool {
+pub(crate) fn agrees(a: &WindowStamp, b: &WindowStamp) -> bool {
     !a.revision.is_empty()
         && a.revision == b.revision
         && a.display == b.display
@@ -404,17 +408,37 @@ fn desired_state(goal: &str, stamp: &WindowStamp) -> Option<bool> {
     }
 }
 
-fn action_for(call: &ToolProposal, before: WindowStamp) -> AppStep {
+// Accept both common native tool encodings of a control chord. Only split
+// a single modifier and one ASCII letter. Keep other sequences unchanged.
+pub(crate) fn chord<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut list = keys.map(str::to_owned).collect::<Vec<_>>();
+    if let [one] = list.as_slice()
+        && let Some((m, k)) = one.split_once('+')
+        && m.eq_ignore_ascii_case("ctrl")
+        && k.len() == 1
+        && k.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return vec![m.to_ascii_lowercase(), k.to_ascii_lowercase()];
+    }
+    if let [m, k] = list.as_mut_slice()
+        && m.eq_ignore_ascii_case("ctrl")
+        && k.len() == 1
+    {
+        k.make_ascii_lowercase();
+    }
+    list
+}
+
+pub(crate) fn action_for(call: &ToolProposal, before: WindowStamp) -> AppStep {
     let mut shortcut = Vec::new();
     if call.tool_name == HOTKEY
         && let Some(keys) = call.arguments.get("keys").and_then(|s| s.as_array())
     {
-        let list = keys
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::to_ascii_lowercase)
+        let list = chord(keys.iter().filter_map(|v| v.as_str()))
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
             .collect::<Vec<_>>();
-        if list.len() == keys.len() && retainable(&list) {
+        if keys.iter().all(|k| k.is_string()) && retainable(&list) {
             shortcut = list;
         }
     }

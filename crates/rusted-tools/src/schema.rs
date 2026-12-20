@@ -771,6 +771,11 @@ pub enum GuestToolRequest {
         /// Bare, validated system desktop ID.
         desktop_id: String,
     },
+    /// Open a new guest workspace document in an isolated graphical terminal.
+    GuestEditorOpen {
+        /// A single bare, non-option .txt filename.
+        path: String,
+    },
     /// Launch Brave Browser inside the isolated guest display (never Firefox).
     GuestBrowserOpen {
         /// Optional validated initial HTTPS URL.
@@ -1274,6 +1279,56 @@ impl GuestToolRequest {
                     purpose: raw.purpose,
                 }
             }
+            "guest_editor_open" | "guest_editor_type" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Document {
+                    path: String,
+                    #[serde(default)]
+                    text: Option<String>,
+                }
+                let Document { path, text } = parse_args(proposal_name, call)?;
+                let valid = path.strip_suffix(".txt").is_some_and(|stem| {
+                    stem.len() <= 60
+                        && stem.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && stem
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                });
+                if !valid {
+                    return Err(ToolError::Validation {
+                        field: "path".into(),
+                        reason: "expected a simple workspace text filename".into(),
+                    });
+                }
+                match (proposal_name, text) {
+                    ("guest_editor_open", None) => Self::GuestEditorOpen { path },
+                    ("guest_editor_type", Some(text))
+                        if text.len() <= 640
+                            && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+                            && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) =>
+                    {
+                        let action = GuiAction::TypeText {
+                            text: BoundedString::new(text)?,
+                        };
+                        action.validate()?;
+                        Self::GuestGuiClick {
+                            action,
+                            tool_name: proposal_name.into(),
+                            basis_screenshot_id: None,
+                            purpose: Some(format!("type into {path}")),
+                            expected_result: None,
+                        }
+                    }
+                    _ => {
+                        return Err(ToolError::Validation {
+                            field: "text".into(),
+                            reason: "expected a single printable paragraph only for editor typing"
+                                .into(),
+                        });
+                    }
+                }
+            }
             "guest_app_open" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1354,6 +1409,7 @@ impl GuestToolRequest {
             Self::GuestGuiWait { .. } => "guest_gui_wait",
             Self::GuestClipboardRead { .. } => "guest_clipboard_read",
             Self::GuestClipboardWrite { .. } => "guest_clipboard_write",
+            Self::GuestEditorOpen { .. } => "guest_editor_open",
             Self::GuestAppOpen { .. } => "guest_app_open",
             Self::GuestBrowserOpen { .. } => "guest_browser_open",
             Self::GuestNetworkRequest { .. } => "guest_network_request",
@@ -1371,6 +1427,7 @@ impl GuestToolRequest {
             Self::GuestGuiAct { .. }
                 | Self::GuestGuiClick { .. }
                 | Self::GuestGuiWait { .. }
+                | Self::GuestEditorOpen { .. }
                 | Self::GuestAppOpen { .. }
                 | Self::GuestBrowserOpen { .. }
                 | Self::GuestShell { .. }
@@ -1393,6 +1450,7 @@ impl GuestToolRequest {
             | Self::GuestGuiWait { .. }
             | Self::GuestClipboardRead { .. }
             | Self::GuestClipboardWrite { .. }
+            | Self::GuestEditorOpen { .. }
             | Self::GuestAppOpen { .. }
             | Self::GuestBrowserOpen { .. }
             | Self::GuestBrowserSearchImages { .. }
