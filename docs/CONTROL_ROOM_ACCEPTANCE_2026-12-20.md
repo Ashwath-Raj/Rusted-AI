@@ -157,3 +157,42 @@ WHERE task_id = 'task-1797760252-1' ORDER BY sequence;
 `cargo fmt --all -- --check`, `git diff --check` and `cargo clippy --workspace --all-targets --locked -j1 -- -D warnings` passed. `cargo test --workspace --locked -j1 --no-fail-fast` passed 209 tests with 13 ignored. Cargo reported a future compatibility warning for the upstream `proc-macro-error2` dependency. The live runs above were separate from the workspace suite.
 
 The final session remained healthy with the VM and model ready and zero pending approvals. The file belongs to the disposable guest snapshot and will disappear on shutdown. SQLite preserves the task history independently.
+
+## Live desktop and image discovery
+
+M4 verification covered FR-006 through FR-009 and FR-014 through FR-016. The checks used the local CUDA Gemma 4 E2B model with its vision projector, the existing private TAP, disposable Ubuntu desktop snapshots, and the authenticated Control Room at port 18485. All network actions below used the console's high-risk confirmation and approval controls. The guest started with egress disabled. The deployment left the original configuration and base disk unchanged.
+
+### Editor and observation checks
+
+In the first session Gemma used the XFCE launcher, Xedit, keyboard input and mouse clicks. The model opened the launcher again after opening Xedit and returned a truncated answer on `task-1797760836-3`. The original app accepted it. A follow-up task finished the edit. A separate screenshot-only task, `task-1797760970-6`, read the saved line without the expected answer in its prompt.
+
+After rebuilding at `8b5cf1b`, the first combined attempt, `task-1797761784-1`, described typing and saving after only a hotkey and a screenshot. The review rejected this result despite its completed status. This motivated the [literal typing check](architecture/AGENT_LIFECYCLE.md#desktop-checks).
+
+The follow-up used the open launcher. Task `task-1797761844-2` typed the Xedit launch command and pressed Return. Task `task-1797761864-3` clicked in the document, typed `Two honeybees on a red flower` and clicked Save. The screenshot showed the save confirmation and matching document. The guest agent first confirmed that `meadow-1546.txt` was absent, then read the exact line from the newly saved file. No direct file write was used. Task `task-1797761906-4` independently transcribed the line. The save and transcription screenshots both had SHA-256 `e21ab1b1b29c4b26ea4e7b16f9078000a28e52621d220aab805b3765c63edea6`.
+
+### Discovery checks
+
+- In Brave, `task-1797760985-7` searched DuckDuckGo Images for `two honeybees sitting on one red flower`. One candidate had an airborne bee. The operator guided the selection of [Alamy 2C919WJ](https://c8.alamy.com/comp/2C919WJ/two-honeybees-on-a-red-flower-2C919WJ.jpg) from the results. Task `task-1797761495-16` opened the photo and reported two honeybees on a red flower. The URL also contained the answer. With the filename hidden, the initial independent counts were incorrect.
+- Before the redraw change the post-click screenshot for `task-1797761142-10` still showed the grid. After the change, `task-1797761944-5` searched for `two honeybees on a red flower alamy` and chose its own thumbnail at (379, 641). The recorded post-click frame showed the selected preview. The tool summary asked the model to inspect the screenshot without claiming zero results.
+- The operator read the View File link from the guest hover state. Task `task-1797761986-7` opened [Alamy 2K2H16A](https://c8.alamy.com/comp/2K2H16A/honey-bees-collecting-pollen-on-a-red-flower-2K2H16A.jpg). The image shows two bees in the same orange-red flower, on opposite sides of the yellow center. The model overcounted in the enlarged view. The operator verified the pixels and checked the artifact hashes, SQLite invocations and approval records. A completed model answer alone was insufficient for this check.
+
+### Final CUDA run
+
+The rebuild with the changes in `143f160` started a fresh guest. The running executable had SHA-256 `c6361a54da8dabe1eebab9198b356b3a1eda3ac15d77be0062269dfb010529c0`. The controller authenticated to the guest after 137 seconds. The CUDA process used 4,856 MiB of GPU memory during the search. The measurements below are from this run.
+
+| Task | Observed outcome |
+|---|---|
+| `task-1797762393-1` | The guest agent confirmed the target was absent first. Gemma opened the XFCE launcher, typed `xedit /home/rusted/workspace/flowers.txt` and pressed Return. |
+| `task-1797762426-2` | With operator-supplied click positions, Gemma focused the document, typed the literal once and clicked Save. The screenshot showed the saved path and document. Independent guest-agent read-back returned all 29 bytes of `Two honeybees on a red flower`, with no trailing newline. |
+| `task-1797762442-3`, `task-1797762451-4` | The first blind transcription missed the y in honeybees. With the line location identified and the expected text withheld, the second returned the exact sentence. Both inspections and the save used frames with SHA-256 `6524949882f34e81d5a02a647c923be30bcaaac313dc5368ae84859eb179da46`. |
+| `task-1797762458-5` | The operator reviewed the query `two honeybees on a red flower alamy` and approved the search. Gemma opened Brave results and selected a red peony. The preview included additional insects near the top, so the reviewer rejected the match. |
+| `task-1797762500-6`, `task-1797762516-7` | Guided by the operator, Gemma closed the preview, returned to the top of the results, clicked the second thumbnail and hovered over View File. The browser displayed the direct source URL. |
+| `task-1797762536-8` | The operator supplied the observed URL and approved that browser action. Gemma opened [Alamy S372HR](https://c8.alamy.com/comp/S372HR/two-busy-bees-on-red-flowers-S372HR.jpg) and pressed F11. Review showed two bees on the same red bloom with the URL and caption hidden. |
+| `task-1797762568-9` | Asked how many honeybees were visible, the isolated screenshot check returned `2`. |
+| `task-1797762578-10` | A fresh question asked for the number of insects, activity and main flower color. Gemma answered “Two bees are feeding on the center of a red flower.” Both photo checks used the same frame, SHA-256 `ba5f6f66d5170ad53deee94763893e0b91f54f9da7b633ab7a2144d13a93b587`. |
+
+The request audit showed one allowed screenshot tool followed by a separate question with one image and no tools. The Control Room displayed the matching response and image. Screenshot hashes were checked for all ten tasks. The API and SQLite audit counts matched for each task. Both browser tasks recorded task-scoped egress revocation, and telemetry returned to disabled. Health showed the guest and model ready with zero pending approvals. The saved file belongs to the current disposable guest.
+
+The guided desktop and discovery checks passed. Autonomous candidate selection, reliable exact counting across photographs and unassisted transcription remain open. The earlier incorrect counts were on different images, so this run cannot establish a general improvement in counting accuracy.
+
+The CUDA release and profile validation followed the [release procedure](#cuda-release-procedure). Formatting, whitespace checks and locked workspace Clippy passed. The locked workspace suite passed 213 tests with 13 ignored. The opt-in `interrupt_before_ssh_ready` test passed separately for SIGINT, SIGTERM and SIGHUP. Cargo still reports an upstream future compatibility warning for `proc-macro-error2` 2.0.1.

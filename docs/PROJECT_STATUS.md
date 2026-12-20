@@ -5,6 +5,8 @@
 
 ## Current evidence · 2026-12-20
 
+- **M4 guided GUI and discovery checks passed** through `143f160`. [Desktop and image evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#final-cuda-run) records Xedit save, exact guest read-back and screenshot transcription, an approved Brave search, selection assistance and read-only visual verification of two bees on one red flower. Egress returned to disabled. Independent selection and counting remain inconsistent. The workspace passed 213 tests with 13 ignored, plus a separate pre-SSH interruption test.
+
 - **Rebuilt CUDA cold start passed** on Ubuntu 26.04.1 and the RTX 3050 Laptop GPU. Application commit `50241f4` cleaned up a real private-TAP launch interrupted before SSH, then booted on the same paths. [Cold-start acceptance](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#rebuilt-cuda-cold-start) records the commands, approval, GPU measurements and independent guest verification. Task `task-1797760252-1` completed with 34 matching bytes and 29 matching live and persisted audit events. Standalone read `task-1797760401-2` also returned the exact contents.
 
 - **M3 startup cleanup and M2 file read**. [Interrupted boot and read-only regression](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#interrupted-boot-and-read-only-regression) passed 15 pre-authentication KVM interruptions across SIGINT, SIGTERM and SIGHUP. The rebuilt CPU runtime read the original proof through the live guest agent and returned its exact text. The CUDA release passed headless and desktop smoke checks with a VM-offline profile. The original CUDA guest stayed live throughout. The default workspace suite passed 209 tests with 13 ignored. The opt-in interruption test ran separately.
