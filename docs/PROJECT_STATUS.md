@@ -5,6 +5,8 @@
 
 ## Current evidence · 2026-12-20
 
+- **M4 and M5 single-prompt image discovery passed** on CUDA with a fresh QEMU desktop at `17a4a66`. [Task evidence and follow-up checks](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#single-prompt-photo-discovery) cover the model-generated search, one network approval, autonomous selection, preview verification and egress revocation. Task `task-1797763567-1` completed in 38 seconds with zero follow-up instructions. The high-resolution ranking fix at `b7470b3` passed an offline replay and the workspace suite with 217 passed and 13 ignored. Broader reliability across sites and photographs remains unverified.
+
 - **M4 guided GUI and discovery checks passed** through `143f160`. [Desktop and image evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#final-cuda-run) records Xedit save, exact guest read-back and screenshot transcription, an approved Brave search, selection assistance and read-only visual verification of two bees on one red flower. Egress returned to disabled. Independent selection and counting remain inconsistent. The workspace passed 213 tests with 13 ignored, plus a separate pre-SSH interruption test.
 
 - **Rebuilt CUDA cold start passed** on Ubuntu 26.04.1 and the RTX 3050 Laptop GPU. Application commit `50241f4` cleaned up a real private-TAP launch interrupted before SSH, then booted on the same paths. [Cold-start acceptance](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#rebuilt-cuda-cold-start) records the commands, approval, GPU measurements and independent guest verification. Task `task-1797760252-1` completed with 34 matching bytes and 29 matching live and persisted audit events. Standalone read `task-1797760401-2` also returned the exact contents.

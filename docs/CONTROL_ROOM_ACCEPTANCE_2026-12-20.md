@@ -193,6 +193,46 @@ The rebuild with the changes in `143f160` started a fresh guest. The running exe
 
 The request audit showed one allowed screenshot tool followed by a separate question with one image and no tools. The Control Room displayed the matching response and image. Screenshot hashes were checked for all ten tasks. The API and SQLite audit counts matched for each task. Both browser tasks recorded task-scoped egress revocation, and telemetry returned to disabled. Health showed the guest and model ready with zero pending approvals. The saved file belongs to the current disposable guest.
 
-The guided desktop and discovery checks passed. Autonomous candidate selection, reliable exact counting across photographs and unassisted transcription remain open. The earlier incorrect counts were on different images, so this run cannot establish a general improvement in counting accuracy.
+The guided desktop and discovery checks passed. This run left autonomous selection, reliable exact counting across photographs and unassisted transcription open. See the [subsequent autonomous run](#single-prompt-photo-discovery) for the independent selection result.
 
 The CUDA release and profile validation followed the [release procedure](#cuda-release-procedure). Formatting, whitespace checks and locked workspace Clippy passed. The locked workspace suite passed 213 tests with 13 ignored. The opt-in `interrupt_before_ssh_ready` test passed separately for SIGINT, SIGTERM and SIGHUP. Cargo still reports an upstream future compatibility warning for `proc-macro-error2` 2.0.1.
+
+## Single-prompt photo discovery
+
+**Passed on a fresh guest** with application commit `17a4a6651797d981f709a6f8a20d27a6bf6d74fc`. The previous QEMU process exited and its control socket disappeared before the CUDA release started. The new guest authenticated in 136 seconds with egress disabled. SQLite history was retained. The discovery inference requests contained no earlier task text, search results, learned hints or screenshots.
+
+In the Control Room the operator clicked Run once with this entire prompt.
+
+> Find a photo of two honeybees sitting on a red flower.
+
+Task `task-1797763567-1` completed in 38 seconds including model load and the network decision. The conversation contains one operator entry. The only intervention after submission was confirmation and approval of the proposed image search. The operator did not select a site, provide coordinates, steer the task or open any result.
+
+| Stage | Observed result |
+|---|---|
+| Query | Gemma proposed `guest_browser_search_images` with `two honeybees sitting on a red flower`. Brave displayed live DuckDuckGo Images results in the guest. |
+| Selection | Rust detected five eligible regions and ranked them using the requested color. The highest-ranked region was in the second row. Gemma saw only its pixels, with the query and captions withheld. It answered “Two bees are feeding on the center of a red and yellow flower.” A separate comparison to the objective returned YES. |
+| Opening | The app computed the candidate center from the fresh grid. Gemma proposed a left click at (172, 675). The target passed validation and policy, and the guest opened the Alamy preview. |
+| Verification | The preview matched the selected region with a mean absolute channel difference of 5 on a 0–255 scale after resampling. The app saved the 321 × 205 visible crop. A new tool-free request without the desired count or color returned “Two bees are interacting with the center of a red and yellow flower.” Visual review confirmed two bees on the same red-petaled bloom with yellow near its center. |
+| Cleanup | The audit recorded automatic revocation at event 39. Telemetry showed egress disabled, the VM and model ready, and no approvals pending. |
+
+The authenticated API and read-only SQLite query agreed on all 39 events in order, comparing sequence, task ID, state, kind, step ID and summary. Both invocations succeeded. All three PNG files matched their stored SHA-256 hashes. The grid was `art-1797763598-1001`, the opened preview desktop was `art-1797763603-1` and the isolated result was `art-1797763603-2` with SHA-256 `83edac237501343bc3c3f54db54bc69854b7e863afdf5b7ba0cea38fe5f2b8a7`.
+
+Embedded Gemma 4 E2B Q4_K_M and the BF16 projector loaded in 17.243 seconds using CUDA with mixed GPU and CPU placement. The final request used 324 prompt and 15 completion tokens in 1.823 seconds, or 8.23 tokens per second. Nonstreaming telemetry did not measure time to first token.
+
+This run establishes independent selection and verification of a search preview for this prompt. It did not download an original or visit the publisher. The [photo discovery checks](architecture/AGENT_LIFECYCLE.md#photo-discovery) depend on the browser layout and the small model's visual judgments. The live task accepted its first ranked candidate. Rejection and exhaustion paths have separate regression coverage.
+
+### Follow-up checks
+
+The initial workspace verification passed 216 tests. A subsequent review found that the color ranking multiplication could overflow on large screens. Commit `b7470b3cc6d25ef0c58f2cfeebde3d8086b7995b` widened the arithmetic and added a 2500 × 1800 regression. The CUDA rebuild and configuration check passed. A local replay fed the recorded grid, opened frame and five inference responses through the revised selector. It chose the same region and returned an identical PNG. This was an offline check. The live guest was left on the original completed task.
+
+The final commands below passed. Unit tests reported 204 passed and 3 ignored. Integration tests reported 13 passed and 10 ignored. The startup interruption test ran separately and passed for all three signals. Cargo still reported the upstream future compatibility warning for proc-macro-error2 2.0.1.
+
+```bash
+cargo fmt --all -- --check
+git diff --check
+cargo clippy --workspace --all-targets --locked -j1 -- -D warnings
+cargo test --workspace --locked -j1 --no-fail-fast
+cargo test --locked -j1 -p rusted-app --lib interrupt_before_ssh_ready -- --ignored --nocapture --test-threads=1
+```
+
+To repeat this check, use the [CUDA release procedure](#cuda-release-procedure) with a fresh disposable guest. Enter the prompt above in the Control Room and click Run once. Review the actual proposed query, confirm the high-risk action and approve the search if it matches the request. Leave the browser and task instructions untouched. Compare the new screenshot and stored preview with the question. Search rankings can change between runs.
