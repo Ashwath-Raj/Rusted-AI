@@ -1,15 +1,15 @@
 # RUSTED AI — Project Status
 
-**Last updated:** 2026-12-19
+**Last updated:** 2026-12-20
 **Status source:** Repository inspection and local build/test verification
 
-## Current evidence · 2026-12-19
+## Current evidence · 2026-12-20
 
 M1–M6 remain **In Progress** overall. [Acceptance evidence and execution log](ACCEPTANCE_2026-12-19.md) cover code through `7a18d04`. The [audit](../PROJECT_AUDIT.md) describes the baseline defects. Earlier entries below are historical.
 
 - **Verified** on this host for the stated checks only. The CPU release built, formatting, workspace checking and strict Clippy passed, and 206 default tests passed with 12 ignored. All five opt-in Gemma smokes passed separately on CPU and in a CUDA build with mixed GPU and CPU placement. The SDK used the GGUF tokenizer after a vocabulary mismatch.
 - **Verified** independently. The native desktop smoke passed. Real Gemma proposed a guest write that the reviewer rejected. A separate memory lookup completed with linked native calls and a second model turn. Both records survived restart. The existing pinned SSH guest agent wrote and returned 34 matching bytes during a separate protocol check.
-- **Blocked** for full file acceptance. The installed firewall helper cannot run under this session's NoNewPrivs restriction. The latest app aborts before launching QEMU in that case. The operator chose independent checks only. No approved model-generated guest task reached completion.
+- **Verified** on 2026-12-20. The operator launched the CPU release from Ubuntu with the existing snapshot configuration and egress disabled. Task `task-1797754975-1` completed after explicit approval, one guest write and one guest read. The app and an independent guest-agent read both confirmed all 34 bytes. See the [live acceptance record](ACCEPTANCE_2026-12-19.md#live-cpu-guest-verification).
 
 ## Historical overview · 2026-12-11
 

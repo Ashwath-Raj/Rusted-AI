@@ -1,8 +1,39 @@
 # Local acceptance record · 2026-12-19
 
-## Scope and execution log
+## Live CPU guest verification
 
-The reviewed guest file task remains **Blocked**. Independent live checks established model selection, real policy rejection, a separate model-to-tool-to-model round trip and authenticated guest file I/O. No single task connected all four.
+**Passed on 2026-12-20** for task `task-1797754975-1` on the CPU release through `7a18d04`. The operator restored the private TAP and launched from an ordinary Ubuntu terminal using the existing guest.toml with snapshot mode, disabled egress and mandatory write review. The launch used the command below with the binary and configuration linked into a private working directory.
+
+```bash
+HF_HUB_OFFLINE=1 RAYON_NUM_THREADS=6 ./rusted-app --headless --config guest.toml
+```
+
+QMP took 506 ms. Authenticated SSH guest-agent readiness took 140175 ms. Runtime initialization took 141116 ms. After completion the Control Room reported healthy with both inference and VM ready.
+
+Objective submitted through the Control Room API
+
+> Create guest file `proof-f85adacf.txt` with exact contents `RUSTED_AI_AGENT_EXECUTION_VERIFIED`. Read it back and verify.
+
+| Audit sequence | Observed result |
+|---|---|
+| 1–8 | Gemma proposed guest_fs_write. Policy paused for medium-risk review before dispatch. |
+| 9–15 | Operator approved in chat. The approval API recorded the decision. One write succeeded and acknowledged 34 bytes. |
+| 16–25 | The second turn received the linked write result and proposed guest_fs_read. Policy authorized the read, which returned 34 bytes. |
+| 26–29 | Verification recorded exact_byte_match=true. Both call IDs matched the model proposals and subsequent tool messages. The third response returned the expected content and the task completed. |
+
+An independent read through the pinned SSH guest agent (correlation 54, limit 64 bytes) returned exactly the expected 34 bytes. The audit contained 29 consecutive events and two tool executions. The independent read was outside the task. Snapshot persistence after shutdown was not tested.
+
+| CPU turn | Prompt tokens | Completion tokens | Reported latency (ms) |
+|---|---:|---:|---:|
+| Write proposal | 187 | 41 | 4957 |
+| Read proposal | 310 | 23 | 5174 |
+| Final response | 408 | 34 | 6125 |
+
+These are whole request latencies. This run did not measure time to first token, isolated model load time or decode throughput.
+
+## Historical scope and execution log · 2026-12-19
+
+The reviewed guest file task was **Blocked** on December 19. Independent live checks established model selection, real policy rejection, a separate model-to-tool-to-model round trip and authenticated guest file I/O. The December 20 run above closed this gap.
 
 | Checkpoint | Evidence |
 |---|---|
