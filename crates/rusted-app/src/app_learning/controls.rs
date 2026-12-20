@@ -49,6 +49,26 @@ impl Panel {
         (!panel.controls.is_empty()).then_some(panel)
     }
 
+    /// Preserve defaults when the task does not ask for a particular
+    /// setting. Do not offer a previously executed handle to the model.
+    pub(crate) fn remaining(
+        mut self,
+        used: &[(String, String)],
+        goal: &str,
+        modal: bool,
+    ) -> Option<Self> {
+        let goal = super::words(goal);
+        self.controls.retain(|c| {
+            let setting = matches!(
+                c.role.as_str(),
+                "radio button" | "check box" | "toggle button"
+            );
+            !used.iter().any(|(handle, _)| handle == &c.handle)
+                && (!modal || !setting || goal.contains(&super::words(&c.label)))
+        });
+        (!self.controls.is_empty()).then_some(self)
+    }
+
     pub(crate) fn definition(&self) -> ToolDefinition {
         let labels: Vec<_> = self.controls.iter().map(|c| &c.label).collect();
         ToolDefinition::new(
@@ -88,6 +108,27 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserve_dialog_defaults_and_hide_consumed_controls() -> Result<(), String> {
+        let data = json!({"window":"0x4","pid":9,"controls":[
+            {"role":"radio button","label":"Square","handle":"a".repeat(64)},
+            {"role":"push button","label":"Apply","handle":"b".repeat(64)}
+        ],"labels":[]})
+        .to_string();
+        let panel = || Panel::parse(&data, "0x4", 9).ok_or("bad dialog");
+        let used = [("b".repeat(64), "Apply".to_owned())];
+        assert!(panel()?.remaining(&used, "Draw a line", true).is_none());
+        assert!(panel()?.remaining(&used, "Draw a square", true).is_some());
+        let fresh = panel()?
+            .remaining(&[], "Draw a line", true)
+            .ok_or("no actions")?;
+        assert_eq!(
+            fresh.definition().parameters_schema["properties"]["label"]["enum"],
+            json!(["Apply"])
+        );
+        Ok(())
+    }
+
     #[test]
     fn handles_must_be_current_unique_and_from_the_probe() -> Result<(), String> {
         let data = |labels: &[&str], n: &str| {

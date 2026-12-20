@@ -246,7 +246,7 @@ impl Sheet {
                 let Some(panel) = &self.panel else {
                     return;
                 };
-                prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose the next control for completing and saving the chart. Resolve any blocking dialog first. Avoid unrelated changes.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose one action toward the requested result. Preserve existing settings unless explicitly asked to change them. When defaults meet the goal, complete the dialog without exploring extra options. Save pending edits before verification.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
                 if let Some(label) = self.hint(r) {
                     prompt.push_str(&format!(" Previously verified control still available here: {label:?}. Decide if appropriate."));
                 }
@@ -479,7 +479,8 @@ impl Research {
                     sheet.panel = Some(
                         Panel::scan(vm, &win)
                             .await
-                            .ok_or("No enabled, unambiguous controls found in document")?,
+                            .and_then(|panel| panel.remaining(&sheet.used, &self.goal, modal))
+                            .ok_or("No unused, unambiguous controls found in document")?,
                     );
                     sheet.phase = Phase::Work;
                 } else if modal || result.tool_name == SHOT {
