@@ -11,6 +11,8 @@ use crate::error::{ApiError, RedactedErrorResponse};
 use crate::security::{ApiSecurityGuard, HttpMethod, LoopbackBindConfig};
 use crate::service::ControlRoomApiHandler;
 use axum::body::Body;
+#[path = "memory_graph.rs"]
+mod memory_graph;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -217,6 +219,7 @@ pub fn build_router(state: AppState) -> Router {
             post(ui_api_instruct_task_handler),
         )
         .route("/ui/api/learning", get(ui_api_learning_snapshot_handler))
+        .route("/ui/memory", get(memory_graph_handler))
         .route(
             "/ui/api/learning/lessons/{id}/promote",
             post(ui_api_promote_lesson_handler),
@@ -785,12 +788,16 @@ fn render_control_room_page(
             </details>
           </div>
           <div id="activity-learning-pane" data-activity-pane="learning" hidden>
+            <iframe title="Knowledge graph" class="cr-memory-frame" src="/ui/memory" loading="lazy"></iframe>
+            <a href="/ui/memory" class="cr-memory-expand" target="_blank" rel="noopener">Expand graph ↗</a>
+            <details class="cr-memory-notes"><summary>Learning overview and notes</summary>
             <div id="learning-overview-card" class="cr-tcard">
               <div class="cr-empty">Loading Brave learning memory…</div>
             </div>
             <div class="cr-learning-notice">Policy-immutable: saved learning notes cannot modify deterministic Rust policy rules, approvals, or capabilities.</div>
             <div class="cr-panel-head"><span>Temporary Task Notes</span></div>
             <div id="learning-lessons-list" class="cr-section"></div>
+            </details>
             <div class="cr-panel-head"><span>Reusable Brave Skills</span></div>
             <div class="cr-logs-controls">
               <input id="learning-search" type="search" class="cr-input" placeholder="Search skills…" aria-label="Search reusable skills">
@@ -1225,6 +1232,22 @@ async fn ui_api_instruct_task_handler(
         .send_task_instruction(&task_id, req)
         .await?;
     Ok(Json(summary).into_response())
+}
+
+async fn memory_graph_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(view): Query<memory_graph::View>,
+) -> Result<Response, ApiRejection> {
+    validate_browser_session(&state, &headers)?;
+    let snapshot = state.handler.service().get_learning_snapshot().await?;
+    Ok(([
+        (header::CONTENT_TYPE,"text/html; charset=utf-8"),
+        (header::CONTENT_SECURITY_POLICY,"default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"),
+        (header::CACHE_CONTROL,"no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS,"nosniff"),
+        (header::REFERRER_POLICY,"no-referrer"),
+    ], memory_graph::render(&snapshot,view)).into_response())
 }
 
 async fn ui_api_learning_snapshot_handler(
@@ -2467,6 +2490,42 @@ mod tests {
             ))?;
         let response = app.oneshot(bad_csrf).await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graph_is_read_only_and_requires_a_browser_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = build_test_app(DEFAULT_MAX_BODY_BYTES)?;
+        for (cookie, status) in [
+            ("invalid", StatusCode::UNAUTHORIZED),
+            (TEST_SESSION_TOKEN, StatusCode::OK),
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/ui/memory?q=%3Cscript%3E")
+                .header(header::HOST, "127.0.0.1:8484")
+                .header(header::COOKIE, format!("rusted_session={cookie}"))
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert!(
+                    response.headers()[header::CONTENT_SECURITY_POLICY]
+                        .to_str()?
+                        .contains("frame-ancestors 'self'")
+                );
+                let html = String::from_utf8(
+                    axum::body::to_bytes(response.into_body(), 100_000)
+                        .await?
+                        .to_vec(),
+                )?;
+                assert!(!html.contains("<script"));
+                assert!(html.contains("&lt;script&gt;"));
+                assert!(html.contains("Knowledge graph"));
+            }
+        }
         Ok(())
     }
 

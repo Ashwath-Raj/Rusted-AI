@@ -1216,6 +1216,49 @@ fn decode_payload_json<T: serde::de::DeserializeOwned>(
 }
 
 impl HierarchyAndLearningRepository for SqliteTaskStore {
+    fn recent_workflows(
+        &self,
+    ) -> StorageFuture<'_, Result<Vec<rusted_types::learning::WorkflowTrace>, StorageError>> {
+        Box::pin(async move {
+            use rusted_types::learning::WorkflowTrace;
+            // Project only names and the typed observation. Never load prompt text,
+            // tool arguments, model output, or screenshots into the memory graph.
+            let rows = sqlx::query(
+                "SELECT t.task_id,t.updated_at_epoch_secs,
+                  (SELECT json_group_array(tool_name) FROM
+                    (SELECT tool_name FROM tool_invocations i
+                     WHERE i.task_id=t.task_id AND status='succeeded' ORDER BY i.rowid LIMIT 32)) AS steps,
+                  (SELECT substr(summary,9) FROM task_audit_events a
+                     WHERE a.task_id=t.task_id AND kind='learning_recorded'
+                     AND summary GLOB 'grid-v1 *' ORDER BY sequence DESC LIMIT 1) AS observation
+                 FROM tasks t WHERE t.state='completed'
+                 ORDER BY t.updated_at_epoch_secs DESC,t.task_id DESC LIMIT 128"
+            ).fetch_all(&self.pool).await.map_err(map_sqlx_error)?;
+            rows.into_iter()
+                .map(|row| {
+                    let id: String = row.try_get("task_id").map_err(map_sqlx_error)?;
+                    let steps: String = row.try_get("steps").map_err(map_sqlx_error)?;
+                    let grid: Option<String> =
+                        row.try_get("observation").map_err(map_sqlx_error)?;
+                    Ok(WorkflowTrace {
+                        task_id: TaskId::new(id)?,
+                        updated_at_epoch_secs: from_i64(
+                            row.try_get("updated_at_epoch_secs")
+                                .map_err(map_sqlx_error)?,
+                            "updated_at_epoch_secs",
+                        )?,
+                        steps: serde_json::from_str(&steps).map_err(|e| {
+                            StorageError::InvalidData {
+                                message: e.to_string(),
+                            }
+                        })?,
+                        grid: grid.and_then(|g| serde_json::from_str(&g).ok()),
+                    })
+                })
+                .collect()
+        })
+    }
+
     fn upsert_subtask<'a>(
         &'a self,
         subtask: &'a SubtaskRecord,
@@ -1668,6 +1711,66 @@ mod tests {
                 vm_profile_id: "ubuntu-desktop-isolated".to_string(),
             },
         })
+    }
+
+    #[tokio::test]
+    async fn workflow_projection_requires_completion_and_typed_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rusted_types::learning::{GridLayout, GridObservation, LayoutCheck};
+        let store = connect_memory_store().await?;
+        let grid = GridObservation {
+            browser_version: Some("Brave 1".into()),
+            layout: GridLayout {
+                display: (1024, 768),
+                span: (20, 1000),
+                row: (200, 180),
+            },
+            check: LayoutCheck::New,
+            source: None,
+            evidence: "art-1".into(),
+        };
+        for (id, state, kind) in [
+            (
+                "failed",
+                TaskState::Failed,
+                TaskAuditEventKind::LearningRecorded,
+            ),
+            (
+                "text",
+                TaskState::Completed,
+                TaskAuditEventKind::InferenceResponse,
+            ),
+            (
+                "valid",
+                TaskState::Completed,
+                TaskAuditEventKind::LearningRecorded,
+            ),
+        ] {
+            let task = sample_task(id, TaskState::Verifying, 1_700_000_012)?;
+            store.create_task(&task).await?;
+            let event = TaskAuditEvent {
+                sequence: 1,
+                task_id: task.task_id.clone(),
+                state: TaskState::Verifying,
+                kind,
+                step_id: None,
+                summary: format!("grid-v1 {}", serde_json::to_string(&grid)?),
+            };
+            store
+                .update_task_state_and_audit(&task.task_id, state, None, Some("done"), &[event])
+                .await?;
+        }
+        let records = store.recent_workflows().await?;
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter_map(|w| w.grid.clone())
+                .collect::<Vec<_>>(),
+            vec![grid]
+        );
+        assert!(records.iter().all(|w| w.task_id.as_str() != "failed"));
+        Ok(())
     }
 
     #[tokio::test]

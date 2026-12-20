@@ -6,6 +6,10 @@ use rusted_types::{
     ImageFormat, ImageInput, InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole,
     ToolChoiceMode, ToolDefinition,
 };
+use rusted_types::{
+    TaskId,
+    learning::{GridLayout, GridObservation, LayoutCheck, WorkflowTrace},
+};
 use std::io::Cursor;
 
 const MAX_CANDIDATES: usize = 8;
@@ -55,7 +59,7 @@ fn encode(photo: RgbImage) -> Result<ImageInput, String> {
 // On the light image grid and dark preview, repeated equal-colour gutters
 // bound the photographs. Find edges that agree across many scanlines, then
 // recover rounded corners using the centre of the same row of tiles.
-fn regions(frame: &RgbImage, preview: bool) -> Vec<Rect> {
+fn regions(frame: &RgbImage, preview: bool, scan_from: u32) -> Vec<Rect> {
     use std::collections::BTreeMap;
     let (width, height) = frame.dimensions();
     let gutter = |x, y| {
@@ -69,7 +73,7 @@ fn regions(frame: &RgbImage, preview: bool) -> Vec<Rect> {
             }
     };
     let mut edges = BTreeMap::<(u32, u32), Vec<u32>>::new();
-    for y in 0..height {
+    for y in scan_from..height {
         let mut gap = 0;
         let mut left = None;
         for x in 0..width {
@@ -125,6 +129,68 @@ fn regions(frame: &RgbImage, preview: bool) -> Vec<Rect> {
         });
     }
     found
+}
+
+// Store only the row band and outer margins. Individual tile bounds always
+// come from the current screenshot, even when the layout is familiar.
+fn landmarks(frame: &RgbImage, tiles: &[Rect]) -> Option<GridLayout> {
+    let first = tiles.iter().min_by_key(|r| r.y)?;
+    let row = tiles.iter().filter(|r| r.y.abs_diff(first.y) < 12);
+    let left = row.clone().map(|r| r.x).min()?;
+    let right = row.map(|r| r.x + r.w).max()?;
+    Some(GridLayout {
+        display: frame.dimensions(),
+        span: (left, right),
+        row: (first.y, first.h),
+    })
+}
+
+#[derive(Default)]
+struct LayoutMemory {
+    version: Option<String>,
+    previous: Option<TaskId>,
+    examples: Vec<(TaskId, GridLayout)>,
+    observed: Option<GridObservation>,
+}
+
+impl LayoutMemory {
+    fn locate(&mut self, frame: &RgbImage) -> Result<Vec<Rect>, String> {
+        let mut check = if self.version.is_none() {
+            LayoutCheck::Unavailable
+        } else if self.previous.is_none() {
+            LayoutCheck::New
+        } else {
+            LayoutCheck::Changed
+        };
+        let mut source = self.previous.clone();
+        // Check a single hypothesis once. A version, display, or landmark
+        // mismatch returns to the normal full-frame detector, never a stale click.
+        let mut tiles = Vec::new();
+        if self.version.is_some()
+            && let Some((id, hint)) = self.examples.iter().find(|(_, g)| {
+                g.display == frame.dimensions() && g.row.1 >= 80 && g.row.0 < frame.height()
+            })
+        {
+            source = Some(id.clone());
+            let fresh = regions(frame, false, hint.row.0.saturating_sub(20));
+            if landmarks(frame, &fresh).as_ref() == Some(hint) {
+                check = LayoutCheck::Reused;
+                tiles = fresh;
+            }
+        }
+        if tiles.is_empty() {
+            tiles = regions(frame, false, 0);
+        }
+        let layout = landmarks(frame, &tiles).ok_or("No visible image result grid to verify")?;
+        self.observed = Some(GridObservation {
+            browser_version: self.version.clone(),
+            layout,
+            check,
+            source,
+            evidence: String::new(),
+        });
+        Ok(tiles)
+    }
 }
 
 // A low-resolution comparison tolerates resampling and an extra watermark
@@ -201,6 +267,7 @@ enum Phase {
     Compare,
     Select,
     Verify,
+    Confirm,
 }
 
 pub(crate) enum Decision {
@@ -217,6 +284,8 @@ pub(crate) struct Discovery {
     index: usize,
     picture: Option<ImageInput>,
     caption: String,
+    preview_caption: String,
+    memory: LayoutMemory,
 }
 
 impl Discovery {
@@ -245,7 +314,39 @@ impl Discovery {
             index: 0,
             picture: None,
             caption: String::new(),
+            preview_caption: String::new(),
+            memory: LayoutMemory::default(),
         })
+    }
+
+    pub(crate) fn recall(&mut self, version: Option<String>, recent: Vec<WorkflowTrace>) {
+        self.memory.version = version;
+        for trace in recent {
+            if trace.steps != [SEARCH, CLICK] {
+                continue;
+            }
+            if let Some(grid) = trace.grid
+                && !grid.evidence.is_empty()
+            {
+                self.memory
+                    .previous
+                    .get_or_insert_with(|| trace.task_id.clone());
+                if grid.browser_version != self.memory.version {
+                    break;
+                }
+                self.memory.examples.push((trace.task_id, grid.layout));
+            }
+        }
+    }
+
+    pub(crate) fn observation(&self, evidence: &str) -> Option<GridObservation> {
+        let mut obs = self.memory.observed.clone()?;
+        obs.evidence = evidence.to_owned();
+        Some(obs)
+    }
+
+    pub(crate) fn summary(&self) -> &str {
+        &self.preview_caption
     }
 
     pub(crate) fn configure(&self, req: &mut InferenceRequest, tools: &[ToolDefinition]) {
@@ -258,7 +359,7 @@ impl Discovery {
                 "Describe this photo in a single sentence, including the number of visible subjects, what they are doing, and the color of the main object. Ignore watermarks.".into(),
                 None,
             ),
-            Phase::Compare => (
+            Phase::Compare | Phase::Confirm => (
                 format!("Does this single photograph clearly show {}? Check exact number, placement, action and color. Reject extra subjects or uncertain matches. Answer only YES or NO.", self.scene),
                 None,
             ),
@@ -327,7 +428,7 @@ impl Discovery {
         let frame = decode(shot)?;
         match self.phase {
             Phase::Search => {
-                self.tiles = regions(&frame, false);
+                self.tiles = self.memory.locate(&frame)?;
                 let color = words(&self.scene).find(|w| {
                     matches!(
                         *w,
@@ -346,15 +447,12 @@ impl Discovery {
                     (std::cmp::Reverse(rank), r.y, r.x)
                 });
                 self.tiles.truncate(MAX_CANDIDATES);
-                if self.tiles.is_empty() {
-                    return Err("No visible image result grid to verify".into());
-                }
                 self.grid = Some(frame);
                 self.candidate()
             }
             Phase::Select => {
                 let tile = self.tile()?;
-                let (score, region) = regions(&frame, true)
+                let (score, region) = regions(&frame, true, 0)
                     .into_iter()
                     .map(|r| (match_score(&tile, &r.pixels(&frame)), r))
                     .min_by_key(|(s, _)| *s)
@@ -373,7 +471,11 @@ impl Discovery {
 
     fn count_agrees(&self, text: &str) -> bool {
         let expected = words(&self.scene).next().and_then(number);
-        expected.is_none_or(|n| words(&text.to_ascii_lowercase()).find_map(number) == Some(n))
+        let lower = text.to_ascii_lowercase();
+        expected.is_none_or(|n| match words(&lower).find_map(number) {
+            Some(count) => count == n,
+            None => n == 1 && matches!(words(&lower).next(), Some("a" | "an")),
+        })
     }
 
     fn reject(&mut self, reason: &str) -> Result<Decision, String> {
@@ -443,10 +545,21 @@ impl Discovery {
                         "Independent preview verification was inconclusive: {answer}"
                     ));
                 }
+                self.preview_caption = answer.to_owned();
+                self.phase = Phase::Confirm;
+                Ok(Decision::Inspect(format!(
+                    "Independent preview description: {answer}"
+                )))
+            }
+            Phase::Confirm => {
+                if !answer.trim_end_matches('.').eq_ignore_ascii_case("yes") {
+                    return Err("Opened photograph did not meet the visual criteria".into());
+                }
                 Ok(Decision::Verified(format!(
-                    "Verified candidate {}. Initial observation: {} Preview: {answer}",
+                    "Verified candidate {}. Initial observation: {} Preview: {}",
                     self.index + 1,
-                    self.caption
+                    self.caption,
+                    self.preview_caption
                 )))
             }
         }
@@ -536,8 +649,51 @@ mod tests {
         assert!(search.assess(&answer("Two cars.")).is_err());
         assert!(matches!(
             search.assess(&answer("Three blue cars."))?,
+            Decision::Inspect(_)
+        ));
+        assert!(search.assess(&answer("NO")).is_err());
+        assert!(matches!(
+            search.assess(&answer("YES"))?,
             Decision::Verified(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn layout_memory_rechecks_version_and_pixels() -> Result<(), String> {
+        let objective = "Find a picture of one object.";
+        let mut original = Discovery::new(objective).ok_or("scene")?;
+        let version = Some("Brave 1.0".to_owned());
+        original.recall(version.clone(), vec![]);
+        original.observe(&scene(false, true)?)?;
+        assert!(original.count_agrees("A blue shape."));
+        assert!(!original.count_agrees("A photo of two shapes."));
+        let mut trace = WorkflowTrace {
+            task_id: TaskId::new("task-a").map_err(|e| e.to_string())?,
+            updated_at_epoch_secs: 1,
+            steps: vec![SEARCH.into(), CLICK.into()],
+            grid: original.observation("art-a"),
+        };
+        for (ver, expected) in [
+            (version.clone(), LayoutCheck::Reused),
+            (None, LayoutCheck::Unavailable),
+            (Some("Brave 2.0".into()), LayoutCheck::Changed),
+        ] {
+            let mut next = Discovery::new(objective).ok_or("scene")?;
+            next.recall(ver, vec![trace.clone()]);
+            next.observe(&scene(false, true)?)?;
+            assert_eq!(next.observation("b").ok_or("obs")?.check, expected);
+            assert_eq!(original.tiles, next.tiles);
+        }
+        trace.grid.as_mut().ok_or("obs")?.layout.row.0 += 50;
+        let mut next = Discovery::new(objective).ok_or("scene")?;
+        next.recall(version, vec![trace]);
+        next.observe(&scene(false, true)?)?;
+        assert_eq!(
+            next.observation("b").ok_or("obs")?.check,
+            LayoutCheck::Changed
+        );
+        assert_eq!(original.tiles, next.tiles);
         Ok(())
     }
 

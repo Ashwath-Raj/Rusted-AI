@@ -5306,14 +5306,23 @@ async fn run_task_loop_inner(
         .and_then(|g| g.get(task_id.as_str()).map(|e| Arc::clone(&e.plan_state)))
         .unwrap_or_else(|| Arc::new(Mutex::new(HierarchicalPlanState::default())));
 
-    if ctx.vm_ready.load(Ordering::Acquire)
-        && let Ok(ver) = ctx
-            .guest_client
+    let browser_version = if ctx.vm_ready.load(Ordering::Acquire) {
+        ctx.guest_client
             .probe_brave_version(Duration::from_secs(4))
             .await
-    {
-        ctx.learning.set_detected_browser_version(Some(ver)).await;
-    }
+            .ok()
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 128
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || " .-_()".contains(c))
+            })
+    } else {
+        None
+    };
+    ctx.learning
+        .set_detected_browser_version(browser_version.clone())
+        .await;
 
     // 2. Ensure local inference engine is loaded. The task state remains Planning
     // during this stage; structured logs make the potentially long load visible.
@@ -5356,8 +5365,20 @@ async fn run_task_loop_inner(
         );
     }
 
-    let (reusable_memory, loaded_skill_ids) =
-        ctx.learning.load_relevant_prompt_context(objective).await;
+    let mut discovery = Discovery::new(objective);
+    let (reusable_memory, loaded_skill_ids) = if let Some(search) = &mut discovery {
+        // Blind visual turns must not inherit instructions or examples from notes.
+        let recent = ctx
+            .storage
+            .hierarchy
+            .recent_workflows()
+            .await
+            .unwrap_or_default();
+        search.recall(browser_version, recent);
+        (String::new(), Vec::new())
+    } else {
+        ctx.learning.load_relevant_prompt_context(objective).await
+    };
     if !loaded_skill_ids.is_empty() {
         let _ = record_task_audit(
             ctx,
@@ -5373,7 +5394,6 @@ async fn run_task_loop_inner(
         .await;
     }
     let file_goal = exact_file_goal(objective);
-    let mut discovery = Discovery::new(objective);
     let visual_question = screenshot_question(objective);
     let mut typing_goals = if file_goal.is_some() || visual_question.is_some() {
         Vec::new()
@@ -5800,7 +5820,25 @@ async fn run_task_loop_inner(
                 });
             }
 
-            let summary = redact_secrets(&inf_resp.content);
+            let summary = redact_secrets(
+                discovery
+                    .as_ref()
+                    .map_or(inf_resp.content.as_str(), Discovery::summary),
+            );
+            if let (Some(search), Some(evidence)) = (&discovery, latest_screenshot_id.as_deref())
+                && let Some(observation) = search.observation(evidence)
+                && let Ok(json) = serde_json::to_string(&observation)
+                && !record_task_audit(
+                    ctx,
+                    task_id,
+                    TaskAuditEventKind::LearningRecorded,
+                    None,
+                    format!("grid-v1 {json}"),
+                )
+                .await
+            {
+                return;
+            }
             append_conversation_turn(
                 ctx,
                 task_id,
@@ -6652,10 +6690,70 @@ async fn run_task_loop_inner(
         }
 
         if let Some(search) = &mut discovery {
-            let result = screenshot_observations
+            let mut result = screenshot_observations
                 .last()
                 .ok_or_else(|| "No guest screenshot available for visual discovery".to_string())
                 .and_then(|(_, img)| search.observe(img));
+            // Navigation and preview painting can outlast the initial settle delay.
+            // Repeat only the authorized observation, never the search or click.
+            for delay in [2, 4] {
+                if result.is_ok() || !ctx.vm_ready.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some((step, _)) = screenshot_observations.last() else {
+                    break;
+                };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if !wait_while_paused(ctx, task_id).await {
+                    return;
+                }
+                let Ok(img) = ctx
+                    .guest_client
+                    .capture_screenshot(
+                        ctx.config.limits.max_screenshot_bytes,
+                        Duration::from_secs(4),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(id) = persist_screenshot_artifact(
+                    &ctx.config.storage.artifact_dir,
+                    &ctx.storage,
+                    &ctx.events_tx,
+                    task_id,
+                    Some(step),
+                    &img,
+                    ctx.artifact_seq.fetch_add(1, Ordering::Relaxed),
+                )
+                .await
+                else {
+                    result = Err("Could not persist the refreshed browser frame".into());
+                    break;
+                };
+                latest_screenshot_id = Some(id.as_str().to_owned());
+                if !record_task_audit(
+                    ctx,
+                    task_id,
+                    TaskAuditEventKind::VerificationRecorded,
+                    Some(step.clone()),
+                    format!(
+                        "Rechecked the browser after {delay}s using frame {}",
+                        id.as_str()
+                    ),
+                )
+                .await
+                {
+                    return;
+                }
+                result = search.observe(&img);
+                screenshot_observations.push((step.clone(), img));
+            }
+            if let Some((_, frame)) = screenshot_observations.last()
+                && let Some(dims) = png_dimensions(&frame.bytes)
+            {
+                latest_display_dims = dims;
+            }
             if let Some(preview) = search.preview() {
                 let saved = persist_screenshot_artifact(
                     &ctx.config.storage.artifact_dir,

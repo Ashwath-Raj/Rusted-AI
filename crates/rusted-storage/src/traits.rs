@@ -150,6 +150,11 @@ pub trait ArtifactRepository: Send + Sync {
 /// Repository managing persistent subtasks, plan revisions, operator conversation,
 /// GUI action audit records, execution controls, and Brave Browser learning memory.
 pub trait HierarchyAndLearningRepository: Send + Sync {
+    /// Bounded projection of completed workflows and their trusted layout observations.
+    fn recent_workflows(
+        &self,
+    ) -> StorageFuture<'_, Result<Vec<rusted_types::learning::WorkflowTrace>, StorageError>>;
+
     /// Creates or updates a child subtask under an existing parent task.
     fn upsert_subtask<'a>(
         &'a self,

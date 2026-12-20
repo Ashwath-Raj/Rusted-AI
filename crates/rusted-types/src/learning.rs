@@ -212,6 +212,62 @@ pub struct LearningOverview {
     pub active_learning_session: Option<String>,
 }
 
+/// Evidence about a visual workflow, never a set of inputs to replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridLayout {
+    /// Guest display size in pixels.
+    pub display: (u32, u32),
+    /// Bounding span of the first detected row, excluding individual targets.
+    pub span: (u32, u32),
+    /// First row top and height.
+    pub row: (u32, u32),
+}
+
+/// Outcome of comparing a new observation to an earlier layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutCheck {
+    /// No successful example was available.
+    New,
+    /// The version or visual landmarks differed. Scanned the entire frame.
+    Changed,
+    /// A saved layout narrowed the scan and fresh landmarks agreed.
+    Reused,
+    /// The current browser version could not be established.
+    Unavailable,
+}
+
+/// Rust-generated observation saved alongside a task's verification evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridObservation {
+    /// Detected executable version for this run.
+    pub browser_version: Option<String>,
+    /// Observed layout signature.
+    pub layout: GridLayout,
+    /// Whether a previous observation was usable.
+    pub check: LayoutCheck,
+    /// Earlier task supplying the checked layout, when applicable.
+    pub source: Option<TaskId>,
+    /// Isolated, verified preview artifact.
+    pub evidence: String,
+}
+
+/// A bounded projection of durable completed task records. No prompts or arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowTrace {
+    /// Original task, for drill-down and provenance.
+    pub task_id: TaskId,
+    /// Completion time.
+    pub updated_at_epoch_secs: u64,
+    /// Successful tool names in dispatch order.
+    pub steps: Vec<String>,
+    /// Only present for a visually verified photo workflow.
+    pub grid: Option<GridObservation>,
+}
+
 /// Combined overview, temporary notes, and reusable skills returned by the API.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -222,6 +278,8 @@ pub struct LearningMemorySnapshot {
     pub temporary_lessons: Vec<TemporaryLesson>,
     /// Persistent reusable Brave skills.
     pub reusable_skills: Vec<ReusableSkill>,
+    /// Recent completed workflows, newest first.
+    pub workflows: Vec<WorkflowTrace>,
 }
 
 #[cfg(test)]

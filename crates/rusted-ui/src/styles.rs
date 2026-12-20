@@ -635,6 +635,57 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
   .cr-grid[data-narrow="logs"] > :not(.cr-activity-col) { display: none; }
 }
 
+/* The graph and note review each scroll within the existing inspector. */
+#activity-learning-pane { flex: 0 0 auto; min-width: 0; }
+.cr-memory-frame { display: block; width: 100%; height: clamp(255px, 48vh, 550px); border: 1px solid var(--border); border-radius: 9px; background: var(--app-bg); }
+.cr-memory-expand { display: block; text-align: right; color: var(--accent-bright); font-size: 12px; padding: 6px 2px; }
+.cr-memory-notes { padding: 8px; border: 1px solid var(--border); border-radius: 6px; margin: 4px 0 10px; }
+.cr-memory-notes summary { cursor: pointer; color: var(--text-secondary); font-weight: 600; }
+.cr-memory-notes[open] summary { margin-bottom: 8px; }
+#activity-learning-pane .cr-logs-controls { flex-wrap: wrap; }
+#activity-learning-pane .cr-logs-controls > * { min-width: 0; max-width: 100%; }
+.kg { overflow: auto; scrollbar-color: var(--border-strong) var(--panel-inset); }
+.kg main { max-width: 1160px; margin: auto; padding: 10px; overflow-wrap: anywhere; }
+.kg header, .kg form, .kg-row { display: flex; align-items: center; gap: 10px; }
+.kg header { margin: 0 0 10px; flex-wrap: wrap; }
+.kg strong { margin-right: auto; font-size: 14px; }
+.kg a { text-decoration: none; color: var(--accent-bright); }
+.kg a:hover { text-decoration: underline; }
+.kg :focus-visible { outline: 2px solid var(--accent-bright); outline-offset: -2px; }
+.kg-grid { display: grid; gap: 12px; grid-template-columns: minmax(0,1fr); }
+.kg-grid > div { min-width: 0; }
+.kg svg { display: block; width: 100%; border-radius: 8px; background: radial-gradient(#293745 0.75px,transparent 1px) 0 0 / 16px 16px,var(--panel-inset); }
+.kg svg path { stroke: #547189; stroke-width: 1.25; }
+.kg svg text { font-size: 12px; fill: var(--text-primary); text-anchor: middle; paint-order: stroke; stroke: #0d1721; stroke-width: 3; font-weight: 500; }
+.kg svg circle { fill: var(--dot); }
+.kg svg .halo { opacity: .23; }
+.kg svg a:is(:hover,:focus) .halo { opacity: .55; stroke: white; }
+.kg-app { --dot: #57bfff; }
+.kg-action, .kg-note { --dot: #e6b451; }
+.kg-task { --dot: #a9bac9; }
+.kg-layout { --dot: #48dfb0; }
+.kg-skill,.kg-workflow { --dot: #c5a6ff; }
+.kg article { background: var(--panel); padding: 10px; border-radius: 8px; margin-top: 8px; }
+.kg h2 { font-size: 15px; margin: 3px 0; }
+.kg p, .kg footer { color: var(--text-secondary); margin: 0; font-size: 12px; }
+.kg footer { margin: 16px 0 5px; }
+.kg h3, .kg small { text-transform: uppercase; font: 11px var(--font-mono); letter-spacing: .04em; color: var(--dot,var(--text-secondary)); }
+.kg h3 { margin: 14px 0 6px; }
+.kg input, .kg button { padding: 7px; border-radius: 5px; border: 1px solid var(--border); color: var(--text-primary); background: var(--panel); font: inherit; }
+.kg input { min-width: 0; flex: 1; }
+.kg button { background: var(--accent-muted); cursor: pointer; }
+.kg .kg-row { padding: 9px 4px; border-bottom: 1px solid var(--border); color: var(--text-primary); }
+.kg-row span { flex: 1; }
+.kg-row small { max-width: 42%; }
+.kg-row::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dot); }
+@media (min-width: 700px) {
+  .kg main { padding: 24px; }
+  .kg header { margin-bottom: 24px; }
+  .kg strong { font-size: 22px; }
+  .kg-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0,1fr); gap: 24px; }
+  .kg-grid > div:first-child { position: sticky; top: 8px; align-self: start; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }

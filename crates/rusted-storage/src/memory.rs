@@ -610,6 +610,54 @@ impl ArtifactRepository for InMemoryTaskStore {
 }
 
 impl HierarchyAndLearningRepository for InMemoryTaskStore {
+    fn recent_workflows(
+        &self,
+    ) -> StorageFuture<'_, Result<Vec<rusted_types::learning::WorkflowTrace>, StorageError>> {
+        Box::pin(async move {
+            use rusted_types::learning::WorkflowTrace;
+            let guard = self.state.read().await;
+            let mut tasks: Vec<_> = guard
+                .tasks
+                .values()
+                .filter(|t| t.state == TaskState::Completed)
+                .collect();
+            tasks.sort_by_key(|t| std::cmp::Reverse((t.updated_at_epoch_secs, t.task_id.as_str())));
+            Ok(tasks
+                .into_iter()
+                .take(128)
+                .map(|task| {
+                    let id = task.task_id.as_str();
+                    let steps = guard
+                        .tool_invocations
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v.result.status == rusted_types::ToolExecutionStatus::Succeeded)
+                        .take(32)
+                        .map(|v| v.result.tool_name.clone())
+                        .collect();
+                    let grid = guard
+                        .audit_events
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .find(|e| {
+                            e.kind == rusted_types::TaskAuditEventKind::LearningRecorded
+                                && e.summary.starts_with("grid-v1 ")
+                        })
+                        .and_then(|e| serde_json::from_str(&e.summary[8..]).ok());
+                    WorkflowTrace {
+                        task_id: task.task_id.clone(),
+                        updated_at_epoch_secs: task.updated_at_epoch_secs,
+                        steps,
+                        grid,
+                    }
+                })
+                .collect())
+        })
+    }
+
     fn upsert_subtask<'a>(
         &'a self,
         subtask: &'a SubtaskRecord,

@@ -598,7 +598,21 @@ impl AgentLearningManager {
             .iter()
             .filter(|l| l.status == MemoryNoteStatus::Temporary)
             .count();
-        let last_lesson_ts = lessons.iter().map(|l| l.updated_at_epoch_secs).max();
+        let workflows = self
+            .repo
+            .recent_workflows()
+            .await
+            .map_err(|e| e.to_string())?;
+        let last_lesson_ts = lessons
+            .iter()
+            .map(|l| l.updated_at_epoch_secs)
+            .chain(
+                workflows
+                    .iter()
+                    .filter(|w| w.grid.is_some())
+                    .map(|w| w.updated_at_epoch_secs),
+            )
+            .max();
         let last_skill_ts = skills.iter().map(|s| s.last_verified_epoch_secs).max();
         let last_learning_update_epoch_secs = match (last_lesson_ts, last_skill_ts) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -618,6 +632,7 @@ impl AgentLearningManager {
             overview,
             temporary_lessons: lessons,
             reusable_skills: skills,
+            workflows,
         })
     }
 
