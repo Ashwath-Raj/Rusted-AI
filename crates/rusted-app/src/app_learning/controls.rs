@@ -63,8 +63,39 @@ impl Panel {
                 c.role.as_str(),
                 "radio button" | "check box" | "toggle button"
             );
-            !used.iter().any(|(handle, _)| handle == &c.handle)
-                && (!modal || !setting || goal.contains(&super::words(&c.label)))
+            // Reduce the set of irrelevant actions for a local document.
+            // This lexical filter supplements the independent approval gate.
+            let label = super::words(&c.label);
+            let unrelated = label.split_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "execute"
+                        | "run"
+                        | "script"
+                        | "macro"
+                        | "macros"
+                        | "install"
+                        | "remove"
+                        | "delete"
+                        | "download"
+                        | "upload"
+                        | "print"
+                        | "export"
+                        | "publish"
+                        | "share"
+                        | "email"
+                        | "send"
+                        | "mail"
+                        | "extensions"
+                        | "online"
+                        | "updates"
+                        | "preferences"
+                        | "customize"
+                )
+            });
+            !unrelated
+                && !used.iter().any(|(handle, _)| handle == &c.handle)
+                && (!modal || !setting || goal.contains(&label))
         });
         (!self.controls.is_empty()).then_some(self)
     }
@@ -112,6 +143,8 @@ mod tests {
     fn preserve_dialog_defaults_and_hide_consumed_controls() -> Result<(), String> {
         let data = json!({"window":"0x4","pid":9,"controls":[
             {"role":"radio button","label":"Square","handle":"a".repeat(64)},
+            {"role":"push button","label":"Run example","handle":"c".repeat(64)},
+            {"role":"push button","label":"Share via email","handle":"d".repeat(64)},
             {"role":"push button","label":"Apply","handle":"b".repeat(64)}
         ],"labels":[]})
         .to_string();

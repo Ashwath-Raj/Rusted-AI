@@ -246,7 +246,10 @@ impl Sheet {
                 let Some(panel) = &self.panel else {
                     return;
                 };
-                prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose one action toward the requested result. Preserve existing settings unless explicitly asked to change them. When defaults meet the goal, complete the dialog without exploring extra options. Save pending edits before verification.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose the next control for completing and saving the chart. Dismiss unrelated information dialogs. For a relevant dialog, accept suitable defaults without exploring other options. Avoid unrelated changes.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                if r.attempts > 0 {
+                    prompt.push_str(" The last proposal was unavailable. Choose only from the exact available labels.");
+                }
                 if let Some(label) = self.hint(r) {
                     prompt.push_str(&format!(" Previously verified control still available here: {label:?}. Decide if appropriate."));
                 }
@@ -393,11 +396,16 @@ impl Research {
                 }
                 let label = arg("label").to_owned();
                 let matches_hint = prior_label.as_ref() == Some(&label);
-                let digest = sheet
-                    .panel
-                    .as_ref()
-                    .and_then(|p| p.bind(call))
-                    .ok_or("Unobserved or ambiguous action")?;
+                let Some(digest) = sheet.panel.as_ref().and_then(|p| p.bind(call)) else {
+                    self.attempts += 1;
+                    return if self.attempts <= 2 {
+                        Ok(Decision::Inspect(
+                            "No input sent. Control unavailable on the current screen.".into(),
+                        ))
+                    } else {
+                        Err("No eligible control chosen".into())
+                    };
+                };
                 let key = call.arguments["handle"]
                     .as_str()
                     .ok_or("Invalid control")?
