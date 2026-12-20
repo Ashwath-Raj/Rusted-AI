@@ -15,6 +15,7 @@ use std::io::Cursor;
 const MAX_CANDIDATES: usize = 8;
 const SEARCH: &str = "guest_browser_search_images";
 const CLICK: &str = "guest_gui_click";
+const SCROLL: &str = "guest_gui_scroll";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -173,7 +174,7 @@ impl LayoutMemory {
         {
             source = Some(id.clone());
             let fresh = regions(frame, false, hint.row.0.saturating_sub(20));
-            if landmarks(frame, &fresh).as_ref() == Some(hint) {
+            if landmarks(frame, &fresh).is_some_and(|current| current.same_grid(hint)) {
                 check = LayoutCheck::Reused;
                 tiles = fresh;
             }
@@ -266,6 +267,7 @@ enum Phase {
     Describe,
     Compare,
     Select,
+    Reveal,
     Verify,
     Confirm,
 }
@@ -322,7 +324,7 @@ impl Discovery {
     pub(crate) fn recall(&mut self, version: Option<String>, recent: Vec<WorkflowTrace>) {
         self.memory.version = version;
         for trace in recent {
-            if trace.steps != [SEARCH, CLICK] {
+            if trace.steps != [SEARCH, CLICK] && trace.steps != [SEARCH, CLICK, SCROLL] {
                 continue;
             }
             if let Some(grid) = trace.grid
@@ -362,6 +364,10 @@ impl Discovery {
             Phase::Compare | Phase::Confirm => (
                 format!("Does this single photograph clearly show {}? Check exact number, placement, action and color. Reject extra subjects or uncertain matches. Answer only YES or NO.", self.scene),
                 None,
+            ),
+            Phase::Reveal => (
+                "The preview is cut off at the bottom. Scroll down two wheel steps (dy=2) once to see the whole picture.".into(),
+                Some(SCROLL),
             ),
             Phase::Select => {
                 let (x, y) = self.tiles[self.index].center();
@@ -450,9 +456,25 @@ impl Discovery {
                 self.grid = Some(frame);
                 self.candidate()
             }
-            Phase::Select => {
+            Phase::Select | Phase::Reveal => {
                 let tile = self.tile()?;
-                let (score, region) = regions(&frame, true, 0)
+                let pictures = regions(&frame, true, 0);
+                // A short viewport may end inside the photograph. A clipped
+                // strip cannot confirm its content, even with a low pixel error.
+                let clipped = |r: &Rect| {
+                    r.y > frame.height() / 2 && r.y + r.h + 20 >= frame.height() && r.w >= r.h
+                };
+                if pictures.iter().any(clipped) {
+                    if self.phase == Phase::Reveal {
+                        return Err("The preview is still clipped after scrolling".into());
+                    }
+                    self.phase = Phase::Reveal;
+                    return Ok(
+                        "The preview extends below the viewport. Requesting one bounded scroll."
+                            .into(),
+                    );
+                }
+                let (score, region) = pictures
                     .into_iter()
                     .map(|r| (match_score(&tile, &r.pixels(&frame)), r))
                     .min_by_key(|(s, _)| *s)
@@ -512,7 +534,14 @@ impl Discovery {
                 }
                 Ok(Decision::Dispatch)
             }
-            Phase::Search | Phase::Select => {
+            Phase::Reveal
+                if matches!(calls,[call] if call.tool_name==SCROLL
+                && call.arguments.get("dy").and_then(|v|v.as_i64())==Some(2)
+                && call.arguments.get("dx").is_none_or(|v| v.as_i64()==Some(0))) =>
+            {
+                Ok(Decision::Dispatch)
+            }
+            Phase::Search | Phase::Select | Phase::Reveal => {
                 Err("Missing or invalid browser action for this search phase".into())
             }
             _ if !calls.is_empty() || !response.raw_tool_calls.is_empty() => {
@@ -660,6 +689,41 @@ mod tests {
     }
 
     #[test]
+    fn clipped_preview_permits_only_one_bounded_scroll() -> Result<(), String> {
+        let mut discovery = Discovery::new("Find a photo of two blue shapes.").ok_or("scene")?;
+        discovery.observe(&scene(false, true)?)?;
+        discovery.assess(&answer("Two blue shapes"))?;
+        discovery.assess(&answer("yes"))?;
+        discovery.assess(&click(305, 120))?;
+        let mut clipped = RgbImage::from_pixel(440, 240, Rgb([34; 3]));
+        for (x, y, pixel) in clipped.enumerate_pixels_mut() {
+            if y >= 145 && (215..395).contains(&x) {
+                *pixel = Rgb([40, 35, 215]);
+            }
+        }
+        let partial = encode(clipped)?;
+        discovery.observe(&partial)?;
+        assert!(discovery.preview().is_none());
+        assert!(discovery.assess(&click(305, 120)).is_err());
+        let scroll = |dy: i32| {
+            let mut resp = answer("");
+            resp.tool_proposals.push(ToolProposal {
+                schema_version: CONTRACT_SCHEMA_VERSION,
+                tool_name: SCROLL.into(),
+                arguments: [("dy".into(), dy.into())].into(),
+            });
+            resp
+        };
+        assert!(discovery.assess(&scroll(20)).is_err());
+        assert!(matches!(discovery.assess(&scroll(2))?, Decision::Dispatch));
+        assert!(discovery.observe(&partial).is_err());
+        discovery.observe(&scene(true, true)?)?;
+        assert!(discovery.assess(&scroll(2)).is_err());
+        assert!(discovery.preview().is_some());
+        Ok(())
+    }
+
+    #[test]
     fn layout_memory_rechecks_version_and_pixels() -> Result<(), String> {
         let objective = "Find a picture of one object.";
         let mut original = Discovery::new(objective).ok_or("scene")?;
@@ -674,6 +738,7 @@ mod tests {
             steps: vec![SEARCH.into(), CLICK.into()],
             grid: original.observation("art-a"),
         };
+        trace.grid.as_mut().ok_or("obs")?.layout.span.1 += 2;
         for (ver, expected) in [
             (version.clone(), LayoutCheck::Reused),
             (None, LayoutCheck::Unavailable),

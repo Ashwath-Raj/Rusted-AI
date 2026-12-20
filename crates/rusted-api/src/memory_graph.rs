@@ -62,6 +62,7 @@ impl Graph {
             "Completed workflows in the isolated guest",
         );
         graph.link("desktop", "brave", "application", "runs in");
+        let mut layouts: Vec<(&str, &rusted_types::learning::GridLayout, String)> = Vec::new();
         for w in &s.workflows {
             if w.steps.is_empty() {
                 continue;
@@ -83,7 +84,17 @@ impl Graph {
                 })
                 .collect::<Vec<_>>();
             let flow = format!("flow/{}", w.steps.join("/"));
-            let label = if path.len() > 1 {
+            let label = if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
+                "Image preview".into()
+            } else if w.steps
+                == [
+                    "guest_browser_search_images",
+                    "guest_gui_click",
+                    "guest_gui_scroll",
+                ]
+            {
+                "Scroll preview".into()
+            } else if path.len() > 1 {
                 format!("{} → {}", path[0], path[path.len() - 1])
             } else {
                 path[0].clone()
@@ -107,8 +118,25 @@ impl Graph {
                 let (top, h) = g.layout.row;
                 let (left, right) = g.layout.span;
                 let ver = g.browser_version.as_deref().unwrap_or("Unknown version");
-                let layout = format!("layout/{ver}/{width}/{height}/{left}/{right}/{top}/{h}");
-                graph.node(&layout,"layout",&format!("{width} × {height}"),&format!("{ver} · grid from {left} to {right} px · first row starts at {top} px and is {h} px tall. {state}."));
+                let layout = if let Some((_, _, key)) = layouts
+                    .iter()
+                    .find(|(v, layout, _)| *v == ver && layout.same_grid(&g.layout))
+                {
+                    key.clone()
+                } else {
+                    let key = format!("layout/{ver}/{width}/{height}/{left}/{right}/{top}/{h}");
+                    layouts.push((ver, &g.layout, key.clone()));
+                    key
+                };
+                let description = format!(
+                    "{ver} · grid from {left} to {right} px · first row starts at {top} px and is {h} px tall. {state}."
+                );
+                graph.node(
+                    &layout,
+                    "layout",
+                    &format!("{width} × {height}"),
+                    &description,
+                );
                 graph.link(&flow, &layout, "verified layout", "used by");
                 graph.link(app, &layout, "learned layout", "observed in");
                 detail = format!("{state} · evidence {}", g.evidence);
@@ -183,7 +211,16 @@ fn encode(text: &str) -> String {
 
 fn dot(id: &str, node: &Node, x: i32, y: i32, center: bool) -> String {
     let title = esc(&node.title);
-    let short = if node.title.chars().count() > 15 {
+    let short = if node.kind == "task" && node.title.chars().count() > 15 {
+        format!(
+            "…{}",
+            esc(&node
+                .title
+                .chars()
+                .skip(node.title.chars().count() - 11)
+                .collect::<String>())
+        )
+    } else if node.title.chars().count() > 15 {
         format!("{}…", esc(&node.title.chars().take(14).collect::<String>()))
     } else {
         title.clone()
@@ -242,7 +279,7 @@ pub(super) fn render(s: &LearningMemorySnapshot, view: View) -> String {
         dots.push_str(&dot(key, neighbor, x, y, false));
     }
     let repeat = if matches!(n.kind, "workflow" | "layout") {
-        format!(" · {} runs", n.runs)
+        format!(" · {} {}", n.runs, if n.runs == 1 { "run" } else { "runs" })
     } else {
         String::new()
     };
@@ -328,7 +365,7 @@ mod tests {
                     browser_version: Some("Brave 1".into()),
                     layout: GridLayout {
                         display: (800, 600),
-                        span: (10, 780),
+                        span: (10, 780 + i as u32),
                         row: (200, 120),
                     },
                     check: if i == 2 {

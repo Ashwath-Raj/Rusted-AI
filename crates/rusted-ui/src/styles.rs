@@ -295,7 +295,7 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 .cr-qa-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
 /* Center Column: Live Environment */
-.cr-vm-col { overflow: hidden; }
+.cr-vm-col { overflow: auto; }
 .cr-vm-col.is-fullscreen {
   position: fixed;
   inset: 0;
@@ -637,6 +637,10 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 
 /* The graph and note review each scroll within the existing inspector. */
 #activity-learning-pane { flex: 0 0 auto; min-width: 0; }
+.cr-activity-body { scrollbar-gutter: stable; }
+.cr-activity-col .cr-tabs { overflow-x: auto; flex-shrink: 0; }
+.cr-activity-col .cr-tabs .cr-tab { flex-shrink: 0; }
+.cr-col, .cr-activity-body { scrollbar-color: var(--border-strong) var(--panel); }
 .cr-memory-frame { display: block; width: 100%; height: clamp(255px, 48vh, 550px); border: 1px solid var(--border); border-radius: 9px; background: var(--app-bg); }
 .cr-memory-expand { display: block; text-align: right; color: var(--accent-bright); font-size: 12px; padding: 6px 2px; }
 .cr-memory-notes { padding: 8px; border: 1px solid var(--border); border-radius: 6px; margin: 4px 0 10px; }
@@ -647,7 +651,7 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 .kg { overflow: auto; scrollbar-color: var(--border-strong) var(--panel-inset); }
 .kg main { max-width: 1160px; margin: auto; padding: 10px; overflow-wrap: anywhere; }
 .kg header, .kg form, .kg-row { display: flex; align-items: center; gap: 10px; }
-.kg header { margin: 0 0 10px; flex-wrap: wrap; }
+.kg header { padding: 7px 0; margin: -5px 0 5px; flex-wrap: wrap; position: sticky; top: 0; background: var(--app-bg); z-index: 1; }
 .kg strong { margin-right: auto; font-size: 14px; }
 .kg a { text-decoration: none; color: var(--accent-bright); }
 .kg a:hover { text-decoration: underline; }
@@ -678,6 +682,18 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 .kg-row span { flex: 1; }
 .kg-row small { max-width: 42%; }
 .kg-row::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dot); }
+@media (max-width: 699px) {
+  .kg svg { max-height: 62vh; }
+  .kg article { padding: 7px 10px; }
+  .kg article h2 { display: inline; margin-left: 7px; font-size: 13px; }
+  .kg article p { margin-top: 3px; }
+}
+@media (max-width: 290px) {
+  .kg main { padding: 6px; }
+  .kg header { gap: 6px; font-size: 11px; }
+  .kg strong { font-size: 12px; }
+  .kg svg text { font-size: 14px; }
+}
 @media (min-width: 700px) {
   .kg main { padding: 24px; }
   .kg header { margin-bottom: 24px; }

@@ -224,6 +224,19 @@ pub struct GridLayout {
     pub row: (u32, u32),
 }
 
+impl GridLayout {
+    /// Layout engines distribute a few leftover pixels between pictures. Keep
+    /// this below the six-pixel separator used by the row detector.
+    #[must_use]
+    pub fn same_grid(&self, other: &Self) -> bool {
+        self.display == other.display
+            && self.span.0.abs_diff(other.span.0) <= 4
+            && self.span.1.abs_diff(other.span.1) <= 4
+            && self.row.0.abs_diff(other.row.0) <= 4
+            && self.row.1.abs_diff(other.row.1) <= 4
+    }
+}
+
 /// Outcome of comparing a new observation to an earlier layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
