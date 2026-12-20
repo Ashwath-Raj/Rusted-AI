@@ -5,6 +5,8 @@
 
 ## Current evidence · 2026-12-20
 
+- **Control Room and CUDA** through `ed78677`. [Browser and GPU evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md) covers the responsive panels, session recovery, persisted task history, native CUDA proposals, operator review and rejection. The workspace suite passed 207 tests with 12 ignored. Live combined CUDA and guest execution still requires a launch from an Ubuntu terminal able to run the firewall helper.
+
 M1–M6 remain **In Progress** overall. [Acceptance evidence and execution log](ACCEPTANCE_2026-12-19.md) cover code through `7a18d04`. The [audit](../PROJECT_AUDIT.md) describes the baseline defects. Earlier entries below are historical.
 
 - **Verified** on this host for the stated checks only. The CPU release built, formatting, workspace checking and strict Clippy passed, and 206 default tests passed with 12 ignored. All five opt-in Gemma smokes passed separately on CPU and in a CUDA build with mixed GPU and CPU placement. The SDK used the GGUF tokenizer after a vocabulary mismatch.
