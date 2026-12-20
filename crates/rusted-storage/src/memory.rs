@@ -651,6 +651,17 @@ impl HierarchyAndLearningRepository for InMemoryTaskStore {
                         task_id: task.task_id.clone(),
                         updated_at_epoch_secs: task.updated_at_epoch_secs,
                         steps,
+                        desktop: guard
+                            .audit_events
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .rev()
+                            .find(|e| {
+                                e.kind == rusted_types::TaskAuditEventKind::LearningRecorded
+                                    && e.summary.starts_with("app-v1 ")
+                            })
+                            .and_then(|e| serde_json::from_str(&e.summary[7..]).ok()),
                         grid,
                     }
                 })

@@ -550,6 +550,18 @@ pub enum HttpMethod {
     Delete,
 }
 
+/// Accept only a single bare identifier under the guest system application directory.
+#[must_use]
+pub fn valid_desktop_id(id: &str) -> bool {
+    id.len() <= 80
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && !id.contains("..")
+        && !id.ends_with(".desktop")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Validates that a `guest_shell` command is a bounded, bare executable name without shell syntax.
 pub fn validate_shell_executable(command: &str) -> Result<(), ToolError> {
     if command.trim().is_empty() {
@@ -753,6 +765,11 @@ pub enum GuestToolRequest {
         basis_screenshot_id: Option<String>,
         /// Why writing to the clipboard.
         purpose: Option<String>,
+    },
+    /// Launch a system desktop entry in the guest, without file or URL arguments.
+    GuestAppOpen {
+        /// Bare, validated system desktop ID.
+        desktop_id: String,
     },
     /// Launch Brave Browser inside the isolated guest display (never Firefox).
     GuestBrowserOpen {
@@ -1257,6 +1274,21 @@ impl GuestToolRequest {
                     purpose: raw.purpose,
                 }
             }
+            "guest_app_open" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Open {
+                    desktop_id: String,
+                }
+                let Open { desktop_id } = parse_args(proposal_name, call)?;
+                if !valid_desktop_id(&desktop_id) {
+                    return Err(ToolError::Validation {
+                        field: "desktop_id".into(),
+                        reason: "expected a bare system desktop ID".into(),
+                    });
+                }
+                Self::GuestAppOpen { desktop_id }
+            }
             "guest_browser_open" => {
                 let raw: RawBrowserOpen = parse_args(proposal_name, call)?;
                 Self::GuestBrowserOpen {
@@ -1322,6 +1354,7 @@ impl GuestToolRequest {
             Self::GuestGuiWait { .. } => "guest_gui_wait",
             Self::GuestClipboardRead { .. } => "guest_clipboard_read",
             Self::GuestClipboardWrite { .. } => "guest_clipboard_write",
+            Self::GuestAppOpen { .. } => "guest_app_open",
             Self::GuestBrowserOpen { .. } => "guest_browser_open",
             Self::GuestNetworkRequest { .. } => "guest_network_request",
             Self::GuestBrowserSearchImages { .. } => "guest_browser_search_images",
@@ -1338,6 +1371,7 @@ impl GuestToolRequest {
             Self::GuestGuiAct { .. }
                 | Self::GuestGuiClick { .. }
                 | Self::GuestGuiWait { .. }
+                | Self::GuestAppOpen { .. }
                 | Self::GuestBrowserOpen { .. }
                 | Self::GuestShell { .. }
                 | Self::GuestFsWrite { .. }
@@ -1359,6 +1393,7 @@ impl GuestToolRequest {
             | Self::GuestGuiWait { .. }
             | Self::GuestClipboardRead { .. }
             | Self::GuestClipboardWrite { .. }
+            | Self::GuestAppOpen { .. }
             | Self::GuestBrowserOpen { .. }
             | Self::GuestBrowserSearchImages { .. }
             | Self::WorkspaceStage { .. }

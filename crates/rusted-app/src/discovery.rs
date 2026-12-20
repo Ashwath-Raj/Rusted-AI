@@ -35,7 +35,7 @@ impl Rect {
     }
 }
 
-fn decode(shot: &ImageInput) -> Result<RgbImage, String> {
+pub(crate) fn decode(shot: &ImageInput) -> Result<RgbImage, String> {
     if shot.format != ImageFormat::Png
         || !matches!(
             crate::orchestrator::png_dimensions(&shot.bytes),
@@ -826,6 +826,7 @@ mod tests {
             task_id: TaskId::new("task-a").map_err(|e| e.to_string())?,
             updated_at_epoch_secs: 1,
             steps: vec![SEARCH.into(), CLICK.into()],
+            desktop: None,
             grid: original.observation("art-a"),
         };
         trace.grid.as_mut().ok_or("obs")?.layout.span.1 += 2;

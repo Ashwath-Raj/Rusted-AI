@@ -609,7 +609,7 @@ impl AgentLearningManager {
             .chain(
                 workflows
                     .iter()
-                    .filter(|w| w.grid.is_some())
+                    .filter(|w| w.grid.is_some() || w.desktop.is_some())
                     .map(|w| w.updated_at_epoch_secs),
             )
             .max();

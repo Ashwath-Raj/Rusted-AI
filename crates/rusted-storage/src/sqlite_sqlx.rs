@@ -1230,7 +1230,10 @@ impl HierarchyAndLearningRepository for SqliteTaskStore {
                      WHERE i.task_id=t.task_id AND status='succeeded' ORDER BY i.rowid LIMIT 32)) AS steps,
                   (SELECT substr(summary,9) FROM task_audit_events a
                      WHERE a.task_id=t.task_id AND kind='learning_recorded'
-                     AND summary GLOB 'grid-v1 *' ORDER BY sequence DESC LIMIT 1) AS observation
+                     AND summary GLOB 'grid-v1 *' ORDER BY sequence DESC LIMIT 1) AS observation,
+                  (SELECT substr(summary,8) FROM task_audit_events a
+                     WHERE a.task_id=t.task_id AND kind='learning_recorded'
+                     AND summary GLOB 'app-v1 *' ORDER BY sequence DESC LIMIT 1) AS desktop
                  FROM tasks t WHERE t.state='completed'
                  ORDER BY t.updated_at_epoch_secs DESC,t.task_id DESC LIMIT 128"
             ).fetch_all(&self.pool).await.map_err(map_sqlx_error)?;
@@ -1253,6 +1256,10 @@ impl HierarchyAndLearningRepository for SqliteTaskStore {
                             }
                         })?,
                         grid: grid.and_then(|g| serde_json::from_str(&g).ok()),
+                        desktop: row
+                            .try_get::<Option<String>, _>("desktop")
+                            .map_err(map_sqlx_error)?
+                            .and_then(|data| serde_json::from_str(&data).ok()),
                     })
                 })
                 .collect()
@@ -1729,6 +1736,14 @@ mod tests {
             source: None,
             evidence: "art-1".into(),
         };
+        let app = rusted_types::learning::AppWorkflow {
+            application: "Sample".into(),
+            intent: "digest".into(),
+            actions: vec![],
+            check: LayoutCheck::New,
+            source: None,
+            evidence: "art-2".into(),
+        };
         for (id, state, kind) in [
             (
                 "failed",
@@ -1756,8 +1771,19 @@ mod tests {
                 step_id: None,
                 summary: format!("grid-v1 {}", serde_json::to_string(&grid)?),
             };
+            let app_event = TaskAuditEvent {
+                sequence: 2,
+                summary: format!("app-v1 {}", serde_json::to_string(&app)?),
+                ..event.clone()
+            };
             store
-                .update_task_state_and_audit(&task.task_id, state, None, Some("done"), &[event])
+                .update_task_state_and_audit(
+                    &task.task_id,
+                    state,
+                    None,
+                    Some("done"),
+                    &[event, app_event],
+                )
                 .await?;
         }
         let records = store.recent_workflows().await?;
@@ -1770,6 +1796,13 @@ mod tests {
             vec![grid]
         );
         assert!(records.iter().all(|w| w.task_id.as_str() != "failed"));
+        assert_eq!(
+            records
+                .iter()
+                .filter_map(|w| w.desktop.clone())
+                .collect::<Vec<_>>(),
+            vec![app]
+        );
         Ok(())
     }
 

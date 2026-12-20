@@ -68,7 +68,18 @@ impl Graph {
                 continue;
             }
             let task = format!("task/{}", w.task_id);
-            let app = if w.steps.iter().any(|v| v.starts_with("guest_browser_")) {
+            let app_id;
+            let app = if let Some(d) = &w.desktop {
+                app_id = format!("app/{}", d.application);
+                graph.node(
+                    &app_id,
+                    "app",
+                    &d.application,
+                    "Verified in the guest desktop",
+                );
+                graph.link("desktop", &app_id, "application", "runs in");
+                app_id.as_str()
+            } else if w.steps.iter().any(|v| v.starts_with("guest_browser_")) {
                 "brave"
             } else {
                 "desktop"
@@ -83,7 +94,10 @@ impl Graph {
                         .replace('_', " ")
                 })
                 .collect::<Vec<_>>();
-            let flow = format!("flow/{}", w.steps.join("/"));
+            let flow = w.desktop.as_ref().map_or_else(
+                || format!("flow/{}", w.steps.join("/")),
+                |d| format!("flow/{app}/{}/{}", d.intent, w.steps.join("/")),
+            );
             let label = if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
                 "Image preview".into()
             } else if w.steps
@@ -99,7 +113,19 @@ impl Graph {
             } else {
                 path[0].clone()
             };
-            graph.node(&flow, "workflow", &label, &path.join(" → "));
+            let mut description = path.join(" → ");
+            if let Some(d) = &w.desktop {
+                let keys = d
+                    .actions
+                    .iter()
+                    .filter(|a| !a.shortcut.is_empty())
+                    .map(|a| a.shortcut.join("+"))
+                    .collect::<Vec<_>>();
+                if !keys.is_empty() {
+                    description.push_str(&format!(" · {}", keys.join(" → ")));
+                }
+            }
+            graph.node(&flow, "workflow", &label, &description);
             graph.link(app, &flow, "workflow", "observed in");
             for (step, title) in w.steps.iter().zip(&path) {
                 let action = format!("action/{step}");
@@ -107,6 +133,23 @@ impl Graph {
                 graph.link(&flow, &action, "uses", "part of");
             }
             let mut detail = String::from("Completed task · successful actions only");
+            if let Some(d) = &w.desktop {
+                let state = match d.check {
+                    LayoutCheck::New => "First verified workflow",
+                    LayoutCheck::Changed => "Changed · learned again",
+                    LayoutCheck::Reused => "Reused after window and visual checks",
+                    LayoutCheck::Unavailable => "No confirmed helper",
+                };
+                detail = format!("{state} · {} · evidence {}", d.application, d.evidence);
+                graph.node(&task, "task", w.task_id.as_str(), &detail);
+                if let Some(src) = &d.source
+                    && s.workflows.iter().any(|t| &t.task_id == src)
+                {
+                    let source = format!("task/{src}");
+                    graph.node(&source, "task", src.as_str(), "");
+                    graph.link(&task, &source, "checked against", "checked by");
+                }
+            }
             if let Some(g) = &w.grid {
                 let state = match g.check {
                     LayoutCheck::New => "New layout",
@@ -337,7 +380,7 @@ pub(super) fn render(s: &LearningMemorySnapshot, view: View) -> String {
         };
         html.push_str(&format!(r#"<a class="kg-row kg-{}" href="?node={}"><span>{}{runs}</span><small>{relation}</small></a>"#,v.kind,encode(key),esc(&v.title)));
     }
-    html.push_str("</div></section><footer>Recent history · up to 128 completed tasks. Workflows show observed actions. Only verified layouts are checked for reuse. No actions run from this view.</footer></main></body></html>");
+    html.push_str("</div></section><footer>Recent history · up to 128 completed tasks. Workflows show observed actions. Verified app steps and browser layouts are checked before reuse. No actions run from this view.</footer></main></body></html>");
     html
 }
 
@@ -348,6 +391,46 @@ mod tests {
         TaskId,
         learning::{GridLayout, GridObservation, WorkflowTrace},
     };
+
+    #[test]
+    fn application_graph_separates_identical_paths_and_links_the_checked_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = LearningMemorySnapshot::default();
+        for (id, app, source) in [
+            ("task-three", "Notes", Some(TaskId::new("task-one")?)),
+            ("task-two", "Viewer", None),
+            ("task-one", "Notes", None),
+        ] {
+            snapshot.workflows.push(WorkflowTrace {
+                task_id: TaskId::new(id)?,
+                updated_at_epoch_secs: 1,
+                steps: vec!["guest_app_open".into(), "guest_gui_hotkey".into()],
+                grid: None,
+                desktop: Some(rusted_types::learning::AppWorkflow {
+                    application: app.into(),
+                    intent: "same".into(),
+                    actions: vec![],
+                    check: if source.is_some() {
+                        LayoutCheck::Reused
+                    } else {
+                        LayoutCheck::New
+                    },
+                    source,
+                    evidence: "proof".into(),
+                }),
+            });
+        }
+        let graph = Graph::project(&snapshot);
+        assert_eq!(graph.0.values().filter(|n| n.kind == "workflow").count(), 2);
+        assert_eq!(graph.0["app/Notes"].runs, 2);
+        let task = &graph.0["task/task-three"];
+        assert!(task.description.contains("Reused"));
+        assert!(
+            task.links
+                .contains(&("task/task-one".into(), "checked against"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn repeated_routes_share_nodes_and_link_to_their_sources()
@@ -361,6 +444,7 @@ mod tests {
                     "guest_browser_search_images".into(),
                     "guest_gui_click".into(),
                 ],
+                desktop: None,
                 grid: Some(GridObservation {
                     browser_version: Some("Brave 1".into()),
                     layout: GridLayout {

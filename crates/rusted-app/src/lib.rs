@@ -2,6 +2,7 @@
 //! boundaries for RUSTED AI.
 
 pub mod adaptive_loop;
+mod app_learning;
 pub mod benchmark;
 pub mod config;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]

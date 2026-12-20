@@ -267,6 +267,52 @@ pub struct GridObservation {
     pub evidence: String,
 }
 
+/// State observed immediately before one guest input. No window titles or pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowStamp {
+    /// Executable metadata from the guest process.
+    pub revision: String,
+    /// Screen dimensions.
+    pub display: (u32, u32),
+    /// Active client size.
+    pub size: (u32, u32),
+    /// Window manager flags.
+    pub flags: Vec<String>,
+    /// Coarse, quantized visual landmarks within the client.
+    pub landmarks: Vec<u8>,
+}
+
+/// One checked step, with no typed text or coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppStep {
+    /// Required prior state.
+    pub before: WindowStamp,
+    /// Input tool name.
+    pub tool: String,
+    /// Only a validated keyboard shortcut can be retained as an argument.
+    pub shortcut: Vec<String>,
+}
+
+/// Verified guest application workflow derived from successful task evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppWorkflow {
+    /// Window class, independent of title and per-session window ID.
+    pub application: String,
+    /// Digest of the normalized objective.
+    pub intent: String,
+    /// Checked action sequence.
+    pub actions: Vec<AppStep>,
+    /// Last comparison with a prior example.
+    pub check: LayoutCheck,
+    /// Compared task.
+    pub source: Option<TaskId>,
+    /// Final screenshot reference.
+    pub evidence: String,
+}
+
 /// A bounded projection of durable completed task records. No prompts or arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +325,9 @@ pub struct WorkflowTrace {
     pub steps: Vec<String>,
     /// Only present for a visually verified photo workflow.
     pub grid: Option<GridObservation>,
+    /// Optional, backward-compatible application learning evidence.
+    #[serde(default)]
+    pub desktop: Option<AppWorkflow>,
 }
 
 /// Combined overview, temporary notes, and reusable skills returned by the API.

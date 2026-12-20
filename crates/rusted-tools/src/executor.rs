@@ -230,7 +230,23 @@ impl GuestToolExecutor {
                     working_dir,
                     max_output_bytes: MAX_SHELL_OUTPUT_BYTES,
                 };
-                self.run_shell(step_id, &req, deadline, cancel).await
+                self.run_shell(step_id, "guest_shell", &req, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestAppOpen { desktop_id } => {
+                let req = GuestExecRequest {
+                    command: "setsid".into(),
+                    args: vec![
+                        "-f".into(),
+                        "gio".into(),
+                        "launch".into(),
+                        format!("/usr/share/applications/{desktop_id}.desktop"),
+                    ],
+                    working_dir: None,
+                    max_output_bytes: 4096,
+                };
+                self.run_shell(step_id, "guest_app_open", &req, deadline, cancel)
+                    .await
             }
             GuestToolRequest::GuestGuiAct { action } => {
                 self.run_gui_action(
@@ -499,11 +515,11 @@ impl GuestToolExecutor {
     async fn run_shell(
         &self,
         step_id: &PlanStepId,
+        tool_name: &str,
         req: &GuestExecRequest,
         deadline: Duration,
         cancel: &CancellationToken,
     ) -> ToolExecutionOutcome {
-        let tool_name = "guest_shell";
         let res = run_with_deadline_and_cancel(
             deadline,
             cancel,
@@ -1163,7 +1179,9 @@ impl GuestToolExecutor {
     ) -> ToolExecutionOutcome {
         // A dispatched input can return before the compositor paints the new frame.
         // Keep the redraw allowance inside the cancellable observation deadline.
-        let redraw = if tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait" {
+        let redraw = if tool_name == "guest_app_open" {
+            Duration::from_millis(1600).min(self.observation_timeout / 2)
+        } else if tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait" {
             Duration::from_millis(600).min(self.observation_timeout / 3)
         } else {
             Duration::ZERO

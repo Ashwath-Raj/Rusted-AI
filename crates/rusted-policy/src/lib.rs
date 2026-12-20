@@ -282,6 +282,7 @@ impl PolicyEngine {
             | "guest_gui_drag"
             | "guest_gui_type"
             | "guest_gui_press_key"
+            | "guest_app_open"
             | "guest_gui_hotkey"
             | "guest_clipboard_read"
             | "guest_clipboard_write" => {
@@ -1235,6 +1236,7 @@ mod tests {
             ),
             ("guest_gui_scroll", vec![("dy", json!(-3))]),
             ("guest_gui_hotkey", vec![("keys", json!(["ctrl", "l"]))]),
+            ("guest_app_open", vec![("desktop_id", json!("sample"))]),
             ("guest_browser_open", vec![]),
         ] {
             let prop = proposal(tool, args);

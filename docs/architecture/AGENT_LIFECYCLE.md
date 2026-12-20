@@ -155,7 +155,7 @@ If navigation or preview rendering is incomplete, the observation phase can wait
 
 At the start of a photo task the controller checks the installed Brave version. It looks for the most recent verified grid for that version and display in completed tasks. A known row boundary lets the detector skip header rows. The measured first row position, height and horizontal span must each match the stored landmark within four pixels, allowing for thumbnail rounding. The display dimensions must match exactly. Any discrepancy causes a full scan. Missing version information disables reuse. Every thumbnail, click and preview still requires fresh pixels and the usual policy checks.
 
-On success Rust records a versioned `LearningRecorded` audit event with the observed layout, check result, source task and preview artifact ID. The workflow projection excludes all non-completed tasks, including a crash between observation and completion. Only this typed observation can narrow a future grid scan. The isolated photo turns receive no prior answers or free-form memory. Other tasks keep the existing reviewed skill retrieval path.
+On success Rust records a versioned `LearningRecorded` audit event with the observed layout, check result, source task and preview artifact ID. The workflow projection excludes all non-completed tasks, including a crash between observation and completion. Only this typed observation can narrow a future grid scan. The isolated photo turns receive no prior answers or free-form memory. General tasks outside the dedicated discovery and desktop flows retain the reviewed skill retrieval path.
 
 This flow inspects the rendered search results. It does not scrape the DOM or open an arbitrary source site. A changed page layout can prevent detection. The pixel comparison checks continuity between views. The semantic match remains a model judgment.
 
@@ -169,6 +169,16 @@ This flow inspects the rendered search results. It does not scrape the DOM or op
 - Retry limit is enforced.
 - Non-idempotent actions are never automatically retried.
 - Uncertain outcomes trigger observation before any retry.
+
+## Learning a desktop workflow
+
+For an objective naming a guest application, the orchestrator matches a system desktop entry from the guest inventory. The model can propose `guest_app_open` with only that bare ID. The policy requires guest input and observation capabilities. The guest adapter uses a fixed launcher with a single system desktop file and no file or URL parameters. For an objective about the current window, the first tool is a screenshot instead. A change of instructions cancels the pending workflow.
+
+On a successful observation, Rust checks the active X11 window class against the application and samples the client area. The window title is discarded. Before each proposed input it compares the corresponding saved step with the new display dimensions, window size and flags, executable size and modification time, and coarse luminance samples from the header and body. Missing revision information, a clipped window or a mismatch withholds the helper. The current foreground ID is checked again after inference. Standard window state goals also use the window manager flags and the guest's own keyboard bindings.
+
+The model receives at most one checked hint for the current step. It must independently propose one typed input through the existing policy and verification path. Verification uses a fresh screenshot, an observed change after input, and a separate visual judgment. An unexpected application switch or failed observation stops the flow. A failed or interrupted task cannot supply a helper.
+
+A completed task can contribute a versioned `app-v1` observation to the same SQLite audit projection used for photo layouts. Lookup is scoped to the actual application class and a digest of the whitespace-normalized objective. The record includes the ordered input types, validated shortcut tokens, per-step preconditions, comparison outcome, source task and final artifact ID. It excludes raw prompts, titles, typed text, paths and click coordinates. The ordinary task audit remains separate. No helper carries permissions or executes on its own.
 
 ## Guest file evidence
 

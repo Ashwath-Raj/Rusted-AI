@@ -5131,6 +5131,7 @@ fn summarize_tool_target(proposal: &ToolProposal) -> String {
 
 fn is_gui_or_browser_tool(tool_name: &str) -> bool {
     tool_name.starts_with("guest_gui_")
+        || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
         || tool_name == "guest_screenshot"
@@ -5366,6 +5367,15 @@ async fn run_task_loop_inner(
     }
 
     let mut discovery = Discovery::new(objective);
+    let mut desktop = if discovery.is_none()
+        && exact_file_goal(objective).is_none()
+        && screenshot_question(objective).is_none()
+        && ctx.vm_ready.load(Ordering::Acquire)
+    {
+        crate::app_learning::Desktop::begin(ctx.guest_client.as_ref(), objective).await
+    } else {
+        None
+    };
     let (reusable_memory, loaded_skill_ids) = if let Some(search) = &mut discovery {
         // Blind visual turns must not inherit instructions or examples from notes.
         let recent = ctx
@@ -5375,6 +5385,8 @@ async fn run_task_loop_inner(
             .await
             .unwrap_or_default();
         search.recall(browser_version, recent);
+        (String::new(), Vec::new())
+    } else if desktop.is_some() {
         (String::new(), Vec::new())
     } else {
         ctx.learning.load_relevant_prompt_context(objective).await
@@ -5451,6 +5463,7 @@ async fn run_task_loop_inner(
         if messages.len() != prior_messages {
             // Do not continue a pending visual selection under changed instructions.
             discovery = None;
+            desktop = None;
         }
         compact_messages_for_2048_context(&mut messages);
 
@@ -5469,6 +5482,8 @@ async fn run_task_loop_inner(
             .with_enable_thinking(enable_thinking_retry);
         if let Some(search) = &discovery {
             search.configure(&mut inf_req, &ctx.allowed_tools);
+        } else if let Some(session) = &desktop {
+            session.configure(&mut inf_req, &ctx.allowed_tools);
         } else if !reading_frame {
             let choice = if visual_question.is_some() {
                 ToolChoiceMode::Named("guest_screenshot".into())
@@ -5633,8 +5648,12 @@ async fn run_task_loop_inner(
             return;
         }
 
-        if let Some(search) = &mut discovery {
-            let decision = search.assess(&inf_resp);
+        let decision = if let Some(session) = &mut desktop {
+            Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
+        } else {
+            discovery.as_mut().map(|search| search.assess(&inf_resp))
+        };
+        if let Some(decision) = decision {
             let verified = matches!(decision, Ok(Decision::Verified(_)));
             match decision {
                 Ok(Decision::Dispatch) => {}
@@ -5825,6 +5844,34 @@ async fn run_task_loop_inner(
                     .as_ref()
                     .map_or(inf_resp.content.as_str(), Discovery::summary),
             );
+            if let Some(session) = &desktop {
+                let Some(json) = latest_screenshot_id
+                    .as_deref()
+                    .and_then(|id| session.observation(id))
+                    .and_then(|o| serde_json::to_string(&o).ok())
+                else {
+                    let _ = transition_and_persist(
+                        ctx,
+                        task_id,
+                        TaskState::Failed,
+                        None,
+                        "Missing application evidence",
+                    )
+                    .await;
+                    return;
+                };
+                if !record_task_audit(
+                    ctx,
+                    task_id,
+                    TaskAuditEventKind::LearningRecorded,
+                    None,
+                    format!("app-v1 {json}"),
+                )
+                .await
+                {
+                    return;
+                }
+            }
             if let (Some(search), Some(evidence)) = (&discovery, latest_screenshot_id.as_deref())
                 && let Some(observation) = search.observation(evidence)
                 && let Ok(json) = serde_json::to_string(&observation)
@@ -6037,7 +6084,8 @@ async fn run_task_loop_inner(
                 ) || path.as_ref().map(GuestRelativePath::as_str) != Some(target)
                     || (write && (verified_write || contents != Some(expected)))
             });
-            if invalid_goal
+            if (proposal.tool_name == "guest_app_open" && desktop.is_none())
+                || invalid_goal
                 || (write
                     && (contents.is_none()
                         || path
@@ -6641,6 +6689,42 @@ async fn run_task_loop_inner(
                 }
             };
             // Approved and directly authorized calls share the same verification gate.
+            if let Some(session) = &mut desktop {
+                let Some((_, shot)) = screenshot_observations
+                    .last()
+                    .filter(|_| step_result.status == ToolExecutionStatus::Succeeded)
+                else {
+                    let _ = transition_and_persist(
+                        ctx,
+                        task_id,
+                        TaskState::Failed,
+                        None,
+                        "Application action requires a successful invocation and screenshot",
+                    )
+                    .await;
+                    return;
+                };
+                let recent = if matches!(
+                    proposal.tool_name.as_str(),
+                    "guest_app_open" | "guest_screenshot"
+                ) {
+                    ctx.storage
+                        .hierarchy
+                        .recent_workflows()
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if let Err(reason) = session
+                    .observe(ctx.guest_client.as_ref(), shot, &recent)
+                    .await
+                {
+                    let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &reason)
+                        .await;
+                    return;
+                }
+            }
             if step_result.status == ToolExecutionStatus::Succeeded
                 && step_result.tool_name == "guest_gui_type"
                 && let Some(text) = proposal.arguments.get("text").and_then(|v| v.as_str())
