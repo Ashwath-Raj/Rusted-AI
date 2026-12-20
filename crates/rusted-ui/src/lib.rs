@@ -106,6 +106,8 @@ mod tests {
         assert!(CONTROL_ROOM_JS.contains("esc(JSON.stringify(req.arguments"));
         assert!(CONTROL_ROOM_JS.contains("esc(req.reason)"));
         assert!(!CONTROL_ROOM_JS.contains("req.action_summary"));
+        assert!(CONTROL_ROOM_JS.contains("Request rejected."));
+        assert!(CONTROL_ROOM_JS.contains("detail.summary.pending_approval_count > 0"));
         assert!(!CONTROL_ROOM_JS.contains("Decode Rate"));
         assert!(CONTROL_ROOM_JS.contains("ev.state"));
         assert!(!CONTROL_ROOM_JS.contains("ev.detail"));

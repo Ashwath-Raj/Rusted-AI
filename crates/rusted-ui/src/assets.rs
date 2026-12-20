@@ -577,7 +577,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
     state.selectedTaskPaused = paused;
     if (statePill) {
       statePill.textContent = paused ? `${detail.summary.state} (Paused)` : detail.summary.state;
-      statePill.className = paused ? "cr-badge cr-badge-warn" : active ? "cr-badge cr-badge-ok" : "cr-badge";
+      statePill.className = paused || detail.summary.pending_approval_count > 0 ? "cr-badge cr-badge-warn" : "cr-badge";
     }
     if (chatPauseBtn) chatPauseBtn.hidden = !active || paused;
     if (chatResumeBtn) chatResumeBtn.hidden = !active || !paused;
@@ -641,7 +641,7 @@ pub const CONTROL_ROOM_JS: &str = r##"(() => {
                 reviewer_note: noteInput && noteInput.value.trim() ? noteInput.value.trim() : null,
                 confirm_high_or_critical: Boolean(confirmBox && confirmBox.checked),
               });
-              setStatusBanner(`Approval ${decision}d.`, false);
+              setStatusBanner(decision === "approve" ? "Request approved." : "Request rejected.", false);
               await refreshTasks();
             } catch (err) {
               setStatusBanner(`Approval failed: ${err.message}`, true);
