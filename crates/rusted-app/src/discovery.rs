@@ -287,6 +287,8 @@ pub(crate) struct Discovery {
     picture: Option<ImageInput>,
     caption: String,
     preview_caption: String,
+    opened: usize,
+    preview_frame: Option<(RgbImage, u32)>,
     memory: LayoutMemory,
 }
 
@@ -317,6 +319,8 @@ impl Discovery {
             picture: None,
             caption: String::new(),
             preview_caption: String::new(),
+            opened: 0,
+            preview_frame: None,
             memory: LayoutMemory::default(),
         })
     }
@@ -324,7 +328,9 @@ impl Discovery {
     pub(crate) fn recall(&mut self, version: Option<String>, recent: Vec<WorkflowTrace>) {
         self.memory.version = version;
         for trace in recent {
-            if trace.steps != [SEARCH, CLICK] && trace.steps != [SEARCH, CLICK, SCROLL] {
+            if !matches!(trace.steps.as_slice(),[search,click,rest @ ..] if search==SEARCH
+                && click==CLICK && rest.iter().all(|s|s==SCROLL || s==CLICK))
+            {
                 continue;
             }
             if let Some(grid) = trace.grid
@@ -481,6 +487,8 @@ impl Discovery {
                     .filter(|(s, _)| *s <= 32)
                     .ok_or("The opened preview could not be matched to the chosen thumbnail")?;
                 self.picture = Some(encode(region.pixels(&frame))?);
+                self.opened += 1;
+                self.preview_frame = Some((frame, region.y));
                 self.phase = Phase::Verify;
                 Ok(format!(
                     "Matched preview at {region:?} to candidate {} (mean pixel difference {score}/255). Verifying the isolated photograph.",
@@ -489,6 +497,45 @@ impl Discovery {
             }
             _ => Err("Unexpected desktop action during visual inspection".into()),
         }
+    }
+
+    // Opening a preview reflows the page. Keep only previously untried
+    // thumbnails which can be identified again above the open preview.
+    fn reject_preview(&mut self, reason: &str) -> Result<Decision, String> {
+        let failure = || format!("Preview rejected ({reason}). No further verified targets.");
+        if self.opened >= 3 {
+            return Err(failure());
+        }
+        let (frame, top) = self.preview_frame.as_ref().ok_or_else(failure)?;
+        let before = self.grid.as_ref().ok_or_else(failure)?;
+        let selected = self.tile()?;
+        let mut visible = regions(frame, false, 0);
+        visible.retain(|r| r.y + r.h <= *top);
+        let mut remaining = Vec::new();
+        for old in self.tiles.iter().skip(self.index + 1) {
+            let pixels = old.pixels(before);
+            if distance(&selected, &pixels) < 10 {
+                continue;
+            }
+            let mut matches = visible.iter().enumerate().filter(|(_, r)| {
+                old.w.abs_diff(r.w) <= 4
+                    && old.h.abs_diff(r.h) <= 4
+                    && distance(&pixels, &r.pixels(frame)) <= 8
+            });
+            if let Some((i, _)) = matches.next()
+                && matches.next().is_none()
+            {
+                remaining.push(visible.remove(i));
+            }
+        }
+        if remaining.is_empty() {
+            return Err(failure());
+        }
+        self.tiles.truncate(self.index + 1);
+        self.tiles.extend(remaining);
+        self.grid = self.preview_frame.take().map(|(frame, _)| frame);
+        self.preview_caption.clear();
+        self.reject(reason)
     }
 
     fn count_agrees(&self, text: &str) -> bool {
@@ -570,8 +617,8 @@ impl Discovery {
             }
             Phase::Verify => {
                 if answer.is_empty() || !self.count_agrees(answer) {
-                    return Err(format!(
-                        "Independent preview verification was inconclusive: {answer}"
+                    return self.reject_preview(&format!(
+                        "independent preview count inconclusive: {answer}"
                     ));
                 }
                 self.preview_caption = answer.to_owned();
@@ -582,7 +629,8 @@ impl Discovery {
             }
             Phase::Confirm => {
                 if !answer.trim_end_matches('.').eq_ignore_ascii_case("yes") {
-                    return Err("Opened photograph did not meet the visual criteria".into());
+                    return self
+                        .reject_preview("opened photograph did not meet the visual criteria");
                 }
                 Ok(Decision::Verified(format!(
                     "Verified candidate {}. Initial observation: {} Preview: {}",
@@ -684,6 +732,48 @@ mod tests {
         assert!(matches!(
             search.assess(&answer("YES"))?,
             Decision::Verified(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_disagreement_relocates_untried_tiles_and_rejects_stale_clicks() -> Result<(), String>
+    {
+        let mut search = Discovery::new("Find a photo of two blue objects.").ok_or("scene")?;
+        search.observe(&scene(false, true)?)?;
+        search.assess(&answer("Two objects."))?;
+        search.assess(&answer("yes"))?;
+        search.assess(&click(305, 120))?;
+        let mut frame = RgbImage::from_pixel(440, 460, Rgb([34; 3]));
+        for (x, y, p) in frame.enumerate_pixels_mut() {
+            if y < 230 {
+                *p = Rgb([255; 3]);
+                if (60..220).contains(&y) {
+                    if (50..210).contains(&x) {
+                        *p = Rgb([210, 50, 38]);
+                    }
+                    if (235..415).contains(&x) {
+                        *p = Rgb([20, 17, 107]);
+                    }
+                }
+            } else if (255..415).contains(&y) && (45..225).contains(&x) {
+                *p = Rgb([40, 35, 215]);
+            }
+        }
+        search.observe(&encode(frame)?)?;
+        assert!(matches!(
+            search.assess(&answer("Four objects."))?,
+            Decision::Inspect(_)
+        ));
+        assert_eq!(search.phase, Phase::Describe);
+        assert!(search.preview().is_none());
+        assert_eq!(search.tiles[search.index].center(), (130, 140));
+        search.assess(&answer("Two objects."))?;
+        search.assess(&answer("yes"))?;
+        assert!(search.assess(&click(100, 120)).is_err());
+        assert!(matches!(
+            search.assess(&click(130, 140))?,
+            Decision::Dispatch
         ));
         Ok(())
     }
