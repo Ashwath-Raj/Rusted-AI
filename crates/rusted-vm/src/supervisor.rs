@@ -737,10 +737,19 @@ mod tests {
         ) -> Result<PathBuf, std::io::Error> {
             let path = self.root.join(name);
             let content = format!("#!/bin/sh\n{script_body}\n");
-            std::fs::write(&path, content)?;
-            let mut perms = std::fs::metadata(&path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms)?;
+            // A concurrent test can fork while we have a writable descriptor
+            // open, making an immediate exec fail with ETXTBSY. Only the
+            // short-lived installer opens the executable itself for writing.
+            let source = path.with_extension("source");
+            std::fs::write(&source, content)?;
+            let status = std::process::Command::new("install")
+                .args(["-m", "700", "--"])
+                .arg(source)
+                .arg(&path)
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other("failed to install test fixture"));
+            }
             Ok(path)
         }
 
