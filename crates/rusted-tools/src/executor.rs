@@ -996,8 +996,31 @@ impl GuestToolExecutor {
             )
             .await
             {
-                RunControl::Completed(Ok(img)) => Some(img),
-                _ => None,
+                RunControl::Completed(Ok(img))
+                    if !img.bytes.is_empty() && img.bytes.len() <= self.observation_max_bytes =>
+                {
+                    Some(img)
+                }
+                failure => {
+                    let _ = self
+                        .browser_runtime
+                        .close_session(session, Duration::from_secs(2))
+                        .await;
+                    let reason = match failure {
+                        RunControl::Cancelled => {
+                            return cancelled_outcome(step_id, tool_name, "cancelled");
+                        }
+                        RunControl::TimedOut => "screenshot timed out".to_string(),
+                        RunControl::Completed(Err(err)) => err.to_string(),
+                        RunControl::Completed(Ok(_)) => "empty or oversized screenshot".to_string(),
+                    };
+                    return unknown_outcome(
+                        step_id,
+                        tool_name,
+                        "guest browser search dispatched without visual evidence".to_string(),
+                        reason,
+                    );
+                }
             }
         } else {
             None
@@ -1011,12 +1034,19 @@ impl GuestToolExecutor {
             screenshot_captured: screenshot.is_some(),
         };
         let observed_state = serde_json::to_string(&evidence).ok();
+        let results = match evidence.mode {
+            BrowserSessionMode::VisualGuiFallback => {
+                "inspect the screenshot for matches".to_string()
+            }
+            BrowserSessionMode::StructuredAutomation => {
+                format!("{} candidates", evidence.candidate_results.len())
+            }
+        };
         let summary = format!(
-            "guest browser image search ({}) for '{}' ({}; {} candidates)",
+            "guest browser image search ({}) for '{}' ({}; {results})",
             provider.as_str(),
             query,
             evidence.page_url,
-            evidence.candidate_results.len(),
         );
         let _ = self
             .browser_runtime
@@ -1131,12 +1161,24 @@ impl GuestToolExecutor {
         action_summary: String,
         cancel: &CancellationToken,
     ) -> ToolExecutionOutcome {
-        let obs_res = run_with_deadline_and_cancel(
-            self.observation_timeout,
-            cancel,
+        // A dispatched input can return before the compositor paints the new frame.
+        // Keep the redraw allowance inside the cancellable observation deadline.
+        let redraw = if tool_name.starts_with("guest_gui_") && tool_name != "guest_gui_wait" {
+            Duration::from_millis(600).min(self.observation_timeout / 3)
+        } else {
+            Duration::ZERO
+        };
+        let obs_res = run_with_deadline_and_cancel(self.observation_timeout, cancel, async {
+            if !redraw.is_zero() {
+                tokio::time::sleep(redraw).await;
+            }
             self.backend
-                .capture_screenshot(self.observation_max_bytes, self.observation_timeout),
-        )
+                .capture_screenshot(
+                    self.observation_max_bytes,
+                    self.observation_timeout - redraw,
+                )
+                .await
+        })
         .await;
 
         match obs_res {

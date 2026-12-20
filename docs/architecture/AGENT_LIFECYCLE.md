@@ -128,6 +128,12 @@ Tool success and task success are different:
 
 When a step cannot be observed, mark it unverified and do not claim task completion. The model's statement that an action succeeded is not evidence by itself.
 
+After GUI input, the executor allows the guest up to 600 ms to redraw before capture, capped at one third of the cancellable observation deadline. An explicit GUI wait already supplies its own delay. An animation or network request may take longer. Inspect the resulting frame and observe again if the target is still loading. Only the newest screenshot stays in the inference context. Earlier frames remain available as task artifacts.
+
+Visual browser search requires a nonempty screenshot within the capture limit. If capture fails after navigation, the search outcome is unknown. Candidate counts come from structured searches only. A visual search requires inspection of the actual pixels, and a successful capture alone establishes neither the number of matches nor the subject of a photograph.
+
+The orchestrator audits a response that ends at the token limit or with a generation error and fails the task before dispatching any proposals from that response. Inspect the last recorded state before starting a follow-up task.
+
 ## 8. Required tests
 
 - Every allowed transition succeeds.

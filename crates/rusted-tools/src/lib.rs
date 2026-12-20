@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(oob_out.result.error_category, Some(ErrorCategory::Invalid));
         assert_eq!(client.gui_actions.load(Ordering::SeqCst), 0);
 
-        // Valid double-click dispatches and captures immediate post-action screenshot.
+        // Valid double-click allows the desktop to repaint before observing it.
         let ok_prop = make_proposal(
             "guest_gui_double_click",
             vec![
@@ -1139,9 +1139,11 @@ mod tests {
         else {
             return Err("expected authorized guest_gui_double_click".into());
         };
+        let dispatched = tokio::time::Instant::now();
         let ok_out = executor
             .execute_with_cancel(&step_id, ok_auth, &CancellationToken::new())
             .await;
+        assert!(dispatched.elapsed() >= Duration::from_millis(600));
         assert_eq!(ok_out.result.status, ToolExecutionStatus::Succeeded);
         assert_eq!(client.gui_actions.load(Ordering::SeqCst), 1);
         assert_eq!(client.screenshots.load(Ordering::SeqCst), 1);

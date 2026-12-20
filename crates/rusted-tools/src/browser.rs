@@ -355,7 +355,7 @@ impl BrowserRuntime for VmBrowserRuntime {
                 })?;
 
             Ok(BrowserSearchSession {
-                session_id: "firefox-gui-fallback".to_string(),
+                session_id: "guest-browser-visual".to_string(),
                 initial_url: url.as_str().to_string(),
                 mode: BrowserSessionMode::VisualGuiFallback,
             })
@@ -762,6 +762,8 @@ mod tests {
     }
 
     enum MockBrowserBehavior {
+        Visual,
+        VisualCaptureFails,
         LaunchFails,
         DnsError,
         WaitTimesOut,
@@ -789,7 +791,12 @@ mod tests {
                 Ok(BrowserSearchSession {
                     session_id: "mock-1".to_string(),
                     initial_url: url.as_str().to_string(),
-                    mode: BrowserSessionMode::StructuredAutomation,
+                    mode: match self.behavior {
+                        MockBrowserBehavior::Visual | MockBrowserBehavior::VisualCaptureFails => {
+                            BrowserSessionMode::VisualGuiFallback
+                        }
+                        _ => BrowserSessionMode::StructuredAutomation,
+                    },
                 })
             })
         }
@@ -871,6 +878,11 @@ mod tests {
                 if let Ok(mut guard) = self.screenshots_captured.lock() {
                     *guard += 1;
                 }
+                if matches!(self.behavior, MockBrowserBehavior::VisualCaptureFails) {
+                    return Err(BrowserRuntimeError::LaunchFailed {
+                        detail: "guest display unavailable".to_string(),
+                    });
+                }
                 Ok(ImageInput {
                     format: ImageFormat::Png,
                     bytes: vec![0x89, b'P', b'N', b'G'],
@@ -885,6 +897,40 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), BrowserRuntimeError>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn visual_search_requires_a_frame_and_never_invents_a_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (behavior, expected) in [
+            (MockBrowserBehavior::Visual, ToolExecutionStatus::Succeeded),
+            (
+                MockBrowserBehavior::VisualCaptureFails,
+                ToolExecutionStatus::UnknownOutcome,
+            ),
+        ] {
+            let runtime = Arc::new(MockBrowserRuntime {
+                behavior,
+                screenshots_captured: Mutex::new(0),
+            });
+            let executor = GuestToolExecutor::new(Arc::new(DummyBackend))
+                .with_browser_runtime(runtime)
+                .with_browser_settle_delay(Duration::ZERO);
+            let outcome = executor
+                .execute_with_cancel(
+                    &PlanStepId::new("step-browser")?,
+                    authorize_browser_call()?,
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(outcome.result.status, expected);
+            assert_eq!(
+                outcome.screenshot.is_some(),
+                expected == ToolExecutionStatus::Succeeded
+            );
+            assert!(!outcome.result.summary.contains("0 candidates"));
+        }
+        Ok(())
     }
 
     fn authorize_browser_call()

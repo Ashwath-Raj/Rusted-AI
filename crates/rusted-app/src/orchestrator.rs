@@ -5538,6 +5538,24 @@ async fn run_task_loop_inner(
             return;
         }
 
+        if matches!(
+            inf_resp.finish_reason,
+            rusted_types::FinishReason::Length | rusted_types::FinishReason::Error
+        ) {
+            let _ = transition_and_persist(
+                ctx,
+                task_id,
+                TaskState::Failed,
+                None,
+                &format!(
+                    "Incomplete model response ({:?}). Result unverified. Inspect the last observation before continuing.",
+                    inf_resp.finish_reason
+                ),
+            )
+            .await;
+            return;
+        }
+
         if inf_resp.tool_proposals.is_empty() {
             if inf_resp.content.trim().is_empty() {
                 empty_response_streak = empty_response_streak.saturating_add(1);
@@ -6548,6 +6566,13 @@ fn append_screenshot_observations(
     if total == 0 {
         return;
     }
+    // Drop the generated attachment prompt along with its old image. Otherwise
+    // stale prompts crowd actual actions out of the short model context.
+    messages.retain(|msg| {
+        msg.images.is_empty()
+            || msg.role != InferenceRole::User
+            || !msg.content.starts_with("Desktop screenshot after ")
+    });
     for msg in messages.iter_mut() {
         msg.images.clear();
     }
@@ -6557,7 +6582,7 @@ fn append_screenshot_observations(
             messages.push(InferenceMessage::with_images(
                 InferenceRole::User,
                 format!(
-                    "Desktop screenshot after {step_id} attached. Continue executing the objective: call the next required tool or report the verified result."
+                    "Desktop screenshot after {step_id} attached. Inspect it before continuing. Do not repeat completed actions. Call the next required tool or report the visible result briefly."
                 ),
                 vec![screenshot],
             ));
@@ -7670,6 +7695,60 @@ mod tests {
             raw_tool_calls: Vec::new(),
             tool_proposals: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_cannot_complete_a_task_or_dispatch_a_tool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (mut response, reason) in [
+            (
+                scripted_final_response("I verified the"),
+                FinishReason::Length,
+            ),
+            (
+                scripted_tool_response("call-incomplete", "guest_screenshot", "{}"),
+                FinishReason::Error,
+            ),
+        ] {
+            let dir = TempDirGuard::new("incomplete-response")?;
+            response.finish_reason = reason;
+            let runtime = ApplicationRuntime::start_with_deps(
+                test_config(dir.path()),
+                Arc::new(SequentialInferenceEngine::new(vec![response])),
+                Arc::new(FakeGuestClient::new()),
+                StorageBundle::in_memory(),
+                true,
+            )
+            .await?;
+            let task = runtime
+                .service()
+                .submit_task(SubmitTaskRequest {
+                    objective: "Inspect the guest desktop".into(),
+                    workspace_grant_id: None,
+                    workspace_mode: None,
+                })
+                .await?;
+            let detail = wait_for_terminal(&runtime, &task.task_id).await?;
+            assert_eq!(detail.summary.state, TaskState::Failed);
+            assert!(
+                detail
+                    .summary
+                    .terminal_summary
+                    .unwrap_or_default()
+                    .contains("Incomplete model response")
+            );
+            assert!(
+                runtime
+                    .service
+                    .storage
+                    .tasks
+                    .list_tool_invocations(&task.task_id)
+                    .await?
+                    .is_empty()
+            );
+            runtime.shutdown().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -9048,6 +9127,7 @@ mod tests {
             .collect();
         assert_eq!(image_holders.len(), 1);
         assert!(image_holders[0].contains("step-3"));
+        assert!(!messages.iter().any(|m| m.content.contains("step-1")));
         assert!(
             messages
                 .iter()
