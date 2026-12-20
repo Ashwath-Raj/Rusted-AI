@@ -10,6 +10,12 @@ struct Control {
     label: String,
     role: String,
     handle: String,
+    #[serde(default)]
+    default: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    checked: bool,
 }
 impl Control {
     fn digest(&self) -> String {
@@ -97,6 +103,22 @@ impl Panel {
                 && !used.iter().any(|(handle, _)| handle == &c.handle)
                 && (!modal || !setting || goal.contains(&label))
         });
+        // A focused default button on a blocking dialog can be identified
+        // without guessing from its label, position or the application name.
+        // Never use a default as permission to dispatch.
+        if modal
+            && self
+                .controls
+                .iter()
+                .any(|c| c.default && c.focused && c.role == "push button")
+            && !self
+                .controls
+                .iter()
+                .any(|c| goal.contains(&super::words(&c.label)) && !c.default)
+        {
+            self.controls
+                .retain(|c| c.default && c.focused && c.role == "push button");
+        }
         (!self.controls.is_empty()).then_some(self)
     }
 
@@ -111,7 +133,22 @@ impl Panel {
         )
     }
     pub(crate) fn context(&self) -> String {
-        let names: Vec<_> = self.controls.iter().map(|c| &c.label).collect();
+        let names: Vec<_> = self
+            .controls
+            .iter()
+            .map(|c| {
+                let state = if c.default {
+                    " (default)"
+                } else if c.checked {
+                    " (checked)"
+                } else if c.focused {
+                    " (focused)"
+                } else {
+                    ""
+                };
+                format!("{}{state}", c.label)
+            })
+            .collect();
         format!(
             "Observed labels {:?}. Available controls {:?}.",
             self.labels, names
@@ -158,6 +195,25 @@ mod tests {
         assert_eq!(
             fresh.definition().parameters_schema["properties"]["label"]["enum"],
             json!(["Apply"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_focused_dialog_defaults_narrow_the_action_catalog() -> Result<(), String> {
+        let data=json!({"window":"0x7","pid":8,"controls":[
+            {"role":"push button","label":"Learn more","handle":"d".repeat(64)},
+            {"role":"push button","label":"Continue","default":true,"focused":true,"handle":"c".repeat(64)}
+        ],"labels":[]}).to_string();
+        let panel = |modal| {
+            Panel::parse(&data, "0x7", 8)
+                .and_then(|p| p.remaining(&[], "Create a table", modal))
+                .ok_or("missing controls")
+        };
+        assert_eq!(panel(false)?.controls.len(), 2);
+        assert_eq!(
+            panel(true)?.definition().parameters_schema["properties"]["label"]["enum"],
+            json!(["Continue"])
         );
         Ok(())
     }

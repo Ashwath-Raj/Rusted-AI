@@ -99,6 +99,11 @@ fn focus() -> Option<Focus> {
         title,
     })
 }
+fn state_bit(state: &Value, bit: usize) -> bool {
+    state[bit / 32]
+        .as_u64()
+        .is_some_and(|s| s & (1 << (bit % 32)) != 0)
+}
 fn enabled(state: &Value) -> bool {
     let mask = (1 << 8) | (1 << 25) | (1 << 30); // enabled, showing and visible
     state[0].as_u64().is_some_and(|s| s & mask == mask)
@@ -221,8 +226,13 @@ fn run() -> Option<Value> {
                 | "radio button"
                 | "check box"
                 | "label"
-        ) || !get("GetState").as_ref().is_some_and(enabled)
-        {
+        ) {
+            continue;
+        }
+        let Some(state) = get("GetState").filter(enabled) else {
+            continue;
+        };
+        if role == "radio button" && state_bit(&state, 4) {
             continue;
         }
         let Some(props) = call(
@@ -273,7 +283,9 @@ fn run() -> Option<Value> {
             )?;
             return (success.as_bool() == Some(true)).then_some(json!({"activated":handle}));
         }
-        controls.push(json!({"label":name,"role":role,"handle":handle}));
+        // ATSPI_STATE_IS_DEFAULT, ATSPI_STATE_FOCUSED, ATSPI_STATE_CHECKED.
+        controls.push(json!({"label":name,"role":role,"handle":handle,
+            "default":state_bit(&state,39),"focused":state_bit(&state,12),"checked":state_bit(&state,4)}));
     }
     if request.is_some() || focus()? != f {
         return None;
@@ -296,6 +308,9 @@ mod tests {
     fn hidden_or_disabled_is_not_actionable() {
         let mask = 1124075776;
         assert!(enabled(&json!([mask, 0])));
+        assert!(state_bit(&json!([mask, 128]), 39));
+        assert!(!state_bit(&json!([mask, 0]), 39));
+        assert!(state_bit(&json!([16, 0]), 4));
         for bit in [8, 25, 30] {
             assert!(!enabled(&json!([mask & !(1 << bit), 0])))
         }
