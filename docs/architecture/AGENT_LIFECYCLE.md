@@ -134,6 +134,12 @@ Visual browser search requires a nonempty screenshot within the capture limit. I
 
 The orchestrator audits a response that ends at the token limit or with a generation error and fails the task before dispatching any proposals from that response. Inspect the last recorded state before starting a follow-up task.
 
+### Desktop checks
+
+An explicit sentence such as `Type exactly "Sample text" once.` supplies an independent check on a GUI task. The orchestrator requires a successful `guest_gui_type` dispatch with the matching literal for each such sentence before accepting a final response. The parser recognizes this capitalization, straight double quotes, and an optional `once` at a sentence or line boundary. It never generates or retries input. A matching dispatch still requires visual verification of placement and independent verification of a saved file.
+
+For a separate read-only question, start a task with `Inspect guest screenshot only. ` followed by the question. The only allowed proposal is one `guest_screenshot` call through normal policy and dispatch. The answer request contains the image and question with no action tools. Both requests and the screenshot reference stay in the audit trail. This allows a reviewer to withhold the expected answer and remove captions or filenames from view before testing perception. The answer remains a model judgment.
+
 ## 8. Required tests
 
 - Every allowed transition succeeds.
