@@ -6,6 +6,7 @@ pub mod benchmark;
 pub mod config;
 #[cfg(all(feature = "desktop", feature = "axum-server"))]
 pub mod desktop;
+mod discovery;
 pub mod learning_memory;
 pub mod logging;
 pub mod orchestrator;

@@ -140,6 +140,17 @@ An explicit sentence such as `Type exactly "Sample text" once.` supplies an inde
 
 For a separate read-only question, start a task with `Inspect guest screenshot only. ` followed by the question. The only allowed proposal is one `guest_screenshot` call through normal policy and dispatch. The answer request contains the image and question with no action tools. Both requests and the screenshot reference stay in the audit trail. This allows a reviewer to withhold the expected answer and remove captions or filenames from view before testing perception. The answer remains a model judgment.
 
+### Photo discovery
+
+A single request such as `Find a photo of three birds on a branch.` activates visual search. The same flow accepts `Find an image of`, `Find a picture of`, `Find a photograph of`, `Search for an image of` or `Search for a photo of` followed by a short description. It uses the ordinary task budget, cancellation, audit, guest browser and network approval path.
+
+1. Gemma proposes the image search query. The browser runs in the guest after authorization. Rust examines the actual screenshot for aligned rows of thumbnails separated by light gutters. Requested colors help rank candidates. Only the first eight candidates in that ranking are inspected.
+2. Gemma describes each isolated thumbnail in a separate inference request with no tools, search terms or page captions. If the scene starts with a supported quantity, the first number in the description must agree. A second visual comparison checks the scene against the request. A rejection advances to the next candidate without clicking.
+3. For an accepted candidate the app computes the center of the detected rectangle. Gemma must propose a left click there. Rust checks its arguments before the ordinary policy and guest dispatch path. The new screenshot must contain a dark preview panel with a photograph that matches the selected pixels after scaling or center cropping.
+4. The app stores the preview crop alongside the desktop screenshot. Gemma describes that crop without the query or its earlier assessment. A missing frame, unmatched preview, contradictory count or exhausted candidate list fails the task. The controller records the decisions and drops temporary internet access at termination.
+
+This flow inspects the rendered search results. It does not scrape the DOM or open an arbitrary source site. A changed page layout can prevent detection. The pixel comparison checks continuity between views. The semantic match remains a model judgment.
+
 ## 8. Required tests
 
 - Every allowed transition succeeds.

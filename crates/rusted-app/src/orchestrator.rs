@@ -6,6 +6,7 @@ use crate::adaptive_loop::{
     HierarchicalPlanState, NoProgressDetector, build_conversational_status, extract_https_links,
 };
 use crate::config::AppConfig;
+use crate::discovery::{Decision, Discovery};
 use crate::learning_memory::{AgentLearningManager, TaskMarkdownTrace};
 use rusted_agent::{AgentError, StepDispatchOutcome, TaskRecord, ToolDispatcher};
 use rusted_api::{
@@ -5077,7 +5078,7 @@ fn compact_messages_for_2048_context(messages: &mut Vec<InferenceMessage>) {
     messages.insert(2, InferenceMessage::text(InferenceRole::User, summary));
 }
 
-fn png_dimensions(bytes: &[u8]) -> Option<(i32, i32)> {
+pub(crate) fn png_dimensions(bytes: &[u8]) -> Option<(i32, i32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }
@@ -5372,6 +5373,7 @@ async fn run_task_loop_inner(
         .await;
     }
     let file_goal = exact_file_goal(objective);
+    let mut discovery = Discovery::new(objective);
     let visual_question = screenshot_question(objective);
     let mut typing_goals = if file_goal.is_some() || visual_question.is_some() {
         Vec::new()
@@ -5424,7 +5426,12 @@ async fn run_task_loop_inner(
         if is_task_cancelled(&ctx.active_tasks, task_id) {
             return;
         }
+        let prior_messages = messages.len();
         drain_operator_instructions(ctx, task_id, &mut messages).await;
+        if messages.len() != prior_messages {
+            // Do not continue a pending visual selection under changed instructions.
+            discovery = None;
+        }
         compact_messages_for_2048_context(&mut messages);
 
         let mut sampling = ctx.config.inference.sampling.clone();
@@ -5440,7 +5447,9 @@ async fn run_task_loop_inner(
         let mut inf_req = InferenceRequest::new(Some(task_id.clone()), messages.clone(), sampling)
             .with_timeout_secs(turn_timeout_secs)
             .with_enable_thinking(enable_thinking_retry);
-        if !reading_frame {
+        if let Some(search) = &discovery {
+            search.configure(&mut inf_req, &ctx.allowed_tools);
+        } else if !reading_frame {
             let choice = if visual_question.is_some() {
                 ToolChoiceMode::Named("guest_screenshot".into())
             } else {
@@ -5604,6 +5613,49 @@ async fn run_task_loop_inner(
             return;
         }
 
+        if let Some(search) = &mut discovery {
+            let decision = search.assess(&inf_resp);
+            let verified = matches!(decision, Ok(Decision::Verified(_)));
+            match decision {
+                Ok(Decision::Dispatch) => {}
+                Ok(Decision::Inspect(message) | Decision::Verified(message)) => {
+                    if !record_task_audit(
+                        ctx,
+                        task_id,
+                        TaskAuditEventKind::VerificationRecorded,
+                        None,
+                        redact_secrets(&message),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    append_conversation_turn(
+                        ctx,
+                        task_id,
+                        ConversationRole::Evidence,
+                        message,
+                        None,
+                        latest_screenshot_id.clone().into_iter().collect(),
+                    )
+                    .await;
+                    if !verified {
+                        continue;
+                    }
+                }
+                Err(reason) => {
+                    let _ = transition_and_persist(
+                        ctx,
+                        task_id,
+                        TaskState::Failed,
+                        None,
+                        &redact_secrets(&reason),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         if visual_question.is_some() {
             let allowed = match inf_resp.tool_proposals.as_slice() {
                 [call] => !reading_frame && call.tool_name == "guest_screenshot",
@@ -6599,6 +6651,65 @@ async fn run_task_loop_inner(
             }
         }
 
+        if let Some(search) = &mut discovery {
+            let result = screenshot_observations
+                .last()
+                .ok_or_else(|| "No guest screenshot available for visual discovery".to_string())
+                .and_then(|(_, img)| search.observe(img));
+            if let Some(preview) = search.preview() {
+                let saved = persist_screenshot_artifact(
+                    &ctx.config.storage.artifact_dir,
+                    &ctx.storage,
+                    &ctx.events_tx,
+                    task_id,
+                    screenshot_observations.last().map(|(step, _)| step),
+                    preview,
+                    ctx.artifact_seq.fetch_add(1, Ordering::Relaxed),
+                )
+                .await;
+                let Ok(id) = saved else {
+                    let _ = transition_and_persist(
+                        ctx,
+                        task_id,
+                        TaskState::Failed,
+                        None,
+                        "Could not persist the selected image for verification",
+                    )
+                    .await;
+                    return;
+                };
+                latest_screenshot_id = Some(id.as_str().to_string());
+            }
+            match result {
+                Ok(note) => {
+                    if !record_task_audit(
+                        ctx,
+                        task_id,
+                        TaskAuditEventKind::VerificationRecorded,
+                        None,
+                        note.clone(),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    append_conversation_turn(
+                        ctx,
+                        task_id,
+                        ConversationRole::Status,
+                        note,
+                        None,
+                        latest_screenshot_id.clone().into_iter().collect(),
+                    )
+                    .await;
+                }
+                Err(reason) => {
+                    let _ = transition_and_persist(ctx, task_id, TaskState::Failed, None, &reason)
+                        .await;
+                    return;
+                }
+            }
+        }
         messages.push(InferenceMessage::assistant_tool_calls(
             response_content,
             native_calls,
