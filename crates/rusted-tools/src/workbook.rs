@@ -72,20 +72,37 @@ impl Series {
         if !self.valid() {
             return Err("Invalid or unsafe series".into());
         }
+        // Leave room for a floating figure between category labels and
+        // right-aligned numbers. Keep attribution below that region even on
+        // short tables, without adding extra categories to the data range.
         let mut rows = format!(
             "<table:table-row>{}{}</table:table-row>",
-            string_cell(&self.category),
-            string_cell(&self.measure)
+            string_cell(&self.category).replacen(
+                "<table:table-cell ",
+                r#"<table:table-cell table:style-name="heading" "#,
+                1
+            ),
+            string_cell(&self.measure).replacen(
+                "<table:table-cell ",
+                r#"<table:table-cell table:style-name="metric" "#,
+                1
+            )
         );
         for (label, value) in &self.rows {
             rows.push_str(&format!(r#"<table:table-row>{}<table:table-cell office:value-type="float" office:value="{value}"><text:p>{value}</text:p></table:table-cell></table:table-row>"#,string_cell(label)));
         }
         let source = string_cell(&self.source);
         let content = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="{OFFICE}" xmlns:table="{TABLE}" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" office:version="1.2">
-<office:automatic-styles><style:style style:name="wide" style:family="table-column"><style:table-column-properties style:column-width="5.5cm"/></style:style></office:automatic-styles>
-<office:body><office:spreadsheet><table:table table:name="Data"><table:table-column table:style-name="wide" table:number-columns-repeated="2"/>{rows}<table:table-row><table:table-cell/></table:table-row><table:table-row>{source}</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="{OFFICE}" xmlns:table="{TABLE}" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.2">
+<office:automatic-styles>
+<style:style style:name="names" style:family="table-column"><style:table-column-properties style:column-width="6.5cm"/></style:style>
+<style:style style:name="values" style:family="table-column"><style:table-column-properties style:column-width="22cm"/></style:style>
+<style:style style:name="gap" style:family="table-row"><style:table-row-properties style:row-height="8.6cm" style:use-optimal-row-height="false"/></style:style>
+<style:style style:name="heading" style:family="table-cell"><style:table-cell-properties fo:background-color="#154668"/><style:text-properties fo:color="#ffffff" fo:font-weight="bold"/></style:style>
+<style:style style:name="metric" style:family="table-cell" style:parent-style-name="heading"><style:paragraph-properties fo:text-align="end"/></style:style>
+</office:automatic-styles>
+<office:body><office:spreadsheet><table:table table:name="Data"><table:table-column table:style-name="names"/><table:table-column table:style-name="values"/>{rows}<table:table-row table:style-name="gap"><table:table-cell/></table:table-row><table:table-row>{source}</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"##
         );
         let manifest = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -265,6 +282,27 @@ mod tests {
         assert_eq!(zip.len(), 3);
         let data = part(&mut zip, "content.xml")?;
         assert!(data.contains("A &amp; B") && data.contains("Count &lt; threshold"));
+        let doc = parse(&data)?;
+        let mut columns = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((TABLE, "table-column")));
+        assert_eq!(
+            columns
+                .next()
+                .and_then(|n| n.attribute((TABLE, "style-name"))),
+            Some("names")
+        );
+        assert_eq!(
+            columns
+                .next()
+                .and_then(|n| n.attribute((TABLE, "style-name"))),
+            Some("values")
+        );
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name((TABLE, "table-row"))
+                    && n.attribute((TABLE, "style-name")) == Some("gap"))
+        );
         assert!(!data.contains("chart:") && !data.contains("formula"));
         Ok(())
     }

@@ -1298,7 +1298,7 @@ struct ActiveTaskEntry {
     join_handle: Option<JoinHandle<()>>,
     persisted_audit_count: usize,
     claimed_approval: Option<String>,
-    pending_approval_screenshot: Option<(PlanStepId, ImageInput)>,
+    pending_approval_screenshot: Option<(PlanStepId, ImageInput, Option<ArtifactId>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3169,12 +3169,9 @@ impl ControlRoomService for ComposedTaskService {
                 });
             }
 
-            let approval_screenshot_for_loop = captured_shot
-                .as_ref()
-                .map(|img| (req.step_id.clone(), img.clone()));
-            if let Some(img) = captured_shot {
+            let approval_screenshot_for_loop = if let Some(img) = captured_shot {
                 let art_seq = self.artifact_seq.fetch_add(1, Ordering::Relaxed);
-                let _ = persist_screenshot_artifact(
+                let saved = persist_screenshot_artifact(
                     &self.config.storage.artifact_dir,
                     &self.storage,
                     &self.events_tx,
@@ -3184,7 +3181,10 @@ impl ControlRoomService for ComposedTaskService {
                     art_seq,
                 )
                 .await;
-            }
+                Some((req.step_id.clone(), img, saved.ok()))
+            } else {
+                None
+            };
 
             let mut updated_record = updated_record;
             let mut all_events_len = all_events_len;
@@ -6795,9 +6795,17 @@ async fn run_task_loop_inner(
                         if rec_after.state() == TaskState::Observing {
                             if let Ok(mut guard) = ctx.active_tasks.lock()
                                 && let Some(entry) = guard.get_mut(task_id.as_str())
-                                && let Some(obs_shot) = entry.pending_approval_screenshot.take()
+                                && let Some((observed_step, img, saved)) =
+                                    entry.pending_approval_screenshot.take()
                             {
-                                screenshot_observations.push(obs_shot);
+                                // An approved input has its own post-action frame.
+                                // Never attribute it to an earlier screenshot if
+                                // persistence of the current frame failed.
+                                latest_screenshot_id = saved.map(|id| id.as_str().to_owned());
+                                if let Some(dims) = png_dimensions(&img.bytes) {
+                                    latest_display_dims = dims;
+                                }
+                                screenshot_observations.push((observed_step, img));
                             }
                             let recorded_inv = ctx
                                 .storage
