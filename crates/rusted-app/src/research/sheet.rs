@@ -143,6 +143,7 @@ enum Phase {
     Choose,
     Await,
     Work,
+    Inspect,
     Verify,
     Visual,
 }
@@ -157,6 +158,7 @@ pub(super) struct Sheet {
     context: String,
     used: Vec<(String, String)>,
     receipt: String,
+    visible: bool,
 }
 
 impl Sheet {
@@ -246,7 +248,15 @@ impl Sheet {
                 let Some(panel) = &self.panel else {
                     return;
                 };
-                prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose the next control for completing and saving the chart. Dismiss unrelated information dialogs. For a relevant dialog, accept suitable defaults without exploring other options. Avoid unrelated changes.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                if self.visible {
+                    prompt = format!(
+                        "The requested graph and data are now visible in {}. The file on disk is unchanged. The only remaining objective is to save the current document in place without further edits. {}",
+                        r.path,
+                        panel.context()
+                    );
+                } else {
+                    prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose the next control for completing and saving the chart. Dismiss unrelated information dialogs. For a relevant dialog, accept suitable defaults without exploring other options. Avoid unrelated changes.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                }
                 if r.attempts > 0 {
                     prompt.push_str(" The last proposal was unavailable. Choose only from the exact available labels.");
                 }
@@ -264,13 +274,13 @@ impl Sheet {
                     json!({"type":"object","properties":{"path":{"type":"string","enum":[r.path]}},"required":["path"]}),
                 ))
             }
-            Phase::Visual => {
+            Phase::Inspect | Phase::Visual => {
                 prompt="Inspect this application screenshot. Identify the visible graph type and read several category names from the image. If no graph is visible, answer NONE.".into();
                 None
             }
         };
         let mut user = InferenceMessage::text(InferenceRole::User, prompt);
-        if self.phase == Phase::Visual
+        if matches!(self.phase, Phase::Inspect | Phase::Visual)
             && let Some(shot) = &r.shot
         {
             user.images.push(shot.clone());
@@ -300,6 +310,40 @@ impl Sheet {
     }
 }
 
+fn visual_match(answer: &str, selected: &Series) -> Option<usize> {
+    let visible = words(answer);
+    let graph = visible.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "bar"
+                | "bars"
+                | "column"
+                | "columns"
+                | "line"
+                | "pie"
+                | "scatter"
+                | "area"
+                | "histogram"
+        )
+    });
+    if !graph
+        || visible
+            .iter()
+            .any(|s| matches!(s.as_str(), "none" | "no" | "without" | "not"))
+    {
+        return None;
+    }
+    let labels = selected
+        .rows
+        .iter()
+        .filter(|(name, _)| {
+            let key = words(name);
+            !key.is_empty() && visible.windows(key.len()).any(|w| w == key)
+        })
+        .count();
+    (labels >= 2).then_some(labels)
+}
+
 impl Research {
     pub(super) async fn assess_sheet(
         &mut self,
@@ -313,28 +357,32 @@ impl Research {
             .map(str::to_owned);
         let name = self.identity().0.to_owned();
         let sheet = self.sheet.as_mut().ok_or("Missing workbook session")?;
-        if sheet.phase == Phase::Visual {
-            let selected = sheet.selected.as_ref().ok_or("Missing series")?;
-            let visible = words(&r.content);
-            let labels = selected
-                .rows
-                .iter()
-                .filter(|(name, _)| {
-                    let key = words(name);
-                    !key.is_empty() && visible.windows(key.len()).any(|w| w == key)
-                })
-                .count();
-            if !r.tool_proposals.is_empty()
-                || labels < 2
-                || !visible.iter().any(|s| {
-                    matches!(
-                        s.as_str(),
-                        "bar" | "bars" | "column" | "columns" | "line" | "pie" | "scatter" | "area"
-                    )
-                })
-            {
-                return Err("Visible chart and categories not independently confirmed".into());
+        if matches!(sheet.phase, Phase::Inspect | Phase::Visual) {
+            if !r.tool_proposals.is_empty() {
+                return Err("Unexpected action during visual inspection".into());
             }
+            let selected = sheet.selected.as_ref().ok_or("Missing series")?;
+            let labels = visual_match(&r.content, selected);
+            if sheet.phase == Phase::Inspect {
+                sheet.visible = labels.is_some();
+                if sheet.visible
+                    && let Some(panel) = &mut sheet.panel
+                {
+                    panel.prefer_explicit(&self.goal);
+                }
+                sheet.phase = Phase::Work;
+                return Ok(Decision::Inspect(
+                    if sheet.visible {
+                        "Chart visible in the application. Disk contents still unchanged."
+                    } else {
+                        "The document has no visually confirmed chart yet."
+                    }
+                    .into(),
+                ));
+            }
+            let Some(labels) = labels else {
+                return Err("Visible chart and categories not independently confirmed".into());
+            };
             let report = format!(
                 "{} in {}. {} by {} from {}. Independently recognized {labels} categories on screen.",
                 sheet.receipt, name, selected.measure, selected.category, selected.source
@@ -490,7 +538,14 @@ impl Research {
                             .and_then(|panel| panel.remaining(&sheet.used, &self.goal, modal))
                             .ok_or("No unused, unambiguous controls found in document")?,
                     );
-                    sheet.phase = Phase::Work;
+                    // After returning to the document, inspect the live image
+                    // independently of the bytes on disk. A visible unsaved
+                    // change must not be mistaken for a missing operation.
+                    sheet.phase = if !modal && result.tool_name == ACTIVATE {
+                        Phase::Inspect
+                    } else {
+                        Phase::Work
+                    };
                 } else if modal || result.tool_name == SHOT {
                     return Err("Document unexpectedly modified".into());
                 } else {
@@ -515,6 +570,15 @@ mod tests {
         let text = "A table\nRank\tRegion\tVolume (L)\tDepth (m)\n1\tEast\t4,000\t2.4\n2\tSouth\t3,400\t3\n3\tNorth\t2,001\t1\nFootnote";
         let series = tables(text, "https://example.org/report");
         assert_eq!(series.len(), 2);
+        assert_eq!(
+            visual_match("No bar chart. East, South, North", &series[0]),
+            None
+        );
+        assert_eq!(
+            visual_match("Column chart of East and South", &series[0]),
+            Some(2)
+        );
+        assert_eq!(visual_match("Bar chart of East and West", &series[0]), None);
         assert_eq!(
             tables(
                 &text.replace("Volume (L)", "Volume\n(L)"),

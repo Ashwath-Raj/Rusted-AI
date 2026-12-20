@@ -122,6 +122,20 @@ impl Panel {
         (!self.controls.is_empty()).then_some(self)
     }
 
+    /// After visual progress, prefer actions named in the original objective
+    /// over controls for exploring or formatting the new content. If the app
+    /// uses different vocabulary, keep the full eligible catalog.
+    pub(crate) fn prefer_explicit(&mut self, goal: &str) {
+        let sentence = format!(" {} ", super::words(goal));
+        let explicit = |item: &Control| {
+            let text = super::words(&item.label);
+            text.len() >= 3 && sentence.contains(&format!(" {text} "))
+        };
+        if self.controls.iter().any(explicit) {
+            self.controls.retain(explicit);
+        }
+    }
+
     pub(crate) fn definition(&self) -> ToolDefinition {
         let labels: Vec<_> = self.controls.iter().map(|c| &c.label).collect();
         ToolDefinition::new(
@@ -210,7 +224,12 @@ mod tests {
                 .and_then(|p| p.remaining(&[], "Create a table", modal))
                 .ok_or("missing controls")
         };
-        assert_eq!(panel(false)?.controls.len(), 2);
+        let mut full = panel(false)?;
+        full.prefer_explicit("A different language");
+        assert_eq!(full.controls.len(), 2);
+        full.prefer_explicit("Show the results and continue");
+        assert_eq!(full.controls.len(), 1);
+        assert_eq!(full.controls[0].label, "Continue");
         assert_eq!(
             panel(true)?.definition().parameters_schema["properties"]["label"]["enum"],
             json!(["Continue"])
