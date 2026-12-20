@@ -293,6 +293,21 @@ pub struct AppStep {
     pub tool: String,
     /// Only a validated keyboard shortcut can be retained as an argument.
     pub shortcut: Vec<String>,
+    /// Checked ordinal and label digest for a visually identified menu.
+    #[serde(default)]
+    pub menu: Option<MenuItem>,
+}
+
+/// A menu landmark. The original label and click coordinates are never persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    /// Zero-based position in the visible menu row.
+    pub index: usize,
+    /// Number of items when observed.
+    pub count: usize,
+    /// Digest of the confirmed menu label.
+    pub digest: String,
 }
 
 /// Verified guest application workflow derived from successful task evidence.

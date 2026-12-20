@@ -49,7 +49,7 @@ pub(crate) fn decode(shot: &ImageInput) -> Result<RgbImage, String> {
         .map_err(|e| e.to_string())
 }
 
-fn encode(photo: RgbImage) -> Result<ImageInput, String> {
+pub(crate) fn encode(photo: RgbImage) -> Result<ImageInput, String> {
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(photo)
         .write_to(&mut png, image::ImageFormat::Png)

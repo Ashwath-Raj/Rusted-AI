@@ -553,6 +553,31 @@ fn map_mouse_button(button: ToolsMouseButton) -> VmMouseButton {
     }
 }
 
+// The guest allowlist accepts case variants, but X11 looks up case-sensitive
+// keysyms. Keep printable keys unchanged and normalize only known special keys.
+fn x11_key(key: &str) -> String {
+    let lower = key.to_ascii_lowercase();
+    if lower
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n))
+    {
+        return lower.to_ascii_uppercase();
+    }
+    match lower.as_str() {
+        "enter" | "return" => "Return".into(),
+        "esc" | "escape" => "Escape".into(),
+        "backspace" => "BackSpace".into(),
+        "page_up" => "Page_Up".into(),
+        "page_down" => "Page_Down".into(),
+        "left" | "right" | "up" | "down" | "tab" | "home" | "end" | "delete" => {
+            format!("{}{}", lower[..1].to_ascii_uppercase(), &lower[1..])
+        }
+        "alt" | "ctrl" | "shift" | "super" => lower,
+        _ => key.to_owned(),
+    }
+}
+
 fn map_gui_action(action: &ToolsGuiAction) -> VmGuiAction {
     match action {
         ToolsGuiAction::Move { x, y } => VmGuiAction::Move { x: *x, y: *y },
@@ -583,10 +608,15 @@ fn map_gui_action(action: &ToolsGuiAction) -> VmGuiAction {
             text: text.as_str().to_string(),
         },
         ToolsGuiAction::KeyPress { key } => VmGuiAction::KeyPress {
-            key: key.as_str().to_string(),
+            key: key
+                .as_str()
+                .split('+')
+                .map(x11_key)
+                .collect::<Vec<_>>()
+                .join("+"),
         },
         ToolsGuiAction::Hotkey { keys } => VmGuiAction::Hotkey {
-            keys: keys.iter().map(|k| k.as_str().to_string()).collect(),
+            keys: keys.iter().map(|k| x11_key(k.as_str())).collect(),
         },
         ToolsGuiAction::Scroll { dx, dy } => VmGuiAction::Scroll { dx: *dx, dy: *dy },
     }
@@ -5840,9 +5870,14 @@ async fn run_task_loop_inner(
             }
 
             let summary = redact_secrets(
-                discovery
+                desktop
                     .as_ref()
-                    .map_or(inf_resp.content.as_str(), Discovery::summary),
+                    .and_then(|s| s.summary.as_deref())
+                    .unwrap_or_else(|| {
+                        discovery
+                            .as_ref()
+                            .map_or(inf_resp.content.as_str(), Discovery::summary)
+                    }),
             );
             if let Some(session) = &desktop {
                 let Some(json) = latest_screenshot_id
@@ -7598,6 +7633,21 @@ fn epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canonical_x11_keys_preserve_printable_text() {
+        for (input, expected) in [
+            ("f2", "F2"),
+            ("F12", "F12"),
+            ("alt", "alt"),
+            ("backspace", "BackSpace"),
+            ("enter", "Return"),
+            ("a", "a"),
+            ("B", "B"),
+            ("tab", "Tab"),
+        ] {
+            assert_eq!(super::x11_key(input), expected);
+        }
+    }
     use super::*;
     use crate::ApplicationRuntime;
     use rusted_inference::{

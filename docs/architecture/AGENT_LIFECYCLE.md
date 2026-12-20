@@ -178,6 +178,10 @@ On a successful observation, Rust checks the active X11 window class against the
 
 The model receives at most one checked hint for the current step. It must independently propose one typed input through the existing policy and verification path. Verification uses a fresh screenshot, an observed change after input, and a separate visual judgment. An unexpected application switch or failed observation stops the flow. A failed or interrupted task cannot supply a helper.
 
+For a window-only request, Gemma describes the screen while Rust verifies the requested flags and client dimensions against the display. The controller rechecks the active window after inference. Geometry alone cannot certify a task that also requires work within an application. Input translation preserves printable text and canonicalizes special X11 key names.
+
+For a request ending in a named menu, the controller looks for a row of text groups at the top of the current client. Gemma transcribes the strip without being shown the desired label. The number of labels must agree with the measured regions, and the requested label must be unambiguous. On a later run the stored ordinal narrows transcription to one current label. A changed count or label digest causes a new full-row read. Rust validates the model's proposed click against the newly measured label, checks for changed pixels at the heading and below it, and gives Gemma a crop of the result for visual confirmation. A stored menu reference contains only an ordinal, count and label digest.
+
 A completed task can contribute a versioned `app-v1` observation to the same SQLite audit projection used for photo layouts. Lookup is scoped to the actual application class and a digest of the whitespace-normalized objective. The record includes the ordered input types, validated shortcut tokens, per-step preconditions, comparison outcome, source task and final artifact ID. It excludes raw prompts, titles, typed text, paths and click coordinates. The ordinary task audit remains separate. No helper carries permissions or executes on its own.
 
 ## Guest file evidence

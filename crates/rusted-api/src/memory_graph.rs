@@ -121,6 +121,13 @@ impl Graph {
                     .filter(|a| !a.shortcut.is_empty())
                     .map(|a| a.shortcut.join("+"))
                     .collect::<Vec<_>>();
+                for menu in d.actions.iter().filter_map(|a| a.menu.as_ref()) {
+                    description.push_str(&format!(
+                        " · menu {} of {}",
+                        menu.index.saturating_add(1),
+                        menu.count
+                    ));
+                }
                 if !keys.is_empty() {
                     description.push_str(&format!(" · {}", keys.join(" → ")));
                 }
