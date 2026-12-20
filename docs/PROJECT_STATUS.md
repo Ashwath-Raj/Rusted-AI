@@ -5,6 +5,8 @@
 
 ## Current evidence · 2026-12-20
 
+- **Rebuilt CUDA cold start passed** on Ubuntu 26.04.1 and the RTX 3050 Laptop GPU. Application commit `50241f4` cleaned up a real private-TAP launch interrupted before SSH, then booted on the same paths. [Cold-start acceptance](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#rebuilt-cuda-cold-start) records the commands, approval, GPU measurements and independent guest verification. Task `task-1797760252-1` completed with 34 matching bytes and 29 matching live and persisted audit events. Standalone read `task-1797760401-2` also returned the exact contents.
+
 - **M3 startup cleanup and M2 file read**. [Interrupted boot and read-only regression](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#interrupted-boot-and-read-only-regression) passed 15 pre-authentication KVM interruptions across SIGINT, SIGTERM and SIGHUP. The rebuilt CPU runtime read the original proof through the live guest agent and returned its exact text. The CUDA release passed headless and desktop smoke checks with a VM-offline profile. The original CUDA guest stayed live throughout. The default workspace suite passed 209 tests with 13 ignored. The opt-in interruption test ran separately.
 
 - **Control Room and CUDA** through `ed78677`. [Browser and GPU evidence](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md) covers the responsive panels, session recovery, persisted task history, native CUDA proposals, operator review and rejection. The workspace suite passed 207 tests with 12 ignored. The [combined CUDA and guest test](CONTROL_ROOM_ACCEPTANCE_2026-12-20.md#combined-cuda-and-qemu-acceptance--passed) passed for task `task-1797757243-1`. The browser, SQLite and SSE agreed on completion after 34 matching bytes and one explicitly approved write.
