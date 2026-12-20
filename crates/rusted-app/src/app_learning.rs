@@ -1,5 +1,6 @@
 //! Learn a checked path through a foreground X11 application. Only the inference
 //! engine proposes inputs. Stored actions are never converted into tool calls.
+pub(crate) mod controls;
 pub(crate) mod menu;
 use crate::discovery::{Decision, decode};
 use rusted_types::{
@@ -15,6 +16,7 @@ const SHOT: &str = "guest_screenshot";
 const HOTKEY: &str = "guest_gui_hotkey";
 const INPUTS: &[&str] = &[
     HOTKEY,
+    controls::ACTIVATE,
     "guest_gui_press_key",
     "guest_gui_click",
     "guest_gui_double_click",
@@ -22,7 +24,7 @@ const INPUTS: &[&str] = &[
     "guest_gui_type",
     "guest_gui_drag",
 ];
-const DIR: &str = "/usr/share/applications";
+use rusted_tools::schema::{DESKTOP_ROOTS, launcher_path, valid_desktop_id};
 const MAX_ACTIONS: usize = 10;
 
 pub(crate) async fn query(
@@ -37,7 +39,10 @@ pub(crate) async fn query(
         max_output_bytes: 32_768,
     };
     let result = vm
-        .exec_guest_command(&req, Duration::from_secs(4))
+        .exec_guest_command(
+            &req,
+            Duration::from_secs(if program == "rusted-controls" { 18 } else { 4 }),
+        )
         .await
         .ok()?;
     (result.exit_code == 0 && !result.truncated).then_some(result.stdout)
@@ -65,6 +70,7 @@ fn intent(goal: &str) -> String {
 struct Target {
     id: String,
     aliases: Vec<String>,
+    roles: Vec<String>,
 }
 
 impl Target {
@@ -82,15 +88,36 @@ fn select(goal: &str, entries: &str) -> Option<Target> {
     let mut targets = std::collections::BTreeMap::new();
     for line in entries.lines() {
         let (path, field) = line.split_once(".desktop:")?;
-        let id = path.strip_prefix(DIR)?.strip_prefix('/')?;
-        if !rusted_tools::schema::valid_desktop_id(id) {
+        let Some((scope, stem)) = DESKTOP_ROOTS
+            .iter()
+            .find_map(|(scope, dir)| Some((*scope, path.strip_prefix(dir)?.strip_prefix('/')?)))
+        else {
+            continue;
+        };
+        if !valid_desktop_id(stem) {
             continue;
         }
-        let target = targets.entry(id).or_insert_with(|| Target {
-            id: id.into(),
-            aliases: vec![id.into()],
+        let id = if scope == "system" {
+            stem.to_owned()
+        } else {
+            format!("{scope}:{stem}")
+        };
+        let target = targets.entry(id.clone()).or_insert_with(|| Target {
+            id,
+            aliases: vec![stem.to_owned()],
+            roles: vec![],
         });
-        if let Some(name) = field
+        if let Some(names) = field
+            .strip_prefix("GenericName=")
+            .or_else(|| field.strip_prefix("Categories="))
+        {
+            target.roles.extend(
+                names
+                    .split(';')
+                    .filter(|s| s.len() >= 4 && s.len() <= 64)
+                    .map(str::to_owned),
+            );
+        } else if let Some(name) = field
             .strip_prefix("Name=")
             .or_else(|| field.strip_prefix("StartupWMClass="))
         {
@@ -114,7 +141,14 @@ fn select(goal: &str, entries: &str) -> Option<Target> {
                 .take(2)
                 .map(|s| words(s))
                 .filter(|s| s.len() >= 3 && sentence.contains(&format!(" {s} ")))
-                .map(|s| s.len())
+                .map(|s| (true, s.len()))
+                .chain(
+                    app.roles
+                        .iter()
+                        .map(|s| words(s))
+                        .filter(|s| s.len() >= 4 && sentence.contains(&format!(" {s} ")))
+                        .map(|s| (false, s.len())),
+                )
                 .max()?;
             Some((score, app))
         })
@@ -127,21 +161,36 @@ fn select(goal: &str, entries: &str) -> Option<Target> {
 }
 
 async fn installed(vm: &dyn GuestRuntimeClient, goal: &str) -> Option<Target> {
-    let list = query(vm, "ls", &["-1", DIR]).await?;
-    let files = list
-        .lines()
-        .filter_map(|f| f.strip_suffix(".desktop"))
-        .filter(|id| rusted_tools::schema::valid_desktop_id(id))
-        .take(256)
-        .map(|id| format!("{DIR}/{id}.desktop"))
-        .collect::<Vec<_>>();
     let mut entries = String::new();
-    for chunk in files.chunks(48) {
-        let mut args = vec!["-H", "-E", "^(Name|StartupWMClass|Exec)="];
-        args.extend(chunk.iter().map(String::as_str));
-        entries.push_str(&query(vm, "grep", &args).await?);
+    for (_, dir) in DESKTOP_ROOTS {
+        let Some(list) = query(vm, "ls", &["-1", dir]).await else {
+            continue;
+        };
+        let files = list
+            .lines()
+            .filter_map(|f| f.strip_suffix(".desktop"))
+            .filter(|id| valid_desktop_id(id))
+            .take(256)
+            .map(|id| format!("{dir}/{id}.desktop"))
+            .collect::<Vec<_>>();
+        for chunk in files.chunks(32) {
+            let mut args = vec![
+                "-H",
+                "-E",
+                "^(Name|GenericName|Categories|StartupWMClass|Exec)=",
+            ];
+            args.extend(chunk.iter().map(String::as_str));
+            entries.push_str(&query(vm, "grep", &args).await?);
+        }
     }
-    select(goal, &entries)
+    let app = select(goal, &entries)?;
+    let path = launcher_path(&app.id).or_else(|| launcher_path(&format!("system:{}", app.id)))?;
+    let mode = query(vm, "stat", &["-c", "%u:%a:%F", &path]).await?;
+    matches!(
+        mode.trim(),
+        "0:644:regular file" | "0:755:regular file" | "0:444:regular file"
+    )
+    .then_some(app)
 }
 
 pub(crate) async fn active(vm: &dyn GuestRuntimeClient) -> Option<String> {
@@ -384,6 +433,7 @@ pub(crate) struct Desktop {
     phase: Phase,
     current: Option<Window>,
     menu: Option<menu::Row>,
+    panel: Option<controls::Panel>,
     shot: Option<ImageInput>,
     prior: Option<(TaskId, AppWorkflow)>,
     actions: Vec<AppStep>,
@@ -454,6 +504,7 @@ pub(crate) fn action_for(call: &ToolProposal, before: WindowStamp) -> AppStep {
     AppStep {
         before,
         menu: None,
+        control_digest: None,
         tool: call.tool_name.clone(),
         shortcut,
     }
@@ -555,6 +606,7 @@ impl Desktop {
             phase: Phase::Start,
             current: None,
             menu: None,
+            panel: None,
             shot: None,
             prior: None,
             actions: Vec::new(),
@@ -575,6 +627,11 @@ impl Desktop {
             || (!step.shortcut.is_empty() && (step.tool != HOTKEY || !retainable(&step.shortcut)))
         {
             return None;
+        }
+        if step.tool == controls::ACTIVATE {
+            self.panel
+                .as_ref()?
+                .lookup(step.control_digest.as_deref()?)?;
         }
         let stamp = &self.current.as_ref()?.stamp;
         if !agrees(&step.before, stamp)
@@ -655,11 +712,22 @@ impl Desktop {
                 question.push_str("\nChoose one input to make progress on the current screen. The app is already open. Use lowercase key names. Never repeat an action that has already run.");
                 if let Some(step) = self.hint() {
                     question.push_str(&format!("\nChecked workflow hint from a verified run: {} {:?}. Decide if appropriate now.",step.tool,step.shortcut));
+                    if let Some(label) = self
+                        .panel
+                        .as_ref()
+                        .and_then(|p| p.lookup(step.control_digest.as_deref()?))
+                    {
+                        question.push_str(&format!(" Matching control {label:?}."));
+                    }
                 } else if wm {
                     question.push_str(&format!(
                         "\nGuest window manager key bindings: {:?}",
                         self.bindings
                     ));
+                }
+                if !wm && let Some(panel) = &self.panel {
+                    question.push_str(&panel.context());
+                    defs.push(panel.definition());
                 }
                 defs.extend(
                     tools
@@ -668,7 +736,7 @@ impl Desktop {
                             if wm {
                                 t.name == HOTKEY
                             } else {
-                                INPUTS.contains(&t.name.as_str())
+                                t.name != controls::ACTIVATE && INPUTS.contains(&t.name.as_str())
                             }
                         })
                         .cloned(),
@@ -729,7 +797,7 @@ impl Desktop {
     pub(crate) async fn assess(
         &mut self,
         vm: &dyn GuestRuntimeClient,
-        r: &InferenceResponse,
+        r: &mut InferenceResponse,
     ) -> Result<Decision, String> {
         if let Some(w) = &self.current
             && active(vm).await.as_ref() != Some(&w.id)
@@ -835,7 +903,7 @@ impl Desktop {
                 "Goal still incomplete on the new screen".into(),
             ));
         }
-        let [call] = r.tool_proposals.as_slice() else {
+        let [call] = r.tool_proposals.as_mut_slice() else {
             return Err("A single guest action is required".into());
         };
         if self.phase == Phase::Start {
@@ -856,6 +924,17 @@ impl Desktop {
                 return Err("Unexpected or excessive application input".into());
             }
             let mut action = action_for(call, window.stamp.clone());
+            if call.tool_name == controls::ACTIVATE {
+                if self.phase != Phase::Act {
+                    return Err("Unexpected control".into());
+                }
+                action.control_digest = Some(
+                    self.panel
+                        .as_ref()
+                        .and_then(|p| p.bind(call))
+                        .ok_or("Missing or stale control")?,
+                );
+            }
             if self.phase == Phase::SelectMenu {
                 let row = self.menu.as_ref().ok_or("Missing visual menu target")?;
                 let (x, y) = row.point().ok_or("No current menu target")?;
@@ -937,6 +1016,11 @@ impl Desktop {
         {
             return Err("Menu did not expand at the identified label".into());
         }
+        self.panel = if state.is_none() && self.menu.is_none() {
+            controls::Panel::scan(vm, &window).await
+        } else {
+            None
+        };
         self.current = Some(window);
         self.shot = Some(shot.clone());
         self.compare(recent);
@@ -981,6 +1065,17 @@ mod tests {
     #[test]
     fn resolves_actual_entries_and_rejects_ambiguous_or_unbounded_ids() {
         let entries = "/usr/share/applications/org.sample.One.desktop:Name=Puzzle Desk\n/usr/share/applications/org.sample.One.desktop:Exec=/usr/bin/puzzledesk %U\n";
+        let snap = "/var/lib/snapd/desktop/applications/vault_viewer.desktop:Name=Viewer\n/var/lib/snapd/desktop/applications/vault_viewer.desktop:GenericName=Drawing Application\n/var/lib/snapd/desktop/applications/vault_viewer.desktop:Categories=Graphics;Illustration;\n";
+        for g in [
+            "Open a drawing application",
+            "Use an illustration tool",
+            "Open Viewer",
+        ] {
+            assert!(
+                select(g, snap)
+                    .is_some_and(|t| t.id == "snap:vault_viewer" && !t.matches("Illustration"))
+            );
+        }
         let found = select("Open Puzzle Desk", entries);
         assert!(found.is_some_and(|t| t.id == "org.sample.One"
             && t.matches("PuzzleDesk")
@@ -1108,6 +1203,7 @@ mod tests {
         let step = AppStep {
             before: sample(),
             menu: None,
+            control_digest: None,
             tool: HOTKEY.into(),
             shortcut: vec!["ctrl".into(), "b".into()],
         };
@@ -1116,6 +1212,7 @@ mod tests {
             target: None,
             phase: Phase::Act,
             menu: None,
+            panel: None,
             current: Some(Window {
                 pid: 1,
                 origin: (0, 0),

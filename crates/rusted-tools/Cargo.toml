@@ -11,6 +11,8 @@ description = "Typed guest tool registry and policy-gated adapters for RUSTED AI
 workspace = true
 
 [dependencies]
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = "=0.21.3"
 rusted-policy = { workspace = true }
 rusted-types = { workspace = true }
 rusted-vm = { workspace = true }

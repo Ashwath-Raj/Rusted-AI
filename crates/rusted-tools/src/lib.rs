@@ -11,6 +11,7 @@ pub mod error;
 pub mod executor;
 pub mod schema;
 pub mod vm_backend;
+pub mod workbook;
 
 pub use backend::{
     BoxFuture, GuestExecRequest, GuestExecResponse, GuestNetworkExecRequest, GuestNetworkResponse,
@@ -370,6 +371,45 @@ mod tests {
         assert!(
             matches!(GuestToolRequest::from_authorized_call(&approved)?,GuestToolRequest::GuestDocumentOpen{launcher,..} if launcher=="/usr/share/applications/folio.desktop")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn checked_series_and_controls_require_explicit_review()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+        let task = TaskId::new("chart")?;
+        let step = PlanStepId::new("create")?;
+        let data = json!({"category":"Place","measure":"Volume","source":"https://example.org/data","rows":[["One","10"],["Two","8"],["Three","3"]]});
+        let book = |path: &str| {
+            make_proposal(
+                "guest_sheet_create",
+                vec![
+                    ("path", json!(path)),
+                    ("desktop_id", json!("system:book")),
+                    ("series", data.clone()),
+                ],
+            )
+        };
+        let input = |handle: &str| {
+            make_proposal(
+                "guest_control_activate",
+                vec![("label", json!("Show graph")), ("handle", json!(handle))],
+            )
+        };
+        for p in [book("fresh.ods"), input(&"c".repeat(64))] {
+            assert!(matches!(
+                PolicyEngine::evaluate(&ctx, &task, &step, &p),
+                PolicyDecision::RequiresApproval { .. }
+            ));
+            assert_eq!(
+                GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &p)?)?.tool_name(),
+                p.tool_name
+            );
+        }
+        for p in [book("../escape.ods"), book("foo.xlsm"), input("bad")] {
+            assert!(GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &p)?).is_err());
+        }
         Ok(())
     }
 

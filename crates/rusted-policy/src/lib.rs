@@ -296,6 +296,38 @@ impl PolicyEngine {
                     requires_approval: false,
                 })
             }
+            "guest_sheet_verify" | "guest_sheet_create" | "guest_control_activate" => {
+                let read = proposal.tool_name == "guest_sheet_verify";
+                let control = proposal.tool_name == "guest_control_activate";
+                if control {
+                    require_non_empty_string(proposal, "label")?;
+                    require_non_empty_string(proposal, "handle")?;
+                } else {
+                    require_non_empty_string(proposal, "path")?;
+                    if !read {
+                        require_non_empty_string(proposal, "desktop_id")?;
+                    }
+                }
+                capabilities.insert(Capability::GuestRead);
+                capabilities.insert(Capability::GuestGuiObserve);
+                if !read {
+                    capabilities.insert(Capability::GuestGuiInput);
+                    capabilities.insert(Capability::GuestFilesystemWrite);
+                }
+                Ok(ClassifiedAction {
+                    tool_name: proposal.tool_name.clone(),
+                    capabilities,
+                    risk_tier: if read {
+                        RiskTier::Low
+                    } else if control {
+                        RiskTier::High
+                    } else {
+                        RiskTier::Medium
+                    },
+                    idempotent: read,
+                    requires_approval: !read,
+                })
+            }
             "guest_editor_open"
             | "guest_editor_type"
             | "guest_xedit_open"

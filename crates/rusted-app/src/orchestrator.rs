@@ -1231,6 +1231,7 @@ impl ToolDispatcher for ComposedToolDispatcher {
 
         let name = call.proposal().tool_name.as_str();
         if (name.starts_with("guest_document_")
+            || name == "guest_sheet_create"
             || matches!(name, "guest_browser_search_in" | "guest_browser_open_in"))
             && !self.rt.block_on(crate::research::dispatch_ready(
                 self.backend.guest_client.as_ref(),
@@ -5211,6 +5212,7 @@ fn is_gui_or_browser_tool(tool_name: &str) -> bool {
         || tool_name.starts_with("guest_editor_")
         || tool_name.starts_with("guest_xedit_")
         || tool_name.starts_with("guest_document_")
+        || matches!(tool_name, "guest_sheet_create" | "guest_control_activate")
         || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
@@ -5771,6 +5773,18 @@ async fn run_task_loop_inner(
             return;
         }
 
+        // Compare the native call to the model's actual selection. Only then
+        // can a bound, current observation enter schema validation and policy.
+        let selection = match inf_resp.tool_proposals.as_slice() {
+            [p] if matches!(
+                p.tool_name.as_str(),
+                "guest_control_activate" | "guest_sheet_create" | "guest_sheet_verify"
+            ) =>
+            {
+                Some(p.clone())
+            }
+            _ => None,
+        };
         let decision = if let Some(session) = &mut research {
             Some(
                 session
@@ -5778,7 +5792,11 @@ async fn run_task_loop_inner(
                     .await,
             )
         } else if let Some(session) = &mut desktop {
-            Some(session.assess(ctx.guest_client.as_ref(), &inf_resp).await)
+            Some(
+                session
+                    .assess(ctx.guest_client.as_ref(), &mut inf_resp)
+                    .await,
+            )
         } else {
             discovery.as_mut().map(|search| search.assess(&inf_resp))
         };
@@ -6122,7 +6140,10 @@ async fn run_task_loop_inner(
             return;
         }
         let raw_tool_calls = if inf_resp.raw_tool_calls.is_empty() {
-            proposals
+            selection
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&proposals)
                 .iter()
                 .enumerate()
                 .map(|(index, proposal)| rusted_types::RawToolCallProposal {
@@ -6156,7 +6177,7 @@ async fn run_task_loop_inner(
                     || !seen_ids.insert(call.id.clone())
                     || call.name != prop.tool_name
                     || serde_json::from_str(&call.arguments_json).ok().as_ref()
-                        != Some(&prop.arguments)
+                        != Some(&selection.as_ref().unwrap_or(prop).arguments)
             })
         {
             let _ = transition_and_persist(
@@ -6225,7 +6246,11 @@ async fn run_task_loop_inner(
                     || (write && (verified_write || contents != Some(expected)))
             });
             if (proposal.tool_name == "guest_app_open" && desktop.is_none())
+                || (proposal.tool_name == "guest_control_activate"
+                    && desktop.is_none()
+                    && research.is_none())
                 || ((proposal.tool_name.starts_with("guest_editor_")
+                    || proposal.tool_name.starts_with("guest_sheet_")
                     || proposal.tool_name.starts_with("guest_xedit_")
                     || proposal.tool_name.starts_with("guest_document_")
                     || matches!(

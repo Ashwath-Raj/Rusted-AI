@@ -16,6 +16,7 @@ pub struct Entry {
     executable: String,
     class: String,
     browser: bool,
+    spreadsheet: bool,
 }
 impl Entry {
     fn parse(id: &str, text: &str) -> Option<Self> {
@@ -38,8 +39,13 @@ impl Entry {
         let browser =
             has("Categories=", "WebBrowser") && has("MimeType=", "x-scheme-handler/https");
         let editor = has("Categories=", "TextEditor") && has("MimeType=", "text/plain");
+        let spreadsheet = has("Categories=", "Spreadsheet")
+            && has(
+                "MimeType=",
+                "application/vnd.oasis.opendocument.spreadsheet",
+            );
         let terminal = get("Terminal=") == Some("true");
-        if browser == editor || terminal {
+        if browser == (editor || spreadsheet) || terminal {
             return None;
         }
         let name = get("Name=")?;
@@ -54,8 +60,9 @@ impl Entry {
         let mut cmd = get("Exec=")?.split_whitespace();
         let executable = cmd.next()?.rsplit('/').next()?;
         if !valid_desktop_id(executable)
-            || !cmd
-                .any(|flag| matches!(flag, "%u" | "%U") || (editor && matches!(flag, "%f" | "%F")))
+            || !cmd.any(|flag| {
+                matches!(flag, "%u" | "%U") || (!browser && matches!(flag, "%f" | "%F"))
+            })
         {
             return None;
         }
@@ -68,6 +75,7 @@ impl Entry {
             executable: executable.into(),
             class: class.into(),
             browser,
+            spreadsheet,
         })
     }
 
@@ -113,12 +121,82 @@ impl Entry {
                             .is_some_and(|s| s.starts_with('-')))
             })
     }
+    /// Some applications start a different process through a launcher.
+    /// Require the registered window class and exact document title, also
+    /// binding a transient dialog to its same-process parent.
+    pub async fn sheet_focus(
+        &self,
+        vm: &dyn GuestRuntimeClient,
+        path: &str,
+    ) -> Option<(String, u32, String, bool)> {
+        if !self.spreadsheet {
+            return None;
+        }
+        let id = active(vm).await?;
+        let props = query(
+            vm,
+            "xprop",
+            &[
+                "-display",
+                ":0",
+                "-id",
+                &id,
+                "WM_CLASS",
+                "_NET_WM_PID",
+                "_NET_WM_NAME",
+                "WM_TRANSIENT_FOR",
+            ],
+        )
+        .await?;
+        let (_, pid) = properties(&props)?;
+        let parent = props
+            .lines()
+            .find(|s| s.starts_with("WM_TRANSIENT_FOR("))
+            .and_then(|s| s.split_once("0x"))
+            .and_then(|(_, h)| u32::from_str_radix(h.trim(), 16).ok())
+            .filter(|n| *n > 0);
+        let main = if let Some(n) = parent {
+            query(
+                vm,
+                "xprop",
+                &[
+                    "-display",
+                    ":0",
+                    "-id",
+                    &format!("0x{n:x}"),
+                    "WM_CLASS",
+                    "_NET_WM_PID",
+                    "_NET_WM_NAME",
+                ],
+            )
+            .await?
+        } else {
+            props.clone()
+        };
+        let (class, owner) = properties(&main)?;
+        if owner != pid
+            || !self.matches(class)
+            || !title(&main)?
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c))
+                .any(|s| s == path)
+            || active(vm).await.as_deref() != Some(&id)
+        {
+            return None;
+        }
+        Some((
+            id,
+            pid.parse().ok()?,
+            title(&props)?.chars().take(150).collect(),
+            parent.is_some(),
+        ))
+    }
+
     pub async fn document(
         &self,
         vm: &dyn GuestRuntimeClient,
         path: &str,
     ) -> Option<(String, String)> {
-        if self.browser {
+        if self.browser || self.spreadsheet {
             return None;
         }
         let id = active(vm).await?;
@@ -165,6 +243,15 @@ impl Entry {
         Some((id, pid.to_owned()))
     }
 }
+fn title(props: &str) -> Option<&str> {
+    Some(
+        props
+            .lines()
+            .find(|s| s.starts_with("_NET_WM_NAME("))?
+            .split_once(" = ")?
+            .1,
+    )
+}
 fn properties(props: &str) -> Option<(&str, &str)> {
     let class = props
         .lines()
@@ -203,7 +290,7 @@ impl Inventory {
                 .map(|s| format!("{root}/{s}.desktop"))
                 .collect::<Vec<_>>();
             for group in paths.chunks(46) {
-                let mut args = vec!["-lE", "^Categories=.*(TextEditor|WebBrowser)"];
+                let mut args = vec!["-lE", "^Categories=.*(TextEditor|WebBrowser|Spreadsheet)"];
                 args.extend(group.iter().map(String::as_str));
                 let Some(hits) = query(vm, "grep", &args).await else {
                     continue;
@@ -245,6 +332,7 @@ impl Inventory {
         });
         let (mut browsers, mut editors): (Vec<_>, Vec<_>) =
             entries.into_iter().partition(|a| a.browser);
+        editors.retain(|e| e.spreadsheet == super::sheet::wanted(goal));
         for group in [&mut browsers, &mut editors] {
             let explicit = |e: &Entry| {
                 [&e.name, &e.executable]
@@ -349,7 +437,7 @@ impl Inventory {
                 self.browser.is_some()
             }
             VISIT => self.browser.as_ref().is_some_and(|e| e.id == id),
-            OPEN => {
+            OPEN | super::sheet::CREATE => {
                 self.editor = self.editors.iter().find(|a| a.id == id).cloned();
                 self.editor.is_some()
             }
@@ -381,7 +469,8 @@ pub(crate) async fn dispatch_ready(vm: &dyn GuestRuntimeClient, call: &ToolPropo
     let path = arg("path");
     match call.tool_name.as_str() {
         SEARCH | VISIT => entry.browser,
-        OPEN => !entry.browser && super::vacant(vm, path).await,
+        OPEN => !entry.browser && !entry.spreadsheet && super::vacant(vm, path).await,
+        super::sheet::CREATE => entry.spreadsheet && super::vacant(vm, path).await,
         TYPE => entry.document(vm, path).await.is_some() && super::vacant(vm, path).await,
         _ => false,
     }
@@ -398,6 +487,25 @@ pub(super) fn matches_text(visible: &[String], draft: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handlers_must_declare_the_document_format() -> Result<(), String> {
+        let entry = EDITOR.replace("TextEditor", "Spreadsheet").replace(
+            "text/plain",
+            "application/vnd.oasis.opendocument.spreadsheet",
+        );
+        let handler = Entry::parse("system:graph", &entry).ok_or("no handler")?;
+        assert!(Entry::parse("system:graph", &entry.replace("Spreadsheet", "Viewer")).is_none());
+        let editor = Entry::parse("system:text", EDITOR).ok_or("no editor")?;
+        let roles = Inventory::select(
+            vec![editor, handler],
+            "research and save a spreadsheet with a chart",
+            "",
+        );
+        assert_eq!(roles.editors.len(), 1);
+        assert_eq!(roles.editors[0].id, "system:graph");
+        Ok(())
+    }
 
     const BROWSER: &str = "[Desktop Entry]\nType=Application\nName=Orbit\nExec=/usr/bin/orbit %u\nCategories=WebBrowser;\nMimeType=x-scheme-handler/https;\nStartupWMClass=Orbit-Win";
     const EDITOR: &str = "[Desktop Entry]\nType=Application\nName=Folio\nExec=folio %F\nCategories=Utility;TextEditor;\nMimeType=text/plain;";

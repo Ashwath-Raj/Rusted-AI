@@ -296,6 +296,9 @@ pub struct AppStep {
     /// Checked ordinal and label digest for a visually identified menu.
     #[serde(default)]
     pub menu: Option<MenuItem>,
+    /// Digest of a semantic action's role and label. Never a live handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_digest: Option<String>,
 }
 
 /// A menu landmark. The original label and click coordinates are never persisted.

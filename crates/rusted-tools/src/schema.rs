@@ -708,6 +708,20 @@ pub fn build_image_search_url(
 /// Typed, policy-validated guest tool request parsed from [`AuthorizedToolCall`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestToolRequest {
+    /// A visible, uniquely identified single-action accessibility control.
+    GuestControlActivate {
+        /// Hash of the verified foreground application, object and action label.
+        handle: String,
+    },
+    /// Create a data-only workbook and launch its chosen handler, or independently verify a saved chart.
+    GuestSheet {
+        /// Non-option ODS filename in the confined workspace.
+        path: GuestRelativePath,
+        /// Approved evidence and its provenance.
+        series: Box<crate::workbook::Series>,
+        /// Present only for creation.
+        launcher: Option<String>,
+    },
     /// Capture a guest display screenshot.
     GuestScreenshot {
         /// Maximum permitted screenshot size in bytes.
@@ -1132,6 +1146,62 @@ impl GuestToolRequest {
         }
 
         let request = match proposal_name {
+            "guest_control_activate" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Control {
+                    label: String,
+                    handle: String,
+                }
+                let Control { label, handle } = parse_args(proposal_name, call)?;
+                if label.is_empty()
+                    || label.len() > 80
+                    || label.chars().any(char::is_control)
+                    || handle.len() != 64
+                    || !handle.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(ToolError::Validation {
+                        field: "control".into(),
+                        reason: "expected an observed control and handle".into(),
+                    });
+                }
+                Self::GuestControlActivate { handle }
+            }
+            "guest_sheet_create" | "guest_sheet_verify" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Book {
+                    path: String,
+                    series: Box<crate::workbook::Series>,
+                    desktop_id: Option<String>,
+                }
+                let Book {
+                    path,
+                    series,
+                    desktop_id,
+                } = parse_args(proposal_name, call)?;
+                let valid = path.strip_suffix(".ods").is_some_and(|stem| {
+                    stem.len() <= 60
+                        && stem.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && stem
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                });
+                if !valid
+                    || !series.valid()
+                    || (proposal_name == "guest_sheet_create") != desktop_id.is_some()
+                {
+                    return Err(ToolError::Validation {
+                        field: "workbook".into(),
+                        reason: "expected a plain .ods filename and bounded literal series".into(),
+                    });
+                }
+                Self::GuestSheet {
+                    path: GuestRelativePath::new(path)?,
+                    series,
+                    launcher: desktop_id.as_deref().map(checked_launcher).transpose()?,
+                }
+            }
             "guest_screenshot" => {
                 let raw: RawGuestScreenshot = parse_args(proposal_name, call)?;
                 validate_bound("max_bytes", raw.max_bytes, 1, MAX_SCREENSHOT_BYTES)?;
@@ -1413,10 +1483,10 @@ impl GuestToolRequest {
                     desktop_id: String,
                 }
                 let Open { desktop_id } = parse_args(proposal_name, call)?;
-                if !valid_desktop_id(&desktop_id) {
+                if !valid_desktop_id(&desktop_id) && launcher_path(&desktop_id).is_none() {
                     return Err(ToolError::Validation {
                         field: "desktop_id".into(),
-                        reason: "expected a bare system desktop ID".into(),
+                        reason: "expected a system or qualified registered desktop ID".into(),
                     });
                 }
                 Self::GuestAppOpen { desktop_id }
@@ -1525,6 +1595,11 @@ impl GuestToolRequest {
     #[must_use]
     pub fn tool_name(&self) -> &str {
         match self {
+            Self::GuestControlActivate { .. } => "guest_control_activate",
+            Self::GuestSheet {
+                launcher: Some(_), ..
+            } => "guest_sheet_create",
+            Self::GuestSheet { launcher: None, .. } => "guest_sheet_verify",
             Self::GuestScreenshot { .. } => "guest_screenshot",
             Self::GuestFsRead { .. } => "guest_fs_read",
             Self::GuestFsWrite { .. } => "guest_fs_write",
@@ -1554,7 +1629,12 @@ impl GuestToolRequest {
     pub const fn requires_post_action_observation(&self) -> bool {
         matches!(
             self,
-            Self::GuestGuiAct { .. }
+            Self::GuestControlActivate { .. }
+                | Self::GuestSheet {
+                    launcher: Some(_),
+                    ..
+                }
+                | Self::GuestGuiAct { .. }
                 | Self::GuestGuiClick { .. }
                 | Self::GuestGuiWait { .. }
                 | Self::GuestXeditOpen { .. }
@@ -1576,7 +1656,9 @@ impl GuestToolRequest {
         match self {
             Self::GuestShell { timeout_secs, .. }
             | Self::GuestNetworkRequest { timeout_secs, .. } => Duration::from_secs(*timeout_secs),
-            Self::GuestScreenshot { .. }
+            Self::GuestControlActivate { .. }
+            | Self::GuestSheet { .. }
+            | Self::GuestScreenshot { .. }
             | Self::GuestFsRead { .. }
             | Self::GuestFsWrite { .. }
             | Self::GuestGuiAct { .. }

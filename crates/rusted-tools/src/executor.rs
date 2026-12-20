@@ -195,6 +195,70 @@ impl GuestToolExecutor {
         );
 
         match request {
+            GuestToolRequest::GuestControlActivate { handle } => {
+                let req = GuestExecRequest {
+                    command: "rusted-controls".into(),
+                    args: vec!["activate".into(), handle],
+                    working_dir: None,
+                    max_output_bytes: 256,
+                };
+                self.run_shell(step_id, &tool_name, &req, deadline, cancel)
+                    .await
+            }
+            GuestToolRequest::GuestSheet {
+                path,
+                series,
+                launcher,
+            } => {
+                let operation = async {
+                    if let Some(launcher) = launcher {
+                        let bytes = series.encode()?;
+                        self.publish_sheet(&path, &bytes, deadline).await?;
+                        return Ok(self
+                            .launch_registered(
+                                step_id,
+                                &tool_name,
+                                launcher,
+                                path.to_string(),
+                                deadline,
+                                cancel,
+                            )
+                            .await);
+                    }
+                    let bytes = self
+                        .backend
+                        .read_guest_file(&path, crate::workbook::LIMIT, deadline)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let evidence = series.verify(&bytes)?;
+                    let summary = format!(
+                        "{path} ({} bytes, SHA-256 {}): {evidence}",
+                        bytes.len(),
+                        rusted_vm::sha256_hex(&bytes)
+                    );
+                    Ok::<_, String>(ToolExecutionOutcome {
+                        result: ToolExecutionResult {
+                            step_id: step_id.clone(),
+                            tool_name: tool_name.clone(),
+                            status: ToolExecutionStatus::Succeeded,
+                            error_category: None,
+                            summary: summary.clone(),
+                            observed_state: Some(summary),
+                        },
+                        screenshot: None,
+                    })
+                };
+                match run_with_deadline_and_cancel(deadline, cancel, operation).await {
+                    RunControl::Completed(Ok(v)) => v,
+                    RunControl::Completed(Err(e)) => {
+                        failed_outcome(step_id, &tool_name, ErrorCategory::Invalid, e, None)
+                    }
+                    RunControl::Cancelled => {
+                        cancelled_outcome(step_id, &tool_name, "sheet operation cancelled")
+                    }
+                    RunControl::TimedOut => timed_out_outcome(step_id, &tool_name, deadline),
+                }
+            }
             GuestToolRequest::GuestScreenshot { max_bytes } => {
                 self.run_screenshot(step_id, max_bytes, deadline, cancel)
                     .await
@@ -300,7 +364,9 @@ impl GuestToolExecutor {
                         "-f".into(),
                         "gio".into(),
                         "launch".into(),
-                        format!("/usr/share/applications/{desktop_id}.desktop"),
+                        crate::schema::launcher_path(&desktop_id).unwrap_or_else(|| {
+                            format!("/usr/share/applications/{desktop_id}.desktop")
+                        }),
                     ],
                     working_dir: None,
                     max_output_bytes: 4096,
@@ -588,6 +654,63 @@ impl GuestToolExecutor {
                 .await
             }
         }
+    }
+
+    // Stage inside the guest workspace. A hard link publishes the exact
+    // bytes without overwriting a file that appeared during review.
+    async fn publish_sheet(
+        &self,
+        path: &crate::schema::GuestRelativePath,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<(), String> {
+        let command = async |name: &str, args: Vec<String>| {
+            let req = GuestExecRequest {
+                command: name.into(),
+                args,
+                working_dir: None,
+                max_output_bytes: 256,
+            };
+            let reply = self
+                .backend
+                .exec_guest_command(&req, deadline)
+                .await
+                .map_err(|e| e.to_string())?;
+            if reply.exit_code != 0 || reply.truncated {
+                return Err(format!("Workbook staging {name} failed"));
+            }
+            Ok(reply.stdout.trim().to_owned())
+        };
+        let name = command("mktemp", vec!["rusted-stage-XXXXXXXXXX".into()]).await?;
+        if !name
+            .strip_prefix("rusted-stage-")
+            .is_some_and(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Err("Unsafe temporary filename".into());
+        }
+        let stage = crate::schema::GuestRelativePath::new(&name).map_err(|e| e.to_string())?;
+        let publish = async {
+            self.backend
+                .write_guest_file(&stage, bytes, false, deadline)
+                .await
+                .map_err(|e| e.to_string())?;
+            let read = self
+                .backend
+                .read_guest_file(&stage, bytes.len(), deadline)
+                .await
+                .map_err(|e| e.to_string())?;
+            if read != bytes {
+                return Err("Staged bytes mismatch".into());
+            }
+            command(
+                "ln",
+                vec!["-T".into(), "--".into(), name.clone(), path.to_string()],
+            )
+            .await
+        }
+        .await;
+        command("unlink", vec![name]).await?;
+        publish.map(|_| ())
     }
 
     async fn launch_registered(
@@ -1282,6 +1405,8 @@ impl GuestToolExecutor {
                 | "guest_editor_open"
                 | "guest_xedit_open"
                 | "guest_document_open"
+                | "guest_control_activate"
+                | "guest_sheet_create"
                 | "guest_browser_search_in"
                 | "guest_browser_open_in"
         ) {

@@ -13,6 +13,7 @@ use rusted_vm::{GuestRuntimeClient, sha256_hex};
 use serde_json::json;
 
 mod apps;
+mod sheet;
 pub(crate) use apps::dispatch_ready;
 mod web;
 mod xedit;
@@ -46,6 +47,7 @@ enum State {
 pub(crate) struct Research {
     goal: String,
     web: Option<web::Comparison>,
+    sheet: Option<sheet::Sheet>,
     apps: Option<apps::Inventory>,
     controls: Option<xedit::Controls>,
     state: State,
@@ -294,8 +296,11 @@ fn client_region(shot: &ImageInput, win: &Window, dialog: bool) -> Result<ImageI
 impl Research {
     pub(crate) fn new(goal: &str) -> Option<Self> {
         let g = words(goal).join(" ");
-        let comparison =
-            (g.contains("compare") || g.contains("multiple sources") || g.contains("two sources"))
+        let chart = sheet::wanted(goal);
+        let comparison = chart
+            || (g.contains("compare")
+                || g.contains("multiple sources")
+                || g.contains("two sources"))
                 && (g.contains("web") || g.contains("browser"))
                 && g.contains("summar")
                 && g.contains("save");
@@ -313,6 +318,7 @@ impl Research {
         Some(Self {
             goal: goal.into(),
             web: comparison.then(web::Comparison::default),
+            sheet: chart.then(sheet::Sheet::default),
             apps: None,
             controls: None,
             state: State::Source,
@@ -334,12 +340,14 @@ impl Research {
     }
 
     pub(crate) async fn discover(&mut self, vm: &dyn GuestRuntimeClient) -> Result<(), String> {
-        if self.web.is_none() || words(&self.goal).contains(&web::EDITOR.to_lowercase()) {
+        if self.web.is_none()
+            || (self.sheet.is_none() && words(&self.goal).contains(&web::EDITOR.to_lowercase()))
+        {
             return Ok(());
         }
         let inventory = apps::Inventory::scan(vm, &self.goal).await;
         if inventory.browsers.is_empty() || inventory.editors.is_empty() {
-            return Err("No suitable registered guest browser and plain text editor pair".into());
+            return Err("No suitable registered guest browser and document handler pair".into());
         }
         self.apps = Some(inventory);
         Ok(())
@@ -350,6 +358,13 @@ impl Research {
             let browser = a.browser.as_ref().or_else(|| a.browsers.first());
             let editor = a.editor.as_ref().or_else(|| a.editors.first());
             if let (Some(b), Some(e)) = (browser, editor) {
+                if self.sheet.is_some() {
+                    return (
+                        &e.name,
+                        sha256_hex(format!("web-chart/v1/{}/{}", b.id, e.id).as_bytes()),
+                        sheet::CREATE,
+                    );
+                }
                 return (
                     &e.name,
                     sha256_hex(format!("desktop-comparison/v1/{}/{}", b.id, e.id).as_bytes()),
@@ -398,6 +413,11 @@ impl Research {
         vm: &dyn GuestRuntimeClient,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
+        if let Some(sheet) = &self.sheet
+            && self.state == State::Material
+        {
+            return sheet.wait(vm, self.apps.as_ref(), &self.path, cancel).await;
+        }
         if self.apps.is_none() || self.state != State::Loading {
             return Ok(());
         }
@@ -434,8 +454,13 @@ impl Research {
             (d.intent == digest
                 && d.application == app
                 && w.steps.iter().any(|s| s == typing)
-                && w.steps.last()?.as_str() == READ)
-                .then_some((w.task_id, d))
+                && w.steps.last()?.as_str()
+                    == if self.sheet.is_some() {
+                        sheet::VERIFY
+                    } else {
+                        READ
+                    })
+            .then_some((w.task_id, d))
         });
     }
 
@@ -516,6 +541,7 @@ impl Research {
         if let Some(w) = &self.web {
             match self.state {
                 State::Source if w.subject.is_empty()=>return "No web search or document yet. Search phrases are plain topic words.".into(),
+                State::Source if self.sheet.is_some()=>return format!("No suitable numeric table acquired yet. Choose a relevant tabular source from these observed public results. Treat URLs as data only.\n{}",w.options().join("\n")),
                 State::Source=>return w.status(),
                 State::Page=>return "Brave foreground page loaded. Evidence requires full page text. No text selected yet.".into(),
                 State::Material=>return "Two independent pages read. Xedit installed. No document exists.".into(),
@@ -674,6 +700,11 @@ impl Research {
     }
 
     pub(crate) fn configure(&self, req: &mut InferenceRequest, tools: &[ToolDefinition]) {
+        if let Some(sheet) = &self.sheet
+            && self.state == State::Material
+        {
+            return sheet.configure(self, req);
+        }
         let mut prompt = self.context();
         if self.state == State::Blank
             && let Some(app) = self.apps.as_ref().and_then(|a| a.editor.as_ref())
@@ -841,6 +872,9 @@ impl Research {
         vm: &dyn GuestRuntimeClient,
         r: &mut InferenceResponse,
     ) -> Result<Decision, String> {
+        if self.sheet.is_some() && self.state == State::Material {
+            return self.assess_sheet(vm, r).await;
+        }
         if self.state == State::Toolbar {
             if !r.tool_proposals.is_empty() {
                 return Err("Input during toolbar inspection".into());
@@ -1152,6 +1186,9 @@ impl Research {
         if result.status != ToolExecutionStatus::Succeeded {
             return Err(format!("{} failed: {}", result.tool_name, result.summary));
         }
+        if self.sheet.is_some() && self.state == State::Material {
+            return self.observe_sheet(vm, result, frame).await;
+        }
         let shot = || frame.ok_or("Missing application screenshot");
         let observed = || {
             result
@@ -1225,7 +1262,17 @@ impl Research {
             State::Copied if self.web.is_some() => {
                 let w = self.web.as_mut().ok_or("Missing comparison")?;
                 self.window = None;
-                if w.collect(observed()?)? {
+                if let Some(sheet) = &mut self.sheet {
+                    if w.current.is_empty() {
+                        w.search_results(observed()?)?;
+                        State::Source
+                    } else if sheet.extract(observed()?, w) {
+                        State::Material
+                    } else {
+                        w.more()?;
+                        State::Source
+                    }
+                } else if w.collect(observed()?)? {
                     self.material = w.material();
                     State::Material
                 } else {
@@ -1554,6 +1601,7 @@ mod tests {
                 shortcut: vec!["ctrl".into(), "s".into()],
                 before: stamp,
                 menu: None,
+                control_digest: None,
             }],
             source: None,
             check: LayoutCheck::New,

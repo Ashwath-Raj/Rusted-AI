@@ -195,6 +195,15 @@ impl Comparison {
                             | "multiple"
                             | "different"
                             | "using"
+                            | "data"
+                            | "graph"
+                            | "chart"
+                            | "spreadsheet"
+                            | "workbook"
+                            | "app"
+                            | "unfamiliar"
+                            | "online"
+                            | "create"
                     )
                     && goal.iter().any(|w| w.trim_end_matches('s') == *s)
             })
@@ -298,6 +307,10 @@ impl Comparison {
             );
         }
         Ok(())
+    }
+    pub fn search_results(&mut self, page: &str) -> Result<(), String> {
+        self.hits = candidates(page);
+        self.more()
     }
     pub fn collect(&mut self, page: &str) -> Result<bool, String> {
         if self.current.is_empty() {

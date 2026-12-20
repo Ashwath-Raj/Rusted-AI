@@ -107,7 +107,11 @@ impl Graph {
                 .steps
                 .iter()
                 .any(|s| matches!(s.as_str(), "guest_browser_open" | "guest_browser_open_in"));
-            let label = if document {
+            let label = if w.steps.iter().any(|s| s == "guest_sheet_create")
+                && w.steps.last().is_some_and(|s| s == "guest_sheet_verify")
+            {
+                "Research → chart".into()
+            } else if document {
                 "Research → save summary".into()
             } else if w.steps == ["guest_browser_search_images", "guest_gui_click"] {
                 "Image preview".into()
