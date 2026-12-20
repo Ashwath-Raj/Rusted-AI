@@ -309,23 +309,62 @@ impl Comparison {
         if self.sources.len() != 2 {
             return false;
         }
-        let body = words(text);
+        // Compare claims with their own excerpts. A shared adjective or
+        // summary sentence can otherwise pass a whole-document overlap test
+        // even when it is supported by only one publisher.
         let lower = text.to_lowercase();
-        let sites = self
-            .sources
-            .iter()
-            .filter_map(|(url, _)| publisher(url))
-            .collect::<Vec<_>>();
-        let named = sites.iter().all(|s| lower.contains(s))
-            || (lower.contains("source a") && lower.contains("source b"))
-            || (lower.contains("first") && lower.contains("second"));
-        let both = self.sources.iter().all(|(_, p)| {
-            words(p)
-                .iter()
-                .filter(|w| w.len() >= 4 && !w.contains(&self.subject))
-                .any(|w| body.contains(w))
-        });
-        named && both
+        let Some((a, b)) = lower
+            .strip_prefix("source a ")
+            .and_then(|s| s.strip_suffix('.'))
+            .and_then(|s| s.split_once("source b "))
+        else {
+            return false;
+        };
+        [a.trim_end().trim_end_matches('.'), b]
+            .into_iter()
+            .zip(&self.sources)
+            .all(|(claim, (_, passage))| {
+                if claim.contains(['.', '?', '!'])
+                    || claim.contains("both sources")
+                    || claim.contains("both pages")
+                    || claim.contains("sources agree")
+                {
+                    return false;
+                }
+                let evidence = words(passage);
+                words(claim)
+                    .into_iter()
+                    .filter(|w| {
+                        w.len() >= 4
+                            && !w.contains(&self.subject)
+                            && !matches!(
+                                w.as_str(),
+                                "that"
+                                    | "this"
+                                    | "with"
+                                    | "from"
+                                    | "have"
+                                    | "they"
+                                    | "when"
+                                    | "which"
+                                    | "than"
+                                    | "also"
+                                    | "into"
+                                    | "their"
+                                    | "there"
+                                    | "while"
+                                    | "what"
+                                    | "about"
+                                    | "these"
+                                    | "were"
+                                    | "some"
+                            )
+                            && evidence.contains(w)
+                    })
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 2
+            })
     }
 }
 #[cfg(test)]
@@ -346,6 +385,13 @@ mod tests {
         assert!(w.choose("https://foo.co.uk/erosion"));
         assert!(w.collect(&text.replace("soil", "mineral"))?);
         assert!(!w.compared("Erosion transports particles."));
+        assert!(!w.compared(
+            "Source A describes mineral particles while Source B discusses soil particles."
+        ));
+        assert!(!w.compared("Source A describes soil particles. Source B discusses mineral particles. Both sources agree on distance."));
+        assert!(
+            w.compared("Source A describes soil particles. Source B discusses mineral particles.")
+        );
         assert!(w.compared(
             "Source A describes soil particles while Source B focuses on mineral particles."
         ));
