@@ -51,6 +51,25 @@ fn number(s: &str) -> Option<String> {
 }
 
 fn tables(page: &str, url: &str) -> Vec<Series> {
+    let direct = read_rows(page, url);
+    if !direct.is_empty() {
+        return direct;
+    }
+    // Browser selection can surround each block-level cell with newlines.
+    // Join only explicit tab boundaries, never ordinary adjacent text lines.
+    // A reconstructed row still needs the same number of cells as its
+    // header and every other row. Preserve empty fields and column order.
+    let joined = page
+        .replace("\r\n", "\n")
+        .replace("\n\t", "\t")
+        .replace("\t\n", "\t");
+    if joined == page {
+        return direct;
+    }
+    read_rows(&joined, url)
+}
+
+fn read_rows(page: &str, url: &str) -> Vec<Series> {
     let mut output = vec![];
     let lines = page
         .lines()
@@ -591,6 +610,18 @@ mod tests {
         assert_eq!(series[1].rows[0], ("East".into(), "2.4".into()));
         assert!(tables(&text.replace("East", "=bad"), "https://example.org/table").is_empty());
         assert!(tables(&text.replace("East", "North"), "https://example.org/table").is_empty());
+    }
+    #[test]
+    fn block_cells_keep_their_column_and_row_boundaries() {
+        let url = "https://example.org/census";
+        let raw = "Rank\n\t\nLocality\n\t\nRegion\n\t\nCount\n1\tAcre\t\nNorth\n\t1,144\n2\tGrove\t\nSouth\n\t3,112\n3\tAmber\t\nSouth\n\t2,110\n";
+        let found = tables(raw, url);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].category, "Locality");
+        assert_eq!(found[0].rows[1], ("Grove".into(), "3112".into()));
+        assert!(tables(&raw.replace("Grove\t\nSouth", "Grove\nSouth"), url).is_empty());
+        assert!(tables(&raw.replace("Count", ""), url).is_empty());
+        assert!(tables("A\n12\nB\n23\nC\n57", url).is_empty());
     }
     #[test]
     fn incomplete_or_ambiguous_numbers_fail_closed() {
