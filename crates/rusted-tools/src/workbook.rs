@@ -196,11 +196,13 @@ impl Series {
                 }
             }
         }
-        if !table
-            .descendants()
-            .any(|n| n.is_text() && n.text() == Some(self.source.as_str()))
-        {
-            return Err("Source URL is missing".into());
+        // New GUI pastes carry only data. If an older workbook includes
+        // a source row, it must agree with the immutable approval.
+        for row in rows {
+            let text = cell_text(row);
+            if !text.trim().is_empty() && text.trim() != self.source {
+                return Err("Unexpected data after the observed rows".into());
+            }
         }
         let href = table
             .descendants()
@@ -240,7 +242,7 @@ impl Series {
             }
         }
         Ok(format!(
-            "{class} linked to {sheet}.A2:B{end}, {} rows and source verified",
+            "{class} linked to {sheet}.A2:B{end}, {} rows verified",
             self.rows.len()
         ))
     }
@@ -464,14 +466,14 @@ mod tests {
         assert!(parse("<!DOCTYPE x [<!ENTITY a 'a'>]><x>&a;</x>").is_err());
     }
 
-    fn with_chart(end: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fn with_chart(end: usize, source: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let content = format!(
             r#"<table:table xmlns:table="{TABLE}" xmlns:office="{OFFICE}" table:name="Data">
 <table:table-row><table:table-cell>A &amp; B</table:table-cell><table:table-cell>Count &lt; threshold</table:table-cell></table:table-row>
 <table:table-row><table:table-cell>North</table:table-cell><table:table-cell office:value="12"/></table:table-row>
 <table:table-row><table:table-cell>South</table:table-cell><table:table-cell office:value="3.1"/></table:table-row>
 <table:table-row><table:table-cell>East</table:table-cell><table:table-cell office:value="-40"/></table:table-row>
-<table:table-row><table:table-cell>https://example.org/report</table:table-cell></table:table-row>
+<table:table-row><table:table-cell>{source}</table:table-cell></table:table-row>
 <draw:object xmlns:draw="{DRAW}" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="./Figure%201"/></table:table>"#
         );
         let chart = format!(
@@ -494,10 +496,11 @@ mod tests {
     #[test]
     fn reference_and_values_and_citation_must_all_match() -> Result<(), Box<dyn std::error::Error>>
     {
-        let good = with_chart(4)?;
+        let good = with_chart(4, &sample().source)?;
+        assert!(sample().verify(&with_chart(4, "")?).is_ok());
         let mut s = sample();
         assert!(s.verify(&good)?.contains("3 rows"));
-        assert!(s.verify(&with_chart(5)?).is_err());
+        assert!(s.verify(&with_chart(5, &s.source)?).is_err());
         s.source.push('s');
         assert!(s.verify(&good).is_err());
         s = sample();

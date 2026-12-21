@@ -245,7 +245,8 @@ pub(super) struct Sheet {
     selected: Option<Series>,
     document: Option<String>,
     pasted: bool,
-    placed: bool,
+    placement: Option<[i32; 4]>,
+    reading: Option<String>,
     requested_object: bool,
     filled: bool,
     confirmed: bool,
@@ -418,7 +419,11 @@ impl Sheet {
                 ))
             }
             Phase::Inspect | Phase::Visual => {
-                prompt="Inspect this application screenshot. Identify the visible graph type and read several category names from the image. If no graph is visible, answer NONE.".into();
+                prompt=match self.reading.as_deref() {
+                    Some(previous) if graph_present(previous) => "Transcribe the names printed along the chart axis. List every visible name in order. Omit numbers and explanations.",
+                    Some(_) => "What type of chart is visible in this image? Answer only with its type. Answer NONE if absent.",
+                    None => "Read all category names printed beside the chart marks. List the names first, one per line, then state the chart type. If the image does not show a chart, answer NONE.",
+                }.into();
                 None
             }
         };
@@ -456,7 +461,45 @@ impl Sheet {
     }
 }
 
-fn visual_match(answer: &str, selected: &Series) -> Option<usize> {
+fn chart_region(
+    image: &ImageInput,
+    (x, y): (i32, i32),
+    [left, top, right, bottom]: [i32; 4],
+) -> Result<ImageInput, String> {
+    let cells = super::decode(image)?;
+    if x < 0
+        || y < 0
+        || left < x
+        || top < y
+        || right <= left
+        || bottom <= top
+        || (right - x) as u32 > cells.width()
+        || (bottom - y) as u32 > cells.height()
+    {
+        return Err("Chart region outside the current document".into());
+    }
+    let rect = image::imageops::crop_imm(
+        &cells,
+        (left - x) as u32,
+        (top - y) as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    )
+    .to_image();
+    let zoom = if rect.width() <= 760 && rect.height() <= 560 {
+        2
+    } else {
+        1
+    };
+    super::encode(image::imageops::resize(
+        &rect,
+        rect.width() * zoom,
+        rect.height() * zoom,
+        image::imageops::FilterType::Triangle,
+    ))
+}
+
+fn graph_present(answer: &str) -> bool {
     let visible = words(answer);
     let graph = visible.iter().any(|s| {
         matches!(
@@ -472,11 +515,14 @@ fn visual_match(answer: &str, selected: &Series) -> Option<usize> {
                 | "histogram"
         )
     });
-    if !graph
-        || visible
+    graph
+        && !visible
             .iter()
             .any(|s| matches!(s.as_str(), "none" | "no" | "without" | "not"))
-    {
+}
+fn visual_match(answer: &str, selected: &Series) -> Option<usize> {
+    let visible = words(answer);
+    if !graph_present(answer) {
         return None;
     }
     let labels = selected
@@ -508,7 +554,21 @@ impl Research {
                 return Err("Unexpected action during visual inspection".into());
             }
             let selected = sheet.selected.as_ref().ok_or("Missing series")?;
-            let labels = visual_match(&r.content, selected);
+            let answer = match sheet.reading.as_ref() {
+                Some(previous) => format!("{previous}\n{}", r.content),
+                None => r.content.clone(),
+            };
+            let labels = visual_match(&answer, selected);
+            if sheet.placement.is_some() && labels.is_none() {
+                if sheet.reading.is_some() {
+                    return Err("Chart region could not be verified. No further input sent.".into());
+                }
+                sheet.reading = Some(r.content.clone());
+                return Ok(Decision::Inspect(
+                    "Incomplete chart reading. Rechecking the same image without GUI input.".into(),
+                ));
+            }
+            sheet.reading = None;
             if sheet.phase == Phase::Inspect {
                 sheet.visible = labels.is_some() && sheet.input.is_none();
                 if !sheet.visible && sheet.input.is_some() {
@@ -613,7 +673,7 @@ impl Research {
                     let action = arg("action").to_owned();
                     match input {
                         Input::Paste { .. } => sheet.pasted = true,
-                        Input::Drag { .. } => sheet.placed = true,
+                        Input::Drag { bounds } => sheet.placement = Some(*bounds),
                         Input::Fill { .. } => sheet.filled = true,
                         Input::Confirm { .. } => sheet.confirmed = true,
                     }
@@ -816,7 +876,7 @@ impl Research {
                         }
                         if !modal && sheet.requested_object {
                             sheet.phase = Phase::Inspect;
-                            if !sheet.placed
+                            if sheet.placement.is_none()
                                 && let Some(bounds) =
                                     blank_region(&super::decode(&image)?, win.origin)
                             {
@@ -826,7 +886,14 @@ impl Research {
                         sheet.panel = Some(panel);
                     }
                 }
-                self.shot = Some(image);
+                // Read the plot itself rather than accepting labels copied
+                // from adjacent cells. No expected text is sent to vision.
+                self.shot = Some(if !modal && let Some(bounds) = sheet.placement {
+                    chart_region(&image, win.origin, bounds)?
+                } else {
+                    image
+                });
+                sheet.reading = None;
                 self.window = Some(win);
             }
             _ => return Err("Unexpected workbook observation".into()),
@@ -839,6 +906,26 @@ impl Research {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chart_evidence_excludes_the_adjacent_grid() -> Result<(), String> {
+        let mut image = image::RgbImage::from_pixel(720, 380, image::Rgb([0; 3]));
+        for (x, y, p) in image.enumerate_pixels_mut() {
+            if (300..700).contains(&x) && (80..340).contains(&y) {
+                *p = image::Rgb([225; 3]);
+            }
+        }
+        let image = super::super::encode(image)?;
+        let plot = chart_region(&image, (30, 20), [330, 100, 730, 360])?;
+        assert!(
+            super::super::decode(&plot)?
+                .pixels()
+                .all(|p| p.0 == [225; 3])
+        );
+        assert!(chart_region(&image, (30, 20), [330, 100, 751, 360]).is_err());
+        assert!(graph_present("Column chart"));
+        assert!(!graph_present("No column chart"));
+        Ok(())
+    }
     #[test]
     fn placement_tracks_the_measured_grid_and_avoids_occupied_space() -> Result<(), String> {
         let mut image = image::RgbImage::from_pixel(900, 510, image::Rgb([255; 3]));

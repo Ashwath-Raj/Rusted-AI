@@ -212,7 +212,7 @@ The controller binds the document to the process, class and window. It checks sa
 
 The agent must choose a new simple name. The guest fills the focused chooser field with the full workspace path. A separate decision can accept it only after reading back the path and checking again for an existing file or symlink. The file chooser can extend below the display, so the helper uses its focused text entry and default key. Failure to match the saved window, destination or data prevents success.
 
-Read-only validation uses pinned `zip` for ODS, `flate2` for gzip XML and `roxmltree` with bounded input, a node limit and DTDs disabled. The native XML verifier checks the exact literal cells and the series heading, category and value references within the same chart. The final visual turn receives the application image without expected answers. It must identify a graph type and match at least two category labels.
+Read-only validation uses pinned `zip` for ODS, `flate2` for gzip XML and `roxmltree` with bounded input, a node limit and DTDs disabled. The native XML verifier checks the exact literal cells and the series heading, category and value references within the same chart. When the model has placed the chart by dragging, the visual check isolates that rectangle from the surrounding worksheet. The final check uses a fresh image after saving. It must identify a graph type and match at least two category labels without seeing expected answers. An incomplete reading allows one more inspection of the same pixels without tools. Failure then stops further input. The ODS reader accepts GUI tables without a source row and checks any legacy source row against the approval.
 
 ### Open web comparisons
 
