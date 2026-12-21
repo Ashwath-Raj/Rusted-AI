@@ -51,6 +51,19 @@ fn number(s: &str) -> Option<String> {
     numeric(&clean).then_some(clean)
 }
 
+// Preserve a literal unit only when the entire selected column agrees.
+// Never infer a conversion, strip punctuation or parse free-form prose.
+fn quantity(cell: &str) -> Option<(String, &str)> {
+    let Some((value, suffix)) = cell.split_once(char::is_whitespace) else {
+        return Some((number(cell)?, ""));
+    };
+    let unit = suffix.trim_start();
+    if unit.is_empty() || unit.len() > 24 || !unit.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    Some((number(value)?, unit))
+}
+
 fn tables(page: &str, url: &str) -> Vec<Series> {
     let direct = read_rows(page, url);
     if !direct.is_empty() {
@@ -85,12 +98,12 @@ fn read_rows(page: &str, url: &str) -> Vec<Series> {
         let start = cursor;
         let width = lines[start].len();
         cursor += 1;
-        if !(2..=20).contains(&width) || !lines[start].iter().any(|s| number(s).is_some()) {
+        if !(2..=20).contains(&width) || !lines[start].iter().any(|s| quantity(s).is_some()) {
             continue;
         }
         while cursor < lines.len()
             && lines[cursor].len() == width
-            && lines[cursor].iter().any(|s| number(s).is_some())
+            && lines[cursor].iter().any(|s| quantity(s).is_some())
         {
             cursor += 1;
         }
@@ -105,7 +118,7 @@ fn read_rows(page: &str, url: &str) -> Vec<Series> {
             && start - first < 12
             && lines[first].len() > 1
             && lines[first - 1].len() > 1
-            && !lines[first - 1].iter().any(|s| number(s).is_some())
+            && !lines[first - 1].iter().any(|s| quantity(s).is_some())
         {
             first -= 1;
             cells += lines[first].len() - 1;
@@ -120,11 +133,14 @@ fn read_rows(page: &str, url: &str) -> Vec<Series> {
             .join(" ");
         let head = header.split('\t').map(str::trim).collect::<Vec<_>>();
         for (a, category) in head.iter().enumerate() {
-            if !rows.iter().all(|r| r[a].chars().any(char::is_alphabetic)) {
+            if !rows.iter().all(|r| r[a].chars().any(char::is_alphabetic))
+                || rows.iter().all(|r| quantity(r[a]).is_some())
+            {
                 continue;
             }
             for (b, measure) in head.iter().enumerate() {
                 if a == b
+                    || measure.is_empty()
                     || matches!(
                         measure.to_ascii_lowercase().as_str(),
                         "rank" | "#" | "no." | "position"
@@ -132,16 +148,26 @@ fn read_rows(page: &str, url: &str) -> Vec<Series> {
                 {
                     continue;
                 }
+                let Some((_, unit)) = quantity(rows[0][b]) else {
+                    continue;
+                };
                 let Some(pairs) = rows
                     .iter()
-                    .map(|r| Some((r[a].to_string(), number(r[b])?)))
+                    .map(|r| {
+                        let (value, observed) = quantity(r[b])?;
+                        (observed == unit).then(|| (r[a].to_string(), value))
+                    })
                     .collect::<Option<Vec<_>>>()
                 else {
                     continue;
                 };
                 let series = Series {
                     category: category.to_string(),
-                    measure: measure.to_string(),
+                    measure: if unit.is_empty() || measure.ends_with(&format!("({unit})")) {
+                        measure.to_string()
+                    } else {
+                        format!("{measure} ({unit})")
+                    },
                     rows: pairs,
                     source: url.into(),
                 };
@@ -986,6 +1012,48 @@ mod tests {
         assert!(tables(&raw.replace("Grove\t\nSouth", "Grove\nSouth"), url).is_empty());
         assert!(tables(&raw.replace("Count", ""), url).is_empty());
         assert!(tables("A\n12\nB\n23\nC\n57", url).is_empty());
+    }
+    #[test]
+    fn consistent_units_move_to_the_heading_without_conversion() {
+        let url = "https://example.org/warehouse";
+        let table = "Lot\tLoad\nBin A\t1,311.50 kg\nBin B\t899\u{a0}kg\nBin C\t512 kg";
+        let found = tables(table, url);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].measure, "Load (kg)");
+        assert_eq!(found[0].rows[0].1, "1311.50");
+        assert_eq!(tables(&table.replace("Load", "Load (kg)"), url), found);
+        let ranked =
+            "Rank\tLot\tLoad\n1\tBin A\t221 grams\n2\tBin B\t135 grams\n3\tBin C\t110 grams";
+        let series = tables(ranked, url);
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].measure, "Load (grams)");
+        assert_eq!(series[0].rows[1], ("Bin B".into(), "135".into()));
+    }
+    #[test]
+    fn inconsistent_units_and_nonliteral_quantities_are_ineligible() {
+        let url = "https://example.org/warehouse";
+        let table = "Rank\tLot\tLoad\n1\tBin A\t12 kg\n2\tBin B\t18 kg\n3\tBin C\t24 kg";
+        assert!(tables(&table.replace("Load", ""), url).is_empty());
+        for bad in [
+            "24",
+            "24 Kg",
+            "24 g",
+            "24 kg net",
+            "24 %",
+            "24 =bad",
+            "2,4 kg",
+        ] {
+            assert!(
+                tables(&table.replace("24 kg", bad), url).is_empty(),
+                "{bad}"
+            );
+        }
+        for suffix in ["%", "g/L", "per item", "=bad", "kg2", "approx."] {
+            assert!(
+                tables(&table.replace("kg", suffix), url).is_empty(),
+                "{suffix}"
+            );
+        }
     }
     #[test]
     fn incomplete_or_ambiguous_numbers_fail_closed() {
