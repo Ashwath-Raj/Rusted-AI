@@ -288,14 +288,18 @@ pub(super) struct Sheet {
 
 impl Sheet {
     pub(super) fn extract(&mut self, page: &str, w: &web::Comparison) -> bool {
-        if page.to_ascii_lowercase().contains("at duckduckgo")
-            || !words(&format!("{} {}", w.title, page))
-                .iter()
-                .any(|s| s.trim_end_matches('s') == w.subject)
-        {
+        self.choices.clear();
+        if page.to_ascii_lowercase().contains("at duckduckgo") {
             return false;
         }
         self.choices = tables(page, &w.current);
+        if !words(&format!("{} {}", w.title, page))
+            .iter()
+            .any(|s| s.trim_end_matches('s') == w.subject)
+        {
+            self.choices
+                .retain(|series| w.matches_table_category(&series.category));
+        }
         !self.choices.is_empty()
     }
     pub(super) async fn wait(
@@ -1012,6 +1016,31 @@ mod tests {
         assert!(tables(&raw.replace("Grove\t\nSouth", "Grove\nSouth"), url).is_empty());
         assert!(tables(&raw.replace("Count", ""), url).is_empty());
         assert!(tables("A\n12\nB\n23\nC\n57", url).is_empty());
+    }
+    #[test]
+    fn alternate_metric_needs_a_shared_topic_in_title_and_category() {
+        let mut web = web::Comparison::default();
+        assert!(web.search(
+            "Research bridges by clearance and save a chart",
+            "bridges by clearance"
+        ));
+        assert_eq!(web.subject, "clearance");
+        web.title = "The longest bridges".into();
+        web.current = "https://example.org/list".into();
+        let mut sheet = Sheet::default();
+        let table = "Rank \tBridge \tRiver \tHeight (above water)\n1 \tEast Pier \tRed \t2,013 feet\n2 \tNorth \tGreen \t1,208 feet\n3 \tWest \tBlue \t942 feet";
+        assert!(sheet.extract(table, &web));
+        assert_eq!(sheet.choices.len(), 1);
+        assert_eq!(sheet.choices[0].category, "Bridge");
+        assert_eq!(sheet.choices[0].measure, "Height (above water) (feet)");
+        assert!(!sheet.extract(&table.replace("Bridge", "Region"), &web));
+        assert!(!sheet.extract(&format!("Search at DuckDuckGo\n{table}"), &web));
+        assert!(sheet.choices.is_empty());
+        web.title = "River traffic".into();
+        assert!(!sheet.extract(table, &web));
+        web.title = "Longest bridges".into();
+        assert!(web.search("Research bridges by clearance", "parking clearance"));
+        assert!(!sheet.extract(table, &web));
     }
     #[test]
     fn consistent_units_move_to_the_heading_without_conversion() {

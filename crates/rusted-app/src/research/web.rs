@@ -14,6 +14,8 @@ pub(super) struct Comparison {
     // Matching can use a stem, but generation must see the original word.
     pub subject: String,
     pub topic_word: String,
+    // Content words independently present in the objective and search query.
+    topic_stems: Vec<String>,
     hits: Vec<String>,
     tried: Vec<String>,
     sources: Vec<(String, String)>,
@@ -163,7 +165,7 @@ impl Comparison {
         {
             return false;
         }
-        let Some(subject) = terms
+        let topics = terms
             .iter()
             .map(|t| t.trim_end_matches('s'))
             .filter(|s| {
@@ -207,8 +209,8 @@ impl Comparison {
                     )
                     && goal.iter().any(|w| w.trim_end_matches('s') == *s)
             })
-            .max_by_key(|s| s.len())
-        else {
+            .collect::<Vec<_>>();
+        let Some(subject) = topics.iter().copied().max_by_key(|s| s.len()) else {
             return false;
         };
         self.topic_word = terms
@@ -217,7 +219,20 @@ impl Comparison {
             .cloned()
             .unwrap_or_default();
         self.subject = subject.to_string();
+        self.topic_stems = topics.into_iter().map(str::to_owned).collect();
         true
+    }
+
+    // The longest query word can be a metric that the publisher names
+    // differently. Require another shared term in both independent locations.
+    pub fn matches_table_category(&self, category: &str) -> bool {
+        let title = words(&self.title);
+        words(category).iter().any(|word| {
+            let stem = word.trim_end_matches('s');
+            stem.len() >= 4
+                && self.topic_stems.iter().any(|s| s == stem)
+                && title.iter().any(|s| s.trim_end_matches('s') == stem)
+        })
     }
     pub fn options(&self) -> Vec<String> {
         let mut sites = Vec::new();
