@@ -713,13 +713,22 @@ pub enum GuestToolRequest {
         /// Hash of the verified foreground application, object and action label.
         handle: String,
     },
-    /// Create a data-only workbook and launch its chosen handler, or independently verify a saved chart.
+    /// A single observed desktop interaction, never a document writer.
+    GuestSheetInput {
+        /// Guest window ID at approval time.
+        window: String,
+        /// New filename in the confined workspace.
+        path: GuestRelativePath,
+        /// Bounded input selected by the model.
+        input: crate::workbook::Input,
+    },
+    /// Launch a blank graphical handler or independently verify a saved chart.
     GuestSheet {
-        /// Non-option ODS filename in the confined workspace.
+        /// Non-option workbook filename in the confined workspace.
         path: GuestRelativePath,
         /// Approved evidence and its provenance.
         series: Box<crate::workbook::Series>,
-        /// Present only for creation.
+        /// Present only for a blank application launch.
         launcher: Option<String>,
     },
     /// Capture a guest display screenshot.
@@ -1167,7 +1176,43 @@ impl GuestToolRequest {
                 }
                 Self::GuestControlActivate { handle }
             }
-            "guest_sheet_create" | "guest_sheet_verify" => {
+            "guest_sheet_input" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    path: String,
+                    desktop_id: String,
+                    window: String,
+                    pid: u32,
+                    input: crate::workbook::Input,
+                }
+                let Input {
+                    path,
+                    desktop_id,
+                    window,
+                    pid,
+                    input,
+                } = parse_args(proposal_name, call)?;
+                checked_launcher(&desktop_id)?;
+                if !crate::workbook::valid_path(&path)
+                    || !input.valid()
+                    || pid == 0
+                    || !window.strip_prefix("0x").is_some_and(|w| {
+                        w.len() <= 8 && u32::from_str_radix(w, 16).is_ok_and(|n| n > 0)
+                    })
+                {
+                    return Err(ToolError::Validation {
+                        field: "input".into(),
+                        reason: "expected a bound GUI action".into(),
+                    });
+                }
+                Self::GuestSheetInput {
+                    path: GuestRelativePath::new(path)?,
+                    window,
+                    input,
+                }
+            }
+            "guest_sheet_open" | "guest_sheet_verify" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Book {
@@ -1180,20 +1225,14 @@ impl GuestToolRequest {
                     series,
                     desktop_id,
                 } = parse_args(proposal_name, call)?;
-                let valid = path.strip_suffix(".ods").is_some_and(|stem| {
-                    stem.len() <= 60
-                        && stem.starts_with(|c: char| c.is_ascii_alphanumeric())
-                        && stem
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                });
-                if !valid
+                if !crate::workbook::valid_path(&path)
                     || !series.valid()
-                    || (proposal_name == "guest_sheet_create") != desktop_id.is_some()
+                    || (proposal_name == "guest_sheet_open") != desktop_id.is_some()
                 {
                     return Err(ToolError::Validation {
                         field: "workbook".into(),
-                        reason: "expected a plain .ods filename and bounded literal series".into(),
+                        reason: "expected a supported workbook filename and bounded literal series"
+                            .into(),
                     });
                 }
                 Self::GuestSheet {
@@ -1595,10 +1634,11 @@ impl GuestToolRequest {
     #[must_use]
     pub fn tool_name(&self) -> &str {
         match self {
+            Self::GuestSheetInput { .. } => "guest_sheet_input",
             Self::GuestControlActivate { .. } => "guest_control_activate",
             Self::GuestSheet {
                 launcher: Some(_), ..
-            } => "guest_sheet_create",
+            } => "guest_sheet_open",
             Self::GuestSheet { launcher: None, .. } => "guest_sheet_verify",
             Self::GuestScreenshot { .. } => "guest_screenshot",
             Self::GuestFsRead { .. } => "guest_fs_read",
@@ -1629,7 +1669,8 @@ impl GuestToolRequest {
     pub const fn requires_post_action_observation(&self) -> bool {
         matches!(
             self,
-            Self::GuestControlActivate { .. }
+            Self::GuestSheetInput { .. }
+                | Self::GuestControlActivate { .. }
                 | Self::GuestSheet {
                     launcher: Some(_),
                     ..
@@ -1656,7 +1697,8 @@ impl GuestToolRequest {
         match self {
             Self::GuestShell { timeout_secs, .. }
             | Self::GuestNetworkRequest { timeout_secs, .. } => Duration::from_secs(*timeout_secs),
-            Self::GuestControlActivate { .. }
+            Self::GuestSheetInput { .. }
+            | Self::GuestControlActivate { .. }
             | Self::GuestSheet { .. }
             | Self::GuestScreenshot { .. }
             | Self::GuestFsRead { .. }

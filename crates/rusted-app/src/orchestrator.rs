@@ -1231,7 +1231,7 @@ impl ToolDispatcher for ComposedToolDispatcher {
 
         let name = call.proposal().tool_name.as_str();
         if (name.starts_with("guest_document_")
-            || name == "guest_sheet_create"
+            || matches!(name, "guest_sheet_open" | "guest_sheet_input")
             || matches!(name, "guest_browser_search_in" | "guest_browser_open_in"))
             && !self.rt.block_on(crate::research::dispatch_ready(
                 self.backend.guest_client.as_ref(),
@@ -5212,7 +5212,10 @@ fn is_gui_or_browser_tool(tool_name: &str) -> bool {
         || tool_name.starts_with("guest_editor_")
         || tool_name.starts_with("guest_xedit_")
         || tool_name.starts_with("guest_document_")
-        || matches!(tool_name, "guest_sheet_create" | "guest_control_activate")
+        || matches!(
+            tool_name,
+            "guest_sheet_open" | "guest_sheet_input" | "guest_control_activate"
+        )
         || tool_name == "guest_app_open"
         || tool_name.starts_with("guest_browser_")
         || tool_name.starts_with("guest_clipboard_")
@@ -5778,7 +5781,10 @@ async fn run_task_loop_inner(
         let selection = match inf_resp.tool_proposals.as_slice() {
             [p] if matches!(
                 p.tool_name.as_str(),
-                "guest_control_activate" | "guest_sheet_create" | "guest_sheet_verify"
+                "guest_control_activate"
+                    | "guest_sheet_open"
+                    | "guest_sheet_input"
+                    | "guest_sheet_verify"
             ) =>
             {
                 Some(p.clone())

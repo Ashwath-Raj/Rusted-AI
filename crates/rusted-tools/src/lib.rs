@@ -82,6 +82,7 @@ mod tests {
         screenshot_calls: AtomicUsize,
         gui_calls: AtomicUsize,
         shell_calls: AtomicUsize,
+        commands: Mutex<Vec<GuestExecRequest>>,
         write_calls: AtomicUsize,
         read_bytes: Mutex<Vec<u8>>,
         shell_response: Mutex<GuestExecResponse>,
@@ -101,6 +102,7 @@ mod tests {
                 screenshot_calls: AtomicUsize::new(0),
                 gui_calls: AtomicUsize::new(0),
                 shell_calls: AtomicUsize::new(0),
+                commands: Mutex::new(vec![]),
                 write_calls: AtomicUsize::new(0),
                 read_bytes: Mutex::new(b"hello from guest".to_vec()),
                 shell_response: Mutex::new(GuestExecResponse {
@@ -156,10 +158,13 @@ mod tests {
 
         fn exec_guest_command(
             &self,
-            _req: &GuestExecRequest,
+            req: &GuestExecRequest,
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<GuestExecResponse, VmError>> {
             self.shell_calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut calls) = self.commands.lock() {
+                calls.push(req.clone());
+            }
             let delay = self.shell_delay;
             let resp = match self.shell_response.lock() {
                 Ok(guard) => Ok(guard.clone()),
@@ -383,7 +388,7 @@ mod tests {
         let data = json!({"category":"Place","measure":"Volume","source":"https://example.org/data","rows":[["One","10"],["Two","8"],["Three","3"]]});
         let book = |path: &str| {
             make_proposal(
-                "guest_sheet_create",
+                "guest_sheet_open",
                 vec![
                     ("path", json!(path)),
                     ("desktop_id", json!("system:book")),
@@ -397,7 +402,27 @@ mod tests {
                 vec![("label", json!("Show graph")), ("handle", json!(handle))],
             )
         };
-        for p in [book("fresh.ods"), input(&"c".repeat(64))] {
+        let gesture = |input| {
+            make_proposal(
+                "guest_sheet_input",
+                vec![
+                    ("path", json!("fresh.gnumeric")),
+                    ("desktop_id", json!("system:book")),
+                    ("window", json!("0x34")),
+                    ("pid", json!(74)),
+                    ("input", input),
+                ],
+            )
+        };
+        for p in [
+            book("fresh.ods"),
+            book("fresh.gnumeric"),
+            input(&"c".repeat(64)),
+            gesture(json!({"action":"paste","series":data})),
+            gesture(json!({"action":"drag","bounds":[10,11,150,220]})),
+            gesture(json!({"action":"fill","handle":"c".repeat(64)})),
+            gesture(json!({"action":"confirm","handle":"a".repeat(64)})),
+        ] {
             assert!(matches!(
                 PolicyEngine::evaluate(&ctx, &task, &step, &p),
                 PolicyDecision::RequiresApproval { .. }
@@ -407,7 +432,21 @@ mod tests {
                 p.tool_name
             );
         }
-        for p in [book("../escape.ods"), book("foo.xlsm"), input("bad")] {
+        let mut legacy = book("fresh.ods");
+        legacy.tool_name = "guest_sheet_create".into();
+        assert!(matches!(
+            PolicyEngine::evaluate(&ctx, &task, &step, &legacy),
+            PolicyDecision::Denied { .. }
+        ));
+        for p in [
+            book("../escape.ods"),
+            book("foo.xlsm"),
+            book("../a.gnumeric"),
+            input("bad"),
+            gesture(json!({"action":"paste","text":"=1"})),
+            gesture(json!({"action":"drag","bounds":[-1,0,200,100]})),
+            gesture(json!({"action":"fill","handle":"a".repeat(64),"text":"./secret"})),
+        ] {
             assert!(GuestToolRequest::from_authorized_call(&authorize_direct(&ctx, &p)?).is_err());
         }
         Ok(())
@@ -610,6 +649,44 @@ mod tests {
                 ..
             } if dir.as_str() == "project/sub"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sheet_launch_passes_no_document_and_never_writes_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = Arc::new(MockBackend::new());
+        let executor = GuestToolExecutor::new(backend.clone())
+            .with_observation_config(Duration::from_millis(200), 4096);
+        let ctx = PolicyContext::with_standard_guest_capabilities();
+        let request = make_proposal(
+            "guest_sheet_open",
+            vec![
+                ("desktop_id", json!("system:graphical-grid")),
+                ("path", json!("readings.gnumeric")),
+                (
+                    "series",
+                    json!({"category":"Sample","measure":"Count","source":"https://example.org/table","rows":[["Red","8"],["Green","3"],["Blue","1"]]}),
+                ),
+            ],
+        );
+        let result = executor
+            .execute(&PlanStepId::new("open")?, authorize_direct(&ctx, &request)?)
+            .await;
+        assert_eq!(result.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(backend.write_calls.load(Ordering::SeqCst), 0);
+        let calls = backend.commands.lock().map_err(|_| "poisoned")?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].command, "setsid");
+        assert_eq!(
+            calls[0].args,
+            [
+                "-f",
+                "gio",
+                "launch",
+                "/usr/share/applications/graphical-grid.desktop"
+            ]
+        );
         Ok(())
     }
 

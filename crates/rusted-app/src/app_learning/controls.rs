@@ -24,11 +24,17 @@ impl Control {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct Field {
+    pub(crate) value: String,
+    pub(crate) handle: String,
+}
+#[derive(Deserialize)]
 pub(crate) struct Panel {
     window: String,
     pid: u32,
     controls: Vec<Control>,
     labels: Vec<String>,
+    pub(crate) field: Option<Field>,
 }
 impl Panel {
     pub(crate) async fn scan(vm: &dyn GuestRuntimeClient, window: &Window) -> Option<Self> {
@@ -52,7 +58,7 @@ impl Panel {
                 && c.handle.len() == 64
                 && c.handle.bytes().all(|b| b.is_ascii_hexdigit())
         });
-        (!panel.controls.is_empty()).then_some(panel)
+        (!panel.controls.is_empty() || panel.field.is_some()).then_some(panel)
     }
 
     /// Preserve defaults when the task does not ask for a particular
@@ -99,7 +105,9 @@ impl Panel {
                         | "customize"
                 )
             });
+            let choice = c.role == "table cell";
             !unrelated
+                && (!choice || (modal && !c.checked && goal.split_whitespace().any(|s| s == label)))
                 && !used.iter().any(|(handle, _)| handle == &c.handle)
                 && (!modal || !setting || goal.contains(&label))
         });
@@ -134,6 +142,55 @@ impl Panel {
         if self.controls.iter().any(explicit) {
             self.controls.retain(explicit);
         }
+    }
+
+    pub(crate) fn choose_setting(&mut self, goal: &str) {
+        let choice = |c: &Control| {
+            c.role == "table cell"
+                && super::words(goal)
+                    .split_whitespace()
+                    .any(|w| w == super::words(&c.label))
+        };
+        if self.controls.iter().any(choice) {
+            self.controls.retain(choice);
+        }
+    }
+
+    /// Reformat the *same* live candidates when a model repeats a stale
+    /// label. Numbers are local to this observation and never persisted.
+    pub(crate) fn numbered(&self) -> (String, ToolDefinition) {
+        let choices: Vec<_> = self
+            .controls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{} = {:?}", i + 1, c.label))
+            .collect();
+        let numbers: Vec<_> = (1..=choices.len()).map(|n| n.to_string()).collect();
+        (
+            choices.join(", "),
+            ToolDefinition::new(
+                ACTIVATE,
+                "Choose one current control by number.",
+                json!({
+                    "type":"object","properties":{"option":{"type":"string","enum":numbers}},"required":["option"],"additionalProperties":false
+                }),
+            ),
+        )
+    }
+
+    pub(crate) fn bind_number(&self, call: &mut ToolProposal) -> Option<String> {
+        if call.tool_name != ACTIVATE || call.arguments.len() != 1 {
+            return None;
+        }
+        let value = call.arguments.get("option")?.as_str()?;
+        let index = value.parse::<usize>().ok()?;
+        if value != index.to_string() {
+            return None;
+        }
+        let c = self.controls.get(index.checked_sub(1)?)?;
+        call.arguments.remove("option");
+        call.arguments.insert("label".into(), json!(c.label));
+        self.bind(call)
     }
 
     pub(crate) fn definition(&self) -> ToolDefinition {
@@ -190,6 +247,59 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_label_reselection_binds_only_to_a_live_option() -> Result<(), String> {
+        let data = json!({"window":"0x9","pid":10,"labels":[],"controls":[
+            {"role":"push button","label":"Leave","handle":"1".repeat(64)},
+            {"role":"push button","label":"Commit","handle":"2".repeat(64)}
+        ]})
+        .to_string();
+        let p = Panel::parse(&data, "0x9", 10).ok_or("No panel")?;
+        let mut call = ToolProposal {
+            schema_version: 1,
+            tool_name: ACTIVATE.into(),
+            arguments: [("label".into(), json!("Previous"))].into(),
+        };
+        assert!(p.bind(&mut call).is_none());
+        let (context, tool) = p.numbered();
+        assert!(!context.contains("Previous"));
+        assert_eq!(
+            tool.parameters_schema["properties"]["option"]["enum"],
+            json!(["1", "2"])
+        );
+        for bad in ["0", "3", "-1", "01", "Previous"] {
+            call.arguments = [("option".into(), json!(bad))].into();
+            assert!(p.bind_number(&mut call).is_none());
+        }
+        call.arguments = [("option".into(), json!("2"))].into();
+        assert!(p.bind_number(&mut call).is_some());
+        assert_eq!(call.arguments["label"], "Commit");
+        assert_eq!(call.arguments["handle"], "2".repeat(64));
+        assert!(!call.arguments.contains_key("option"));
+        Ok(())
+    }
+    #[test]
+    fn only_relevant_unselected_options_survive_a_dialog_scan() -> Result<(), String> {
+        let payload = json!({"window":"0x9","pid":44,"labels":[],"controls":[
+            {"role":"table cell","label":"Amber","checked":true,"handle":"1".repeat(64)},
+            {"role":"table cell","label":"Sage","handle":"2".repeat(64)},
+            {"role":"table cell","label":"Cobalt","handle":"3".repeat(64)},
+            {"role":"push button","label":"Proceed","handle":"4".repeat(64)}
+        ]})
+        .to_string();
+        let dialog = |goal: &str| -> Result<_, String> {
+            let mut result = Panel::parse(&payload, "0x9", 44)
+                .and_then(|p| p.remaining(&[], goal, true))
+                .ok_or("no panel")?;
+            result.choose_setting(goal);
+            Ok(result.definition().parameters_schema["properties"]["label"]["enum"].clone())
+        };
+        assert_eq!(dialog("Make a sage heading")?, json!(["Sage"]));
+        assert_eq!(dialog("Make an amber heading")?, json!(["Proceed"]));
+        assert_eq!(dialog("Create a document")?, json!(["Proceed"]));
+        Ok(())
+    }
+
     #[test]
     fn preserve_dialog_defaults_and_hide_consumed_controls() -> Result<(), String> {
         let data = json!({"window":"0x4","pid":9,"controls":[

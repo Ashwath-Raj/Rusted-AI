@@ -7,16 +7,17 @@ use crate::{
     app_learning::controls::{ACTIVATE, Panel},
     discovery::Decision,
 };
-use rusted_tools::workbook::{Series, numeric};
+use rusted_tools::workbook::{Input, Series, numeric, valid_path};
 use rusted_types::{
     ImageInput, InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole,
     ToolChoiceMode, ToolDefinition, ToolExecutionResult, learning::LayoutCheck,
 };
-use rusted_vm::{GuestRuntimeClient, sha256_hex};
+use rusted_vm::GuestRuntimeClient;
 use serde_json::json;
 use tokio::time::{Duration, sleep, timeout};
 
-pub(super) const CREATE: &str = "guest_sheet_create";
+pub(super) const OPEN_GRID: &str = "guest_sheet_open";
+pub(super) const INPUT: &str = "guest_sheet_input";
 pub(super) const VERIFY: &str = "guest_sheet_verify";
 const SHOT: &str = "guest_screenshot";
 
@@ -156,6 +157,77 @@ fn read_rows(page: &str, url: &str) -> Vec<Series> {
     output
 }
 
+// Estimate the live cell lattice from long separators, independent of theme
+// spacing, window offset and toolbar height. Keep the pasted columns clear.
+fn blank_region(image: &image::RgbImage, origin: (i32, i32)) -> Option<[i32; 4]> {
+    fn run(lines: Vec<u32>, minimum: u32) -> Vec<u32> {
+        let mut best = vec![];
+        let mut current: Vec<u32> = vec![];
+        for p in lines {
+            let n = current.len();
+            if n > 0 && p - current[n - 1] < minimum {
+                continue;
+            }
+            if n >= 2 && (p - current[n - 1]).abs_diff(current[n - 1] - current[n - 2]) > 1 {
+                if n > best.len() {
+                    best = current.clone();
+                }
+                current.drain(..n - 1);
+            }
+            current.push(p);
+        }
+        if current.len() > best.len() {
+            current
+        } else {
+            best
+        }
+    }
+    let (w, h) = image.dimensions();
+    let edge = |x, y| {
+        let [r, g, b] = image.get_pixel(x, y).0;
+        r.abs_diff(g) < 10 && g.abs_diff(b) < 10 && (120..246).contains(&g)
+    };
+    let rows = run(
+        (0..h)
+            .filter(|&y| (0..w).filter(|&x| edge(x, y)).count() > w as usize / 2)
+            .collect(),
+        10,
+    );
+    if rows.len() < 9 {
+        return None;
+    }
+    let top = rows[0];
+    let bottom = *rows.last()?;
+    let cols = run(
+        (0..w)
+            .filter(|&x| {
+                (top..bottom).filter(|&y| edge(x, y)).count() > (bottom - top) as usize * 3 / 4
+            })
+            .collect(),
+        28,
+    );
+    if cols.len() < 6 {
+        return None;
+    }
+    let pitch = cols[1] - cols[0];
+    let left = cols[2] + pitch / 2;
+    let right = (*cols.last()?).checked_sub(pitch / 6)?;
+    let y1 = rows[1];
+    let y2 = rows[rows.len() - 2];
+    if right <= left + 210
+        || y2 <= y1 + 110
+        || (y1..y2).any(|y| (left..right).any(|x| image.get_pixel(x, y).0.iter().all(|v| *v < 100)))
+    {
+        return None;
+    }
+    Some([
+        origin.0 + left as i32,
+        origin.1 + y1 as i32,
+        origin.0 + right as i32,
+        origin.1 + y2 as i32,
+    ])
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -171,7 +243,14 @@ pub(super) struct Sheet {
     phase: Phase,
     choices: Vec<Series>,
     selected: Option<Series>,
-    original: String,
+    document: Option<String>,
+    pasted: bool,
+    placed: bool,
+    requested_object: bool,
+    filled: bool,
+    confirmed: bool,
+    input: Option<Input>,
+    workspace: String,
     pid: Option<u32>,
     panel: Option<Panel>,
     context: String,
@@ -196,7 +275,7 @@ impl Sheet {
         &self,
         vm: &dyn GuestRuntimeClient,
         apps: Option<&apps::Inventory>,
-        path: &str,
+        _path: &str,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
         if self.phase != Phase::Await {
@@ -208,9 +287,9 @@ impl Sheet {
         let mut stop = cancel.clone();
         let ready = async {
             loop {
-                if entry.sheet_focus(vm, path).await.is_some() {
+                if entry.sheet_focus(vm, "").await.is_some() {
                     sleep(Duration::from_millis(1400)).await;
-                    if entry.sheet_focus(vm, path).await.is_some() {
+                    if entry.sheet_focus(vm, "").await.is_some() {
                         return;
                     }
                 }
@@ -225,6 +304,7 @@ impl Sheet {
 
     pub(super) fn configure(&self, r: &Research, req: &mut InferenceRequest) {
         let mut prompt = format!("Task: {}\n", r.goal);
+        let mut alternative = None;
         let tool = match self.phase {
             Phase::Choose => {
                 let entries = r
@@ -234,7 +314,12 @@ impl Sheet {
                     .unwrap_or_default();
                 let ids: Vec<_> = entries.iter().map(|e| &e.id).collect();
                 let mut series = vec![];
-                prompt.push_str(&format!("Installed spreadsheet handlers: {}. Choose the numeric series most relevant to the requested chart from the observed table and a new simple filename ending in .ods. Literal source data follows:\n",apps::Inventory::describe(entries)));
+                let formats = entries
+                    .iter()
+                    .filter_map(|e| e.extension)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                prompt.push_str(&format!("Installed spreadsheet handlers: {}. Choose the numeric series most relevant to the requested chart from the observed table and a new simple filename with the handler's extension ({formats}). Literal source data follows:\n",apps::Inventory::describe(entries)));
                 for (i, s) in self.choices.iter().enumerate() {
                     let id = (i + 1).to_string();
                     prompt.push_str(&format!(
@@ -246,10 +331,10 @@ impl Sheet {
                     series.push(id);
                 }
                 Some(ToolDefinition::new(
-                    CREATE,
-                    "Create a new data-only spreadsheet from a selected observed series and open it for editing.",
+                    OPEN_GRID,
+                    "Open a blank graphical spreadsheet and select a source series and prospective save name. No data is entered or saved.",
                     json!({
-                        "type":"object","properties":{"desktop_id":{"type":"string","enum":ids},"path":{"type":"string","description":"Short bare filename using letters, digits, hyphen or underscore and .ods"},"series_id":{"type":"string","enum":series}},"required":["desktop_id","path","series_id"]
+                        "type":"object","properties":{"desktop_id":{"type":"string","enum":ids},"path":{"type":"string","description":"Short bare filename using letters, digits, hyphen or underscore and a supported extension"},"series_id":{"type":"string","enum":series}},"required":["desktop_id","path","series_id"]
                     }),
                 ))
             }
@@ -264,25 +349,64 @@ impl Sheet {
                 ))
             }
             Phase::Work => {
-                let Some(panel) = &self.panel else {
-                    return;
-                };
-                if self.visible {
-                    prompt = format!(
-                        "The requested graph and data are now visible in {}. The file on disk is unchanged. The only remaining objective is to save the current document in place without further edits. {}",
-                        r.path,
-                        panel.context()
-                    );
+                // Keep earlier labels out of the current action vocabulary.
+                prompt.push_str(&format!("Current window: {}. ", self.context));
+                let mut input_tool = None;
+                if let Some(input) = &self.input {
+                    prompt.push_str(&format!("Selected destination: {}. ", r.path));
+                    let (action, description) = match input {
+                        Input::Paste { .. } => (
+                            "paste",
+                            "Paste the approved table into the blank grid using the guest clipboard.",
+                        ),
+                        Input::Drag { .. } => (
+                            "drag",
+                            "Draw a rectangle in the empty grid beside the table to place a pending object.",
+                        ),
+                        Input::Fill { .. } => (
+                            "fill",
+                            "Replace the focused filename with the approved workspace destination.",
+                        ),
+                        Input::Confirm { .. } => (
+                            "confirm",
+                            "Accept the verified workspace destination using the dialog's default key.",
+                        ),
+                    };
+                    prompt.push_str(&format!("Available GUI input {action}: {description} "));
+                    input_tool = Some(ToolDefinition::new(
+                        INPUT,
+                        description,
+                        json!({"type":"object","properties":{"action":{"type":"string","enum":[action]}},"required":["action"],"additionalProperties":false}),
+                    ));
+                }
+                if let Some(panel) = &self.panel {
+                    let status = if self.visible {
+                        "The chart is visible. Preserve it and save the document."
+                    } else if self.pasted {
+                        "The table was pasted. No graph has been confirmed yet."
+                    } else {
+                        "The document is empty."
+                    };
+                    let goal = if self.requested_object && !self.visible {
+                        "Complete the pending chart with the chosen settings."
+                    } else {
+                        status
+                    };
+                    alternative = input_tool;
+                    if r.attempts > 0 {
+                        let (choices, definition) = panel.numbered();
+                        prompt.push_str(&format!("{goal} Only these controls are enabled here: {choices}. Select the number for the relevant action."));
+                        Some(definition)
+                    } else {
+                        prompt.push_str(&format!("{goal} Prefer completing dialogs with suitable defaults. Avoid unrelated changes. {} Choose one exact available label.",panel.context()));
+                        if let Some(label) = self.hint(r) {
+                            prompt.push_str(&format!(" Previously verified control still available here: {label:?}. Decide if appropriate."));
+                        }
+                        Some(panel.definition())
+                    }
                 } else {
-                    prompt.push_str(&format!("The workbook contains the researched table. The file on disk still has no chart. Completed actions in order: {:?}. Current window: {}. {} Choose the next control for completing and saving the chart. Dismiss unrelated information dialogs. For a relevant dialog, accept suitable defaults without exploring other options. Avoid unrelated changes.",self.used.iter().map(|(_,label)|label).collect::<Vec<_>>(),self.context,panel.context()));
+                    input_tool
                 }
-                if r.attempts > 0 {
-                    prompt.push_str(" The last proposal was unavailable. Choose only from the exact available labels.");
-                }
-                if let Some(label) = self.hint(r) {
-                    prompt.push_str(&format!(" Previously verified control still available here: {label:?}. Decide if appropriate."));
-                }
-                Some(panel.definition())
             }
             Phase::Verify => {
                 prompt
@@ -312,7 +436,10 @@ impl Sheet {
             user,
         ];
         req.tool_choice = tool.as_ref().map(|t| ToolChoiceMode::Named(t.name.clone()));
-        req.tools = tool.into_iter().collect();
+        if alternative.is_some() {
+            req.tool_choice = Some(ToolChoiceMode::Required);
+        }
+        req.tools = tool.into_iter().chain(alternative).collect();
         req.sampling.max_tokens = req.sampling.max_tokens.min(170);
         req.sampling.temperature = 0.1;
     }
@@ -383,11 +510,15 @@ impl Research {
             let selected = sheet.selected.as_ref().ok_or("Missing series")?;
             let labels = visual_match(&r.content, selected);
             if sheet.phase == Phase::Inspect {
-                sheet.visible = labels.is_some();
+                sheet.visible = labels.is_some() && sheet.input.is_none();
+                if !sheet.visible && sheet.input.is_some() {
+                    sheet.panel = None;
+                }
                 if sheet.visible
                     && let Some(panel) = &mut sheet.panel
                 {
                     panel.prefer_explicit(&self.goal);
+                    sheet.input = None;
                 }
                 sheet.phase = Phase::Work;
                 return Ok(Decision::Inspect(
@@ -419,7 +550,7 @@ impl Research {
                 .unwrap_or_default()
         };
         match sheet.phase {
-            Phase::Choose if call.tool_name == CREATE && call.arguments.len() == 3 => {
+            Phase::Choose if call.tool_name == OPEN_GRID && call.arguments.len() == 3 => {
                 let id = arg("series_id");
                 let index = id
                     .parse::<usize>()
@@ -429,25 +560,32 @@ impl Research {
                 let selected = sheet.choices.get(index).ok_or("Unobserved series")?;
                 let apps = self.apps.as_mut().ok_or("No registered applications")?;
                 let path = arg("path");
-                if !apps.select_call(CREATE, arg("desktop_id"))
-                    || !path.ends_with(".ods")
-                    || path.len() > 64
-                    || !path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    || !path.starts_with(|c: char| c.is_ascii_alphanumeric())
+                if !apps.select_call(OPEN_GRID, arg("desktop_id"))
+                    || !valid_path(path)
+                    || apps.editor.as_ref().and_then(|e| e.extension)
+                        != path.rsplit_once('.').map(|(_, ext)| ext)
                     || !vacant(vm, path).await
                 {
                     return Err("Unapproved handler or occupied spreadsheet path".into());
                 }
                 self.path = path.to_string();
-                sheet.original = sha256_hex(&selected.encode()?);
+                sheet.workspace = query(vm, "pwd", &[])
+                    .await
+                    .ok_or("Missing guest workspace")?
+                    .trim()
+                    .to_string();
+                if !sheet.workspace.starts_with('/')
+                    || sheet.workspace.len() > 125
+                    || sheet.workspace.chars().any(char::is_control)
+                {
+                    return Err("Invalid guest workspace".into());
+                }
                 sheet.selected = Some(selected.clone());
                 call.arguments.remove("series_id");
                 call.arguments.insert("series".into(), json!(selected));
             }
             Phase::Await if call.tool_name == SHOT && call.arguments.is_empty() => {}
-            Phase::Work if call.tool_name == ACTIVATE => {
+            Phase::Work if matches!(call.tool_name.as_str(), ACTIVATE | INPUT) => {
                 let win = self.window.as_ref().ok_or("No current application")?;
                 let entry = self
                     .apps
@@ -455,15 +593,51 @@ impl Research {
                     .and_then(|a| a.editor.as_ref())
                     .ok_or("Missing registered application")?;
                 let focus = entry
-                    .sheet_focus(vm, &self.path)
+                    .sheet_focus(vm, "")
                     .await
                     .ok_or("Application focus lost")?;
-                if focus.0 != win.id || focus.1 != win.pid || sheet.used.len() >= 10 {
+                if focus.0 != win.id
+                    || focus.1 != win.pid
+                    || sheet.used.len() >= 16
+                    || !vacant(vm, &self.path).await
+                {
                     return Err("Workbook changed or input budget exhausted".into());
                 }
-                let label = arg("label").to_owned();
-                let matches_hint = prior_label.as_ref() == Some(&label);
-                let Some(digest) = sheet.panel.as_ref().and_then(|p| p.bind(call)) else {
+                if call.tool_name == INPUT {
+                    let input = sheet.input.as_ref().ok_or("No observed GUI input")?;
+                    let bound = json!(input);
+                    if call.arguments.len() != 1 || Some(arg("action")) != bound["action"].as_str()
+                    {
+                        return Err("Input not available".into());
+                    }
+                    let action = arg("action").to_owned();
+                    match input {
+                        Input::Paste { .. } => sheet.pasted = true,
+                        Input::Drag { .. } => sheet.placed = true,
+                        Input::Fill { .. } => sheet.filled = true,
+                        Input::Confirm { .. } => sheet.confirmed = true,
+                    }
+                    sheet.used.push((action.clone(), action));
+                    call.arguments.clear();
+                    for (key, value) in [
+                        ("input", bound),
+                        ("desktop_id", json!(entry.id)),
+                        ("path", json!(self.path)),
+                        ("window", json!(win.id)),
+                        ("pid", json!(win.pid)),
+                    ] {
+                        call.arguments.insert(key.into(), value);
+                    }
+                    self.actions.push(action_for(call, win.stamp.clone()));
+                    return Ok(Decision::Dispatch);
+                }
+                let Some(digest) = sheet.panel.as_ref().and_then(|p| {
+                    if self.attempts == 0 {
+                        p.bind(call)
+                    } else {
+                        p.bind_number(call)
+                    }
+                }) else {
                     self.attempts += 1;
                     return if self.attempts <= 2 {
                         Ok(Decision::Inspect(
@@ -473,12 +647,20 @@ impl Research {
                         Err("No eligible control chosen".into())
                     };
                 };
+                let label = call.arguments["label"]
+                    .as_str()
+                    .ok_or("Missing selected label")?
+                    .to_owned();
+                let matches_hint = prior_label.as_ref() == Some(&label);
                 let key = call.arguments["handle"]
                     .as_str()
                     .ok_or("Invalid control")?
                     .to_owned();
                 if sheet.used.iter().any(|(old, _)| old == &key) {
                     return Err("Repeated input refused".into());
+                }
+                if !focus.3 && sheet.pasted && !sheet.visible {
+                    sheet.requested_object = true;
                 }
                 sheet.used.push((key, label));
                 let mut step = action_for(call, win.stamp.clone());
@@ -518,7 +700,7 @@ impl Research {
     ) -> Result<(), String> {
         let sheet = self.sheet.as_mut().ok_or("Missing workbook session")?;
         match result.tool_name.as_str() {
-            CREATE => {
+            OPEN_GRID => {
                 sheet.phase = Phase::Await;
             }
             VERIFY => {
@@ -528,7 +710,7 @@ impl Research {
                     .ok_or("Missing workbook proof")?;
                 sheet.phase = Phase::Visual;
             }
-            SHOT | ACTIVATE => {
+            SHOT | ACTIVATE | INPUT => {
                 let shot = frame.ok_or("Missing application image")?;
                 let entry = self
                     .apps
@@ -536,42 +718,115 @@ impl Research {
                     .and_then(|a| a.editor.as_ref())
                     .ok_or("Missing document handler")?;
                 let (id, pid, title, modal) = entry
-                    .sheet_focus(vm, &self.path)
+                    .sheet_focus(vm, if sheet.confirmed { &self.path } else { "" })
                     .await
                     .ok_or("No bound document window")?;
-                let win = measure(vm, shot, false).await?;
-                if id != win.id || pid != win.pid || sheet.pid.is_some_and(|p| p != pid) {
+                let mut win = super::inspect(vm, shot)
+                    .await
+                    .ok_or("Missing focused window")?;
+                if id != win.id
+                    || pid != win.pid
+                    || sheet.pid.is_some_and(|p| p != pid)
+                    || (!modal && sheet.document.as_ref().is_some_and(|doc| doc != &id))
+                {
                     return Err("Unexpected process or window change".into());
                 }
                 sheet.pid = Some(pid);
-                let hash = query(vm, "sha256sum", &["--", &self.path])
-                    .await
-                    .ok_or("Document disappeared")?;
-                let unchanged = hash.split_whitespace().next() == Some(&sheet.original);
-                if unchanged {
-                    sheet.context =
-                        format!("{} {title}", if modal { "Dialog" } else { "Document" });
-                    sheet.panel = Some(
-                        Panel::scan(vm, &win)
-                            .await
-                            .and_then(|panel| panel.remaining(&sheet.used, &self.goal, modal))
-                            .ok_or("No unused, unambiguous controls found in document")?,
-                    );
-                    // After returning to the document, inspect the live image
-                    // independently of the bytes on disk. A visible unsaved
-                    // change must not be mistaken for a missing operation.
-                    sheet.phase = if !modal && result.tool_name == ACTIVATE {
-                        Phase::Inspect
-                    } else {
-                        Phase::Work
-                    };
-                } else if modal || result.tool_name == SHOT {
-                    return Err("Document unexpectedly modified".into());
-                } else {
-                    sheet.panel = None;
-                    sheet.phase = Phase::Verify;
+                if !modal {
+                    sheet.document = Some(id);
                 }
-                self.shot = Some(client_region(shot, &win, false)?);
+                // The bottom of a native file chooser can be below the display.
+                // Its focused field is validated separately. Never infer a click
+                // position or reuse a layout from an incomplete window.
+                if modal && sheet.visible {
+                    let (x, y) = win.origin;
+                    if x < 0 || y < 0 {
+                        return Err("Off-screen file dialog".into());
+                    }
+                    win.stamp.size.0 = win
+                        .stamp
+                        .size
+                        .0
+                        .min(win.stamp.display.0.saturating_sub(x as u32));
+                    win.stamp.size.1 = win
+                        .stamp
+                        .size
+                        .1
+                        .min(win.stamp.display.1.saturating_sub(y as u32));
+                    if win.stamp.size.0 < 150 || win.stamp.size.1 < 90 {
+                        return Err("No visible file field".into());
+                    }
+                } else {
+                    win = measure(vm, shot, false).await?;
+                }
+                let image = client_region(shot, &win, false)?;
+                sheet.context = format!("{} {title}", if modal { "Dialog" } else { "Document" });
+                sheet.input = None;
+                sheet.panel = None;
+                sheet.phase = Phase::Work;
+                if sheet.confirmed {
+                    if modal || !sheet.visible || vacant(vm, &self.path).await {
+                        return Err("Save not confirmed by document and disk".into());
+                    }
+                    sheet.phase = Phase::Verify;
+                } else {
+                    if !vacant(vm, &self.path).await {
+                        return Err("Unexpected file before reviewed save".into());
+                    }
+                    let mut panel = Panel::scan(vm, &win)
+                        .await
+                        .ok_or("Missing accessible controls")?;
+                    if let Some(field) = &panel.field {
+                        if !sheet.visible || !modal {
+                            return Err("Unexpected file chooser".into());
+                        }
+                        let handle = field.handle.clone();
+                        sheet
+                            .context
+                            .push_str(&format!(" Current name: {:?}", field.value));
+                        sheet.input = Some(if sheet.filled {
+                            if field.value != format!("{}/{}", sheet.workspace, self.path) {
+                                return Err("File chooser changed the approved destination".into());
+                            }
+                            Input::Confirm { handle }
+                        } else {
+                            Input::Fill { handle }
+                        });
+                    } else if !modal && !sheet.pasted {
+                        sheet.input = Some(Input::Paste {
+                            series: Box::new(sheet.selected.clone().ok_or("No selected table")?),
+                        });
+                    } else {
+                        if sheet.filled || (modal && sheet.visible) {
+                            return Err("Save field unavailable".into());
+                        }
+                        panel = panel
+                            .remaining(&sheet.used, &self.goal, modal)
+                            .ok_or("No eligible controls")?;
+                        if modal {
+                            panel.choose_setting(&self.goal);
+                        } else if !sheet.requested_object {
+                            panel.prefer_explicit(
+                                &words(&self.goal)
+                                    .into_iter()
+                                    .filter(|s| s != "save")
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            );
+                        }
+                        if !modal && sheet.requested_object {
+                            sheet.phase = Phase::Inspect;
+                            if !sheet.placed
+                                && let Some(bounds) =
+                                    blank_region(&super::decode(&image)?, win.origin)
+                            {
+                                sheet.input = Some(Input::Drag { bounds });
+                            }
+                        }
+                        sheet.panel = Some(panel);
+                    }
+                }
+                self.shot = Some(image);
                 self.window = Some(win);
             }
             _ => return Err("Unexpected workbook observation".into()),
@@ -584,6 +839,28 @@ impl Research {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placement_tracks_the_measured_grid_and_avoids_occupied_space() -> Result<(), String> {
+        let mut image = image::RgbImage::from_pixel(900, 510, image::Rgb([255; 3]));
+        for (x, y, p) in image.enumerate_pixels_mut() {
+            if (40..=850).contains(&x)
+                && (95..=475).contains(&y)
+                && ((x - 40) % 90 == 0 || (y - 95) % 19 == 0)
+            {
+                *p = image::Rgb([202; 3]);
+            }
+        }
+        let rect = blank_region(&image, (0, 0)).ok_or("Expected a usable grid")?;
+        assert!(rect[0] > 220 && rect[2] < 850 && rect[1] > 95 && rect[3] < 475);
+        assert_eq!(
+            blank_region(&image, (20, 80)),
+            Some([rect[0] + 20, rect[1] + 80, rect[2] + 20, rect[3] + 80])
+        );
+        image.put_pixel(490, 300, image::Rgb([5; 3]));
+        assert!(blank_region(&image, (0, 0)).is_none());
+        Ok(())
+    }
+
     #[test]
     fn source_order_and_exact_metric_are_bound_to_the_file() {
         let text = "A table\nRank\tRegion\tVolume (L)\tDepth (m)\n1\tEast\t4,000\t2.4\n2\tSouth\t3,400\t3\n3\tNorth\t2,001\t1\nFootnote";

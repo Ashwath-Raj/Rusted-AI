@@ -116,6 +116,11 @@ fn run() -> Option<Value> {
     let request = match args.as_slice() {
         [] => None,
         [action, handle] if action == "activate" && handle.len() == 64 => Some(handle),
+        [action, handle, _]
+            if matches!(action.as_str(), "fill" | "confirm") && handle.len() == 64 =>
+        {
+            Some(handle)
+        }
         _ => return None,
     };
     let start = Instant::now();
@@ -171,6 +176,9 @@ fn run() -> Option<Value> {
     let [(bus, root)] = roots.as_slice() else {
         return None;
     };
+    let kind = call(&addr, bus, root, ACCESS, "GetRoleName", &[])?;
+    let chooser = kind == "file chooser";
+    let mut field = Value::Null;
     let mut queue = VecDeque::from([(root.clone(), 0)]);
     let mut seen = HashSet::new();
     let mut controls = vec![];
@@ -186,10 +194,93 @@ fn run() -> Option<Value> {
         let Some(Value::String(role)) = get("GetRoleName") else {
             continue;
         };
-        // Never walk virtual tables, document text or web page descendants.
+        // Small option lists inside dialogs can expose their items as table
+        // cells. Never enumerate virtual grids or a file chooser's files.
+        if role == "table"
+            && kind == "dialog"
+            && get("GetState").as_ref().is_some_and(enabled)
+            && let Some(count) = call(
+                &addr,
+                bus,
+                &path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &["ss", ACCESS, "ChildCount"],
+            )
+            .and_then(|v| v["data"].as_u64())
+            && (1..=64).contains(&count)
+            && depth < 12
+        {
+            for (owner, child) in children(&addr, bus, &path) {
+                if owner == *bus {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+            continue;
+        }
+        if chooser
+            && role == "text"
+            && let Some(state) = get("GetState").filter(enabled)
+            && state_bit(&state, 12)
+            && state_bit(&state, 7)
+        {
+            let value = call(
+                &addr,
+                bus,
+                &path,
+                "org.a11y.atspi.Text",
+                "GetText",
+                &["ii", "0", "256"],
+            )?;
+            let text = value.as_str()?;
+            if text.is_empty() || text.len() > 220 || text.chars().any(char::is_control) {
+                continue;
+            }
+            let handle = digest(&f, bus, &path, &role, text);
+            if request == Some(&handle) {
+                let [action, _, file] = args.as_slice() else {
+                    return None;
+                };
+                let absolute = std::env::current_dir().ok()?.join(file);
+                let target = absolute.to_str()?;
+                if file.len() > 80
+                    || !file.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    || !file
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    || absolute.symlink_metadata().is_ok()
+                    || focus()? != f
+                    || !state_bit(&get("GetState")?, 12)
+                {
+                    return None;
+                }
+                match action.as_str() {
+                    "fill" if text != target => {
+                        output("xdotool", &["key", "--clearmodifiers", "ctrl+a"])?;
+                        if focus()? != f {
+                            return None;
+                        }
+                        output(
+                            "xdotool",
+                            &["type", "--clearmodifiers", "--delay", "6", "--", target],
+                        )?;
+                    }
+                    "confirm" if text == target => {
+                        output("xdotool", &["key", "--clearmodifiers", "Return"])?;
+                    }
+                    _ => return None,
+                }
+                return Some(json!({"field":handle,"action":action}));
+            }
+            field = json!({"handle":handle,"value":text});
+            continue;
+        }
+        // Never walk document or web page descendants.
         if matches!(
             role.as_str(),
-            "frame"
+            "file chooser"
+                | "page tab"
+                | "frame"
                 | "window"
                 | "dialog"
                 | "alert"
@@ -222,7 +313,7 @@ fn run() -> Option<Value> {
                 | "toggle button"
                 | "menu"
                 | "menu item"
-                | "page tab"
+                | "table cell"
                 | "radio button"
                 | "check box"
                 | "label"
@@ -255,6 +346,29 @@ fn run() -> Option<Value> {
             }
             continue;
         }
+        if role == "table cell" && kind == "dialog" {
+            if !state_bit(&state, 22) {
+                continue;
+            }
+            let selected = state_bit(&state, 23);
+            let handle = digest(&f, bus, &path, &role, name);
+            if request == Some(&handle) {
+                if args.len() != 2 || selected || focus()? != f || !enabled(&get("GetState")?) {
+                    return None;
+                }
+                return (call(
+                    &addr,
+                    bus,
+                    &path,
+                    "org.a11y.atspi.Component",
+                    "GrabFocus",
+                    &[],
+                )? == true)
+                    .then_some(json!({"selected":handle}));
+            }
+            controls.push(json!({"label":name,"role":role,"handle":handle,"checked":selected}));
+            continue;
+        }
         let Some(Value::Array(actions)) = call(
             &addr,
             bus,
@@ -270,8 +384,46 @@ fn run() -> Option<Value> {
         }
         let handle = digest(&f, bus, &path, &role, name);
         if request == Some(&handle) {
-            if focus()? != f || !enabled(&get("GetState")?) {
+            if args.len() != 2 || focus()? != f || !enabled(&get("GetState")?) {
                 return None;
+            }
+            // Opening a blocking dialog from a toolkit action callback can
+            // stall its accessibility bus. Click the live on-screen button.
+            if kind == "frame" && role == "push button" {
+                let bounds = |node: &str| -> Option<[i64; 4]> {
+                    serde_json::from_value(call(
+                        &addr,
+                        bus,
+                        node,
+                        "org.a11y.atspi.Component",
+                        "GetExtents",
+                        &["u", "0"],
+                    )?)
+                    .ok()
+                };
+                let [x, y, w, h] = bounds(&path)?;
+                let [left, top, width, height] = bounds(root)?;
+                if w < 2
+                    || h < 2
+                    || x < left.max(0)
+                    || y < top.max(0)
+                    || x + w > left + width
+                    || y + h > top + height
+                    || focus()? != f
+                {
+                    return None;
+                }
+                output(
+                    "xdotool",
+                    &[
+                        "mousemove",
+                        &(x + w / 2).to_string(),
+                        &(y + h / 2).to_string(),
+                        "click",
+                        "1",
+                    ],
+                )?;
+                return Some(json!({"clicked":handle}));
             }
             let success = call(
                 &addr,
@@ -291,7 +443,7 @@ fn run() -> Option<Value> {
         return None;
     }
     Some(
-        json!({"window":format!("0x{:x}",f.window),"pid":f.pid,"controls":controls,"labels":labels}),
+        json!({"window":format!("0x{:x}",f.window),"pid":f.pid,"controls":controls,"labels":labels,"field":field}),
     )
 }
 fn main() {

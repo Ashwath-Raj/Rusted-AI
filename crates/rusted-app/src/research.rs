@@ -361,8 +361,8 @@ impl Research {
                 if self.sheet.is_some() {
                     return (
                         &e.name,
-                        sha256_hex(format!("web-chart/v1/{}/{}", b.id, e.id).as_bytes()),
-                        sheet::CREATE,
+                        sha256_hex(format!("web-chart-gui/v2/{}/{}", b.id, e.id).as_bytes()),
+                        sheet::OPEN_GRID,
                     );
                 }
                 return (

@@ -17,6 +17,7 @@ pub struct Entry {
     class: String,
     browser: bool,
     spreadsheet: bool,
+    pub(super) extension: Option<&'static str>,
 }
 impl Entry {
     fn parse(id: &str, text: &str) -> Option<Self> {
@@ -39,11 +40,8 @@ impl Entry {
         let browser =
             has("Categories=", "WebBrowser") && has("MimeType=", "x-scheme-handler/https");
         let editor = has("Categories=", "TextEditor") && has("MimeType=", "text/plain");
-        let spreadsheet = has("Categories=", "Spreadsheet")
-            && has(
-                "MimeType=",
-                "application/vnd.oasis.opendocument.spreadsheet",
-            );
+        let extension = rusted_tools::workbook::extension(get("MimeType=")?);
+        let spreadsheet = has("Categories=", "Spreadsheet") && extension.is_some();
         let terminal = get("Terminal=") == Some("true");
         if browser == (editor || spreadsheet) || terminal {
             return None;
@@ -76,6 +74,7 @@ impl Entry {
             class: class.into(),
             browser,
             spreadsheet,
+            extension,
         })
     }
 
@@ -176,9 +175,10 @@ impl Entry {
         let (class, owner) = properties(&main)?;
         if owner != pid
             || !self.matches(class)
-            || !title(&main)?
-                .split(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c))
-                .any(|s| s == path)
+            || (!path.is_empty()
+                && !title(&main)?
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c))
+                    .any(|s| s == path))
             || active(vm).await.as_deref() != Some(&id)
         {
             return None;
@@ -437,7 +437,7 @@ impl Inventory {
                 self.browser.is_some()
             }
             VISIT => self.browser.as_ref().is_some_and(|e| e.id == id),
-            OPEN | super::sheet::CREATE => {
+            OPEN | super::sheet::OPEN_GRID => {
                 self.editor = self.editors.iter().find(|a| a.id == id).cloned();
                 self.editor.is_some()
             }
@@ -470,7 +470,28 @@ pub(crate) async fn dispatch_ready(vm: &dyn GuestRuntimeClient, call: &ToolPropo
     match call.tool_name.as_str() {
         SEARCH | VISIT => entry.browser,
         OPEN => !entry.browser && !entry.spreadsheet && super::vacant(vm, path).await,
-        super::sheet::CREATE => entry.spreadsheet && super::vacant(vm, path).await,
+        super::sheet::OPEN_GRID | super::sheet::INPUT => {
+            if !entry.spreadsheet
+                || entry.extension != path.rsplit_once('.').map(|(_, s)| s)
+                || !super::vacant(vm, path).await
+            {
+                return false;
+            }
+            if call.tool_name == super::sheet::OPEN_GRID {
+                return true;
+            }
+            let Some((id, pid, _, modal)) = entry.sheet_focus(vm, "").await else {
+                return false;
+            };
+            let action = call
+                .arguments
+                .get("input")
+                .and_then(|v| v.get("action"))
+                .and_then(|v| v.as_str());
+            id == arg("window")
+                && call.arguments.get("pid") == Some(&serde_json::json!(pid))
+                && modal == matches!(action, Some("fill" | "confirm"))
+        }
         TYPE => entry.document(vm, path).await.is_some() && super::vacant(vm, path).await,
         _ => false,
     }

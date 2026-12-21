@@ -296,7 +296,10 @@ impl PolicyEngine {
                     requires_approval: false,
                 })
             }
-            "guest_sheet_verify" | "guest_sheet_create" | "guest_control_activate" => {
+            "guest_sheet_verify"
+            | "guest_sheet_input"
+            | "guest_sheet_open"
+            | "guest_control_activate" => {
                 let read = proposal.tool_name == "guest_sheet_verify";
                 let control = proposal.tool_name == "guest_control_activate";
                 if control {

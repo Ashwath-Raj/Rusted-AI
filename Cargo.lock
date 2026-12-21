@@ -6366,6 +6366,7 @@ dependencies = [
 name = "rusted-tools"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "roxmltree",
  "rusted-policy",
  "rusted-types",

@@ -107,7 +107,10 @@ impl Graph {
                 .steps
                 .iter()
                 .any(|s| matches!(s.as_str(), "guest_browser_open" | "guest_browser_open_in"));
-            let label = if w.steps.iter().any(|s| s == "guest_sheet_create")
+            let label = if w
+                .steps
+                .iter()
+                .any(|s| matches!(s.as_str(), "guest_sheet_create" | "guest_sheet_open"))
                 && w.steps.last().is_some_and(|s| s == "guest_sheet_verify")
             {
                 "Research → chart".into()

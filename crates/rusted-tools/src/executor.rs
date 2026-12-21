@@ -22,6 +22,22 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+// X11 window properties may include a second, zero-valued ID.
+fn active_window_matches(property: &str, expected: &str) -> bool {
+    property
+        .split_once("0x")
+        .and_then(|(_, s)| s.split(|c: char| !c.is_ascii_hexdigit()).next())
+        .is_some_and(|hex| expected.strip_prefix("0x") == Some(hex) && !hex.is_empty())
+}
+#[test]
+fn foreground_matches_only_the_first_complete_id() {
+    let root = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2500023, 0x0\n";
+    assert!(active_window_matches(root, "0x2500023"));
+    assert!(!active_window_matches(root, "0x25000"));
+    assert!(!active_window_matches(root, "0x0"));
+    assert!(!active_window_matches("not found", "0x2500023"));
+}
+
 /// Default deadline for post-action observation screenshots.
 pub const DEFAULT_OBSERVATION_TIMEOUT_SECS: u64 = 10;
 
@@ -205,6 +221,107 @@ impl GuestToolExecutor {
                 self.run_shell(step_id, &tool_name, &req, deadline, cancel)
                     .await
             }
+            GuestToolRequest::GuestSheetInput {
+                path,
+                window,
+                input,
+            } => {
+                use crate::{
+                    schema::{BoundedString, GuiAction, MouseButton},
+                    workbook::Input,
+                };
+                let operation = async {
+                    let action = match &input {
+                        Input::Fill { handle } | Input::Confirm { handle } => {
+                            let method = if matches!(input, Input::Fill { .. }) {
+                                "fill"
+                            } else {
+                                "confirm"
+                            };
+                            let req = GuestExecRequest {
+                                command: "rusted-controls".into(),
+                                args: vec![method.into(), handle.clone(), path.to_string()],
+                                working_dir: None,
+                                max_output_bytes: 256,
+                            };
+                            return Ok(self
+                                .run_shell(step_id, &tool_name, &req, deadline, cancel)
+                                .await);
+                        }
+                        Input::Paste { series } => {
+                            let text = series.selection()?;
+                            self.backend
+                                .write_clipboard(&text, deadline)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if self
+                                .backend
+                                .read_clipboard(text.len() + 1, deadline)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                != text
+                            {
+                                return Err("Clipboard contents changed".into());
+                            }
+                            GuiAction::Hotkey {
+                                keys: ["ctrl", "v"]
+                                    .into_iter()
+                                    .map(BoundedString::new)
+                                    .collect::<Result<_, _>>()
+                                    .map_err(|e| e.to_string())?,
+                            }
+                        }
+                        Input::Drag {
+                            bounds: [from_x, from_y, to_x, to_y],
+                        } => GuiAction::Drag {
+                            from_x: *from_x,
+                            from_y: *from_y,
+                            to_x: *to_x,
+                            to_y: *to_y,
+                            button: MouseButton::Left,
+                        },
+                    };
+                    let req = GuestExecRequest {
+                        command: "xprop".into(),
+                        args: ["-display", ":0", "-root", "_NET_ACTIVE_WINDOW"]
+                            .map(String::from)
+                            .into(),
+                        working_dir: None,
+                        max_output_bytes: 256,
+                    };
+                    let current = self
+                        .backend
+                        .exec_guest_command(&req, deadline)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if current.exit_code != 0 || !active_window_matches(&current.stdout, &window) {
+                        return Err("Grid lost focus".into());
+                    }
+                    Ok(self
+                        .run_gui_action(
+                            step_id,
+                            GuiDispatchMeta {
+                                tool_name: &tool_name,
+                                basis_screenshot_id: None,
+                                purpose: Some("reviewed workbook GUI input"),
+                            },
+                            &action,
+                            deadline,
+                            cancel,
+                        )
+                        .await)
+                };
+                match run_with_deadline_and_cancel(deadline, cancel, operation).await {
+                    RunControl::Completed(Ok(out)) => out,
+                    RunControl::Completed(Err(e)) => {
+                        failed_outcome(step_id, &tool_name, ErrorCategory::Invalid, e, None)
+                    }
+                    RunControl::Cancelled => {
+                        cancelled_outcome(step_id, &tool_name, "input cancelled")
+                    }
+                    RunControl::TimedOut => timed_out_outcome(step_id, &tool_name, deadline),
+                }
+            }
             GuestToolRequest::GuestSheet {
                 path,
                 series,
@@ -212,14 +329,12 @@ impl GuestToolExecutor {
             } => {
                 let operation = async {
                     if let Some(launcher) = launcher {
-                        let bytes = series.encode()?;
-                        self.publish_sheet(&path, &bytes, deadline).await?;
                         return Ok(self
                             .launch_registered(
                                 step_id,
                                 &tool_name,
                                 launcher,
-                                path.to_string(),
+                                String::new(),
                                 deadline,
                                 cancel,
                             )
@@ -656,63 +771,6 @@ impl GuestToolExecutor {
         }
     }
 
-    // Stage inside the guest workspace. A hard link publishes the exact
-    // bytes without overwriting a file that appeared during review.
-    async fn publish_sheet(
-        &self,
-        path: &crate::schema::GuestRelativePath,
-        bytes: &[u8],
-        deadline: Duration,
-    ) -> Result<(), String> {
-        let command = async |name: &str, args: Vec<String>| {
-            let req = GuestExecRequest {
-                command: name.into(),
-                args,
-                working_dir: None,
-                max_output_bytes: 256,
-            };
-            let reply = self
-                .backend
-                .exec_guest_command(&req, deadline)
-                .await
-                .map_err(|e| e.to_string())?;
-            if reply.exit_code != 0 || reply.truncated {
-                return Err(format!("Workbook staging {name} failed"));
-            }
-            Ok(reply.stdout.trim().to_owned())
-        };
-        let name = command("mktemp", vec!["rusted-stage-XXXXXXXXXX".into()]).await?;
-        if !name
-            .strip_prefix("rusted-stage-")
-            .is_some_and(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
-        {
-            return Err("Unsafe temporary filename".into());
-        }
-        let stage = crate::schema::GuestRelativePath::new(&name).map_err(|e| e.to_string())?;
-        let publish = async {
-            self.backend
-                .write_guest_file(&stage, bytes, false, deadline)
-                .await
-                .map_err(|e| e.to_string())?;
-            let read = self
-                .backend
-                .read_guest_file(&stage, bytes.len(), deadline)
-                .await
-                .map_err(|e| e.to_string())?;
-            if read != bytes {
-                return Err("Staged bytes mismatch".into());
-            }
-            command(
-                "ln",
-                vec!["-T".into(), "--".into(), name.clone(), path.to_string()],
-            )
-            .await
-        }
-        .await;
-        command("unlink", vec![name]).await?;
-        publish.map(|_| ())
-    }
-
     async fn launch_registered(
         &self,
         step_id: &PlanStepId,
@@ -724,7 +782,10 @@ impl GuestToolExecutor {
     ) -> ToolExecutionOutcome {
         let req = GuestExecRequest {
             command: "setsid".into(),
-            args: vec!["-f".into(), "gio".into(), "launch".into(), launcher, target],
+            args: ["-f".into(), "gio".into(), "launch".into(), launcher]
+                .into_iter()
+                .chain((!target.is_empty()).then_some(target))
+                .collect(),
             working_dir: None,
             max_output_bytes: 4096,
         };
@@ -1406,7 +1467,8 @@ impl GuestToolExecutor {
                 | "guest_xedit_open"
                 | "guest_document_open"
                 | "guest_control_activate"
-                | "guest_sheet_create"
+                | "guest_sheet_input"
+                | "guest_sheet_open"
                 | "guest_browser_search_in"
                 | "guest_browser_open_in"
         ) {
