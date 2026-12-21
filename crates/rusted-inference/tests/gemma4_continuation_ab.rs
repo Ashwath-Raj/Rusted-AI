@@ -149,11 +149,9 @@ fn exact_failing_messages(png: ImageInput) -> Vec<InferenceMessage> {
 async fn gemma4_post_click_continuation_ab() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = InferenceEngineConfig {
         backend: InferenceBackendKind::Cuda,
-        model_path: PathBuf::from("/home/ashwathraj/models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf"),
-        mmproj_path: PathBuf::from(
-            "/home/ashwathraj/models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf",
-        ),
-        tokenizer_dir: PathBuf::from("/home/ashwathraj/models/gemma4-e2b-metadata-verified"),
+        model_path: PathBuf::from(std::env::var("RUSTED_MODEL_PATH")?),
+        mmproj_path: PathBuf::from(std::env::var("RUSTED_MMPROJ_PATH")?),
+        tokenizer_dir: PathBuf::from(std::env::var("RUSTED_TOKENIZER_DIR")?),
         context_length: 2048,
         max_image_bytes: 8 * 1024 * 1024,
         max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,

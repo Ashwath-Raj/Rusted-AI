@@ -1,5 +1,7 @@
 # RUSTED AI — Reproducible Autonomous Computer-Use Demo Guide
 
+> This is a development benchmark for a preconfigured workstation. For the 1.0.0 CPU release follow [setup.md](../setup.md). Keep persistent network egress disabled. The [operator guide](operations/OPERATOR_GUIDE_AND_RELEASE_CHECKLIST.md) describes the task-scoped network profile.
+
 This guide documents how to run the **RUSTED AI** local-first autonomous computer-operator prototype, including the offline verification suite and the live isolated-VM browser image-search benchmark.
 
 ---

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Installed launcher. The runtime and all agent logic are in rusted-app.
+set -euo pipefail
+umask 077
+root=$(dirname -- "$(readlink -f -- "$0")")
+profile=${RUSTED_AI_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rusted-ai/config.toml}
+state=${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai
+if [[ $EUID == 0 ]]; then echo 'Run RUSTED AI as your regular user.' >&2; exit 1; fi
+case ${1:-} in
+    --version|-V|--help|-h) exec "$root/bin/rusted-app" "$@" ;;
+esac
+# Resolve explicit config paths before switching to the state directory.
+if [[ $profile != /* ]]; then profile=$PWD/$profile; fi
+args=()
+while (($#)); do
+    if [[ $1 == --config && $# -ge 2 ]]; then
+        profile=$2
+        if [[ $profile != /* ]]; then profile=$PWD/$profile; fi
+        shift 2
+    else
+        args+=("$1")
+        shift
+    fi
+done
+cd -- "$state"
+export HF_HUB_OFFLINE=1
+exec "$root/bin/rusted-app" --config "$profile" "${args[@]}"

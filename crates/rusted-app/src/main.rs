@@ -42,6 +42,31 @@ fn parse_cli_args() -> anyhow::Result<CliOptions> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Informational flags must work before configuration, model or VM startup.
+    if env::args_os().len() == 2 {
+        match env::args_os()
+            .nth(1)
+            .and_then(|arg| arg.into_string().ok())
+            .as_deref()
+        {
+            Some("--version" | "-V") => {
+                println!("RUSTED AI {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--help" | "-h") => {
+                println!(
+                    "RUSTED AI {}\n\nUsage: rusted-app [--config FILE] [--check-config] [--headless]\n\n\
+                     --config FILE   Read a TOML profile (overrides RUSTED_AI_CONFIG)\n\
+                     --check-config  Validate settings and exit without starting the guest\n\
+                     --headless      Serve the loopback Control Room without a native window\n\
+                     --version       Print the installed version",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let options = parse_cli_args()?;
 
     if options.check_config {

@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/dist/
 **/*.rs.bk
 
 # Model weights, projectors, and local inference caches
@@ -28,6 +29,8 @@
 /data/
 /state/
 /artifacts/
+/crates/rusted-app/artifacts/
+/crates/rusted-app/data/
 /logs/
 *.db
 *.db-shm

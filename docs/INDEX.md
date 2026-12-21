@@ -6,6 +6,8 @@
 
 This index explains where information belongs. The goal is one canonical home for each fact, not repeated copies that drift apart.
 
+For the Linux package, start with the [setup guide](../setup.md), [release notes](../CHANGELOG.md) and [operator checklist](operations/OPERATOR_GUIDE_AND_RELEASE_CHECKLIST.md). The [project status](PROJECT_STATUS.md) distinguishes packaged smoke checks from earlier live model and guest runs.
+
 ## Read in this order
 
 | Order | Document | Canonical responsibility |

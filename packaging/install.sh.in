@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Standalone installer generated for a single GitHub release.
+# For offline setup, unpack the tar.gz and run its setup.sh instead.
+set -euo pipefail
+umask 077
+version='@VERSION@'
+sha256='@SHA256@'
+if [[ $EUID == 0 || $(uname -sm) != 'Linux x86_64' ]]; then
+    echo 'Use a regular user on x86-64 Linux.' >&2
+    exit 1
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+name="rusted-ai-$version-linux-x86_64"
+url="https://github.com/Ashwath-Raj/Rusted-AI/releases/download/v$version"
+curl -q --proto '=https' --proto-redir '=https' --retry 2 -fL --progress-bar \
+    "$url/$name.tar.gz" -o "$tmp/$name.tar.gz"
+(cd "$tmp" && printf '%s  %s.tar.gz\n' "$sha256" "$name" | sha256sum -c -)
+tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+"$tmp/$name/setup.sh" "$@"

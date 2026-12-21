@@ -8,6 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 
 jobs:
   quality-gates:
@@ -17,6 +21,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev pkg-config shellcheck
+
+      - name: Check Linux release scripts
+        run: |
+          shellcheck setup.sh packaging/rusted-ai packaging/install.sh.in scripts/{package-linux,test-linux-package,install-guest,setup-host-tap-and-firewall,test-host-egress}.sh scripts/rusted-ai-egress-ctl
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master

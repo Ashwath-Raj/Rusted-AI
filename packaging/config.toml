@@ -1,0 +1,24 @@
+# RUSTED AI 1.0.0 • paths are relative to the launcher's private state directory.
+[control_room]
+bind_addr = "127.0.0.1"
+port = 8484
+
+[inference]
+backend = "cpu"
+context_length = 2048
+model_path = "models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf"
+mmproj_path = "models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf"
+tokenizer_dir = "models/gemma4-e2b/metadata"
+
+[vm]
+qemu_binary = "/usr/bin/qemu-system-x86_64"
+guest_image_path = "vm/ubuntu-desktop-guest.qcow2"
+overlay_image_path = "state/vm-runtime/guest-overlay.qcow2"
+runtime_dir = "state/vm-runtime"
+qmp_socket_path = "state/qmp.sock"
+snapshot_mode = true
+network_egress_enabled = false
+require_guest_write_approval = true
+memory_mb = 3072
+vcpus = 2
+startup_timeout_secs = 240

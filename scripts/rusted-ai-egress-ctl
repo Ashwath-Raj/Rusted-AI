@@ -1,69 +1,53 @@
 #!/bin/sh
-# Narrow root helper for RUSTED AI host-side guest egress control.
-# Installed at /usr/local/sbin/rusted-ai-egress-ctl (0755 root:root).
-#
-# Preserves host Wi-Fi (wlp3s0), Tailscale (tailscale0), and host<->guest
-# management SSH (169.254.42.1 <-> 169.254.42.2 on rustedtap0), while
-# toggling forwarding/NAT ONLY for guest 169.254.42.2 on rustedtap0 -> wlp3s0.
+# Installed as a root-owned helper. The tap, guest address and table are fixed.
 set -eu
-
-TAP_IF="${RUSTED_TAP_IF:-rustedtap0}"
-GUEST_IP="${RUSTED_GUEST_IP:-169.254.42.2}"
-WAN_IF="${RUSTED_WAN_IF:-wlp3s0}"
-NFT_TABLE="rusted_ai_egress"
-
-ensure_table() {
-    nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || nft add table inet "$NFT_TABLE"
-    nft list chain inet "$NFT_TABLE" forward >/dev/null 2>&1 || \
-        nft "add chain inet $NFT_TABLE forward { type filter hook forward priority filter - 10 ; policy accept ; }"
-    nft list chain inet "$NFT_TABLE" postrouting >/dev/null 2>&1 || \
-        nft "add chain inet $NFT_TABLE postrouting { type nat hook postrouting priority srcnat ; policy accept ; }"
-}
-
-cmd="${1:-}"
-case "$cmd" in
-    deny)
-        ensure_table
-        nft flush chain inet "$NFT_TABLE" forward
-        nft flush chain inet "$NFT_TABLE" postrouting
-        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" drop
-        nft add rule inet "$NFT_TABLE" forward oifname "\"$TAP_IF\"" drop
-        echo "deny"
-        ;;
-    allow)
-        ip link show "$TAP_IF" >/dev/null 2>&1 || {
-            echo "interface $TAP_IF does not exist" >&2
-            exit 2
-        }
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null
-        sysctl -w "net.ipv4.conf.$TAP_IF.forwarding=1" >/dev/null
-        sysctl -w "net.ipv4.conf.$WAN_IF.forwarding=1" >/dev/null
-        ensure_table
-        nft flush chain inet "$NFT_TABLE" forward
-        nft flush chain inet "$NFT_TABLE" postrouting
-        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" ip saddr "$GUEST_IP" oifname "\"$WAN_IF\"" accept
-        nft add rule inet "$NFT_TABLE" forward iifname "\"$WAN_IF\"" oifname "\"$TAP_IF\"" ip daddr "$GUEST_IP" ct state established,related accept
-        nft add rule inet "$NFT_TABLE" forward iifname "\"$TAP_IF\"" drop
-        nft add rule inet "$NFT_TABLE" forward oifname "\"$TAP_IF\"" drop
-        nft add rule inet "$NFT_TABLE" postrouting oifname "\"$WAN_IF\"" ip saddr "$GUEST_IP" masquerade
-        echo "allow"
-        ;;
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$#" = 1 ] || exit 64
+case "$1" in
     status)
-        if ! ip link show "$TAP_IF" >/dev/null 2>&1; then
-            echo "missing_tap:$TAP_IF"
-            exit 3
-        fi
-        if nft list chain inet "$NFT_TABLE" forward 2>/dev/null | grep -q "oifname \"$WAN_IF\" accept"; then
-            echo "allow"
-        elif nft list chain inet "$NFT_TABLE" forward 2>/dev/null | grep -q "iifname \"$TAP_IF\" drop"; then
-            echo "deny"
-        else
-            echo "uninitialized"
-            exit 4
-        fi
+        ip link show dev rustedtap0 >/dev/null 2>&1 || { echo missing_tap:rustedtap0; exit 3; }
+        rules=$(nft list chain inet rusted_ai_egress forward) || exit 4
+        case "$rules" in
+            *'"rusted-approved"'*) echo allow ;;
+            *'iifname "rustedtap0" drop'*) echo deny ;;
+            *) echo uninitialized; exit 4 ;;
+        esac
+        exit ;;
+    deny) ;;
+    allow)
+        # Resolve the host's current IPv4 uplink only for an approved request.
+        wan=$(ip -4 route show default | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')
+        case "$wan" in ''|lo|rustedtap0|*[!a-zA-Z0-9_-]*) echo 'No suitable IPv4 uplink' >&2; exit 2 ;; esac
+        ip link show dev rustedtap0 >/dev/null
+        ip link show dev "$wan" >/dev/null
+        sysctl -w net.ipv4.conf.rustedtap0.forwarding=1 >/dev/null
+        sysctl -w "net.ipv4.conf.$wan.forwarding=1" >/dev/null
         ;;
-    *)
-        echo "usage: $0 {deny|allow|status}" >&2
-        exit 64
-        ;;
+    *) echo 'usage: rusted-ai-egress-ctl {deny|allow|status}' >&2; exit 64 ;;
 esac
+
+# One nft transaction replaces only our table. Never expose an empty ruleset
+# between flushing the previous policy and installing its replacement.
+{
+    cat <<'NFT'
+add table inet rusted_ai_egress
+delete table inet rusted_ai_egress
+add table inet rusted_ai_egress
+add chain inet rusted_ai_egress input { type filter hook input priority filter - 10; policy accept; }
+add rule inet rusted_ai_egress input iifname "rustedtap0" ct state established,related accept
+add rule inet rusted_ai_egress input iifname "rustedtap0" drop
+add chain inet rusted_ai_egress forward { type filter hook forward priority filter - 10; policy accept; }
+add chain inet rusted_ai_egress postrouting { type nat hook postrouting priority srcnat; policy accept; }
+NFT
+    if [ "$1" = allow ]; then
+        cat <<NFT
+add rule inet rusted_ai_egress forward iifname "rustedtap0" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+add rule inet rusted_ai_egress forward iifname "rustedtap0" ip saddr 169.254.42.2 oifname "$wan" accept comment "rusted-approved"
+add rule inet rusted_ai_egress forward iifname "$wan" oifname "rustedtap0" ip daddr 169.254.42.2 ct state established,related accept
+add rule inet rusted_ai_egress postrouting oifname "$wan" ip saddr 169.254.42.2 masquerade
+NFT
+    fi
+    echo 'add rule inet rusted_ai_egress forward iifname "rustedtap0" drop'
+    echo 'add rule inet rusted_ai_egress forward oifname "rustedtap0" drop'
+} | nft -f -
+echo "$1"

@@ -1,330 +1,60 @@
-<!--
-  RUSTED AI
-  A Rust-native, local-first autonomous computer operator.
--->
-
-<div align="center">
-
 # RUSTED AI
 
-### The local AI computer operator. Engineered in Rust.
+[Download 1.0.0 for Linux x86-64](https://github.com/Ashwath-Raj/Rusted-AI/releases/download/v1.0.0/rusted-ai-1.0.0-linux-x86_64.tar.gz) · [Setup guide](setup.md) · [Release notes](CHANGELOG.md) · [Verification results](docs/PROJECT_STATUS.md)
 
-**See the screen. Understand the task. Operate the machine. Verify the result.**
+RUSTED AI runs a computer-use agent on your own machine. Give it a task in the local Control Room, review the actions it proposes, and follow its progress on a disposable Ubuntu desktop. The activity log keeps the tool results, approvals and screenshots so you can check what happened.
 
-[![Rust](https://img.shields.io/badge/BUILT_WITH-RUST-CE422B?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Local First](https://img.shields.io/badge/LOCAL--FIRST-111827?style=for-the-badge&logo=linux&logoColor=white)](#design-principles)
-[![Inference](https://img.shields.io/badge/INFERENCE-ON_DEVICE-2563EB?style=for-the-badge)](#intelligence-layer)
-[![Virtualization](https://img.shields.io/badge/EXECUTION-QEMU-7C3AED?style=for-the-badge)](#isolated-execution)
+## Quick start
 
-<br />
+Use an ordinary user account on x86-64 Ubuntu. The CPU download serves the Control Room in your browser. You can try the interface without Rust, a GPU, model weights or a virtual machine.
 
-**RUSTED AI** is a Rust-native, local-first autonomous computer-operation platform.
+Download and review the [standalone installer](https://github.com/Ashwath-Raj/Rusted-AI/releases/download/v1.0.0/install.sh), then run `bash install.sh` and `"$HOME/.local/bin/rusted-ai"`. The installer checks the archive against the release digest embedded in the script.
 
-It is designed to turn a multimodal language model into an agent that can perceive a desktop, reason about what needs to happen, use computer tools, and verify the outcome — within an execution environment controlled by the user.
-
-<br />
-
-[Project Vision](#-project-vision) ·
-[Architecture](#-architecture) ·
-[Design Principles](#-design-principles) ·
-[Roadmap](#-development-status)
-
-</div>
-
----
-
-## ⚡ Project Vision
-
-Most AI assistants stop at producing an answer.
-
-**RUSTED AI aims to go further: it should be able to get work done on a computer.**
-
-Give it a natural-language task:
-
-> Organize my development workspace, inspect the project documentation, identify duplicate files, and prepare a report of the changes.
-
-The intended agent loop is:
-
-1. **Understand** the user's requested outcome.
-2. **Plan** a sequence of steps to reach it.
-3. **Perceive** the current computer state through screenshots and other observations.
-4. **Select tools** appropriate to the next operation.
-5. **Validate** the proposed operation against permissions and policy.
-6. **Execute** inside an isolated Ubuntu virtual machine.
-7. **Observe and recover** when the environment behaves unexpectedly.
-8. **Verify** the outcome and report what actually happened.
-
-The objective is not to generate a convincing description of completed work. It is to perform permitted actions, inspect their effects, and distinguish verified success from failure.
-
-## 🧠 Architecture
-
-RUSTED AI follows a **single-model, deterministic-execution architecture**.
-
-One multimodal model handles high-level reasoning and visual understanding. Rust owns orchestration, tool execution, permissions, state management, and the boundary between model-generated requests and real computer actions.
-
-```mermaid
-flowchart TB
-    U["User instruction"] --> C["Control Room"]
-    C --> O["Rust Agent Orchestrator"]
-    O <--> M["Gemma 4 · Local multimodal model"]
-    O --> D["Deterministic Rust decision engine"]
-    D --> P["Policy and permission checks"]
-    P --> T["Rust Tool Runtime"]
-    T <--> V["QEMU · Ubuntu guest VM"]
-    V --> S["Screen capture and execution observations"]
-    S --> M
-    O --> L["Task state · Logs · Verification"]
-    L --> C
-```
-
-### Intelligence Layer — One Gemma Model
-
-[ADR-0002](docs/decisions/ADR-0002-SINGLE-GEMMA4-MODEL.md) selects Gemma 4 E2B-it Q4_K_M with the matching BF16 projector.
-
-The same multimodal model is intended to handle:
-
-- Natural-language instruction understanding.
-- Multi-step planning and reasoning.
-- Screenshot interpretation and visual perception.
-- Structured tool requests.
-- Interpretation of execution results.
-- Plan adjustment when observations differ from expectations.
-
-The model is the reasoning and perception component. It is **not** the authority that grants itself permissions or directly controls the host.
-
-> Model format, quantization, vision-projector compatibility, and GPU performance must be validated against the selected Rust inference runtime before the inference backend is considered final.
-
-### Agent Orchestration — Rust
-
-The orchestrator coordinates the task lifecycle:
-
-- Task creation and state transitions.
-- Planning and execution coordination.
-- Tool registry and dispatch.
-- Context and observation management.
-- Timeouts, retries, and recovery.
-- Completion and failure reporting.
-
-### System One — Deterministic Rust
-
-RUSTED AI does not introduce a second neural model for routine operational decisions.
-
-Fast, bounded decisions belong in ordinary Rust code:
-
-- Validate tool-call schemas and arguments.
-- Check permissions and execution policy.
-- Classify operation risk.
-- Enforce timeouts and resource limits.
-- Route tool requests.
-- Handle deterministic retry conditions.
-- Maintain valid execution states.
-- Require human approval where policy demands it.
-
-**Gemma proposes. Rust validates and authorizes. The runtime executes.**
-
-### Computer Tools — Rust
-
-The intended tool surface includes:
-
-| Tool | Intended Capability |
-|---|---|
-| Filesystem | Inspect, create, read, modify, move, and organize files |
-| Shell | Run commands and capture exit status and output |
-| Keyboard | Send key events to the guest environment |
-| Mouse | Move, click, scroll, and interact with UI elements |
-| Screen capture | Obtain visual observations of the guest desktop |
-| Browser | Navigate and interact with web interfaces |
-| Application control | Launch and manage applications in the guest |
-
-Tools should use typed inputs and outputs. Tool results must be returned to the orchestrator as observations, not treated as proof of success without verification.
-
-### Isolated Execution — QEMU and Ubuntu
-
-The host and guest have different responsibilities:
-
-- **Host Ubuntu:** Runs and supervises the RUSTED AI application.
-- **Ubuntu guest VM:** Provides the agent's operational desktop and execution environment.
-- **QEMU/QMP:** Provides VM lifecycle and supported input-control interfaces.
-- **Guest communication:** Uses controlled channels such as SSH where appropriate.
-- **Display observation:** Captures the guest screen for visual reasoning.
-
-The VM is an execution boundary, not a claim of perfect security. Guest configuration, shared folders, networking, device passthrough, and host integration must be reviewed as part of the threat model.
-
-Sensitive host resources should not be exposed to the guest by default.
-
-### Control Room — Rust UI
-
-The Control Room is the human supervision surface.
-
-Its intended responsibilities include:
-
-- Submit and manage tasks.
-- Inspect the current task and plan.
-- Observe agent activity and tool calls.
-- View execution logs and screenshots.
-- Approve or reject sensitive operations.
-- Inspect failures, retries, and verification results.
-
-The UI framework is not locked. A Rust-based UI implementation will be selected without moving application logic into JavaScript or TypeScript.
-
----
-
-## 🔁 The Execution Loop
-
-RUSTED AI is designed around a closed feedback loop:
-
-```text
-      ┌──────────────────────────┐
-      │       User task          │
-      └────────────┬─────────────┘
-                   ▼
-      ┌──────────────────────────┐
-      │    Gemma: reason/plan    │
-      └────────────┬─────────────┘
-                   ▼
-      ┌──────────────────────────┐
-      │ Rust: validate/authorize │
-      └────────────┬─────────────┘
-                   ▼
-      ┌──────────────────────────┐
-      │ Rust tools: act in VM    │
-      └────────────┬─────────────┘
-                   ▼
-      ┌──────────────────────────┐
-      │ Observe the new VM state │
-      └────────────┬─────────────┘
-                   ▼
-      ┌──────────────────────────┐
-      │ Gemma: evaluate outcome  │
-      └────────────┬─────────────┘
-                   │
-           Continue or finish
-                   │
-                   └───────↺
-```
-
-A click is not a successful task. A command being launched is not proof that its intended effect occurred.
-
-The agent must inspect the resulting state and verify the requested outcome.
-
----
-
-## 🛡️ Design Principles
-
-| Principle | Engineering Interpretation |
-|---|---|
-| **Rust-first** | All first-party application logic is implemented in Rust. |
-| **Local-first** | Inference and task execution are intended to run under user control, without a required cloud agent service. |
-| **One model** | A single multimodal model handles reasoning and visual perception. |
-| **Deterministic control** | Permissions, validation, routing, and state transitions are enforced by Rust. |
-| **Isolation by default** | Computer operations target a dedicated guest VM, not the host desktop. |
-| **Least privilege** | Tools receive only the capabilities and resources required for a task. |
-| **Human oversight** | Sensitive or destructive actions can be gated on explicit approval. |
-| **Observable execution** | Plans, tool calls, outputs, errors, and verification evidence are inspectable. |
-| **Honest outcomes** | The system reports partial completion and failure instead of inventing success. |
-
-### Security Boundary
-
-A model-generated tool call is untrusted input. It must never become executable authority by itself.
-
-Every action should pass through:
-
-1. Schema and argument validation.
-2. Capability and permission checks.
-3. Risk policy evaluation.
-4. Approval requirements, when applicable.
-5. Execution limits and controlled dispatch.
-6. Result capture and verification.
-
-An uncensored model is not inherently more capable, reliable, or safe.
-
-Safety comes from the runtime's enforcement, isolation, and operational design — not from the model's label.
-
----
-
-## 🦀 Technology Direction
-
-| Layer | Intended Technology |
-|---|---|
-| Application language | **Rust** |
-| Async runtime | Tokio |
-| Backend/API | Axum |
-| Serialization | Serde |
-| Error handling | thiserror / anyhow |
-| Logging and tracing | tracing |
-| Persistence | SQLite with SQLx |
-| Local model | Gemma 4 E2B-it Q4_K_M |
-| Inference integration | Embedded mistral.rs |
-| Virtualization | QEMU |
-| Guest OS | Ubuntu Linux |
-| VM management | QMP |
-| Guest communication | SSH / controlled guest channels |
-| GUI input | Rust-controlled keyboard and mouse events |
-| Browser control | Rust-based browser integration |
-| User interface | Leptos and Axum with Tao/Wry desktop shell |
-
-**Language constraint:** First-party application code — orchestration, policy engine, tool runtime, backend, persistence integration, and UI — is to be written in Rust.
-
-Python, JavaScript, TypeScript, Node.js, and external agent frameworks are outside the application architecture.
-
-QEMU, Ubuntu, model weights, and other external infrastructure are dependencies, not code we claim to have rewritten in Rust.
-
----
-
-## 🧭 Development Status
-
-See [current evidence](docs/PROJECT_STATUS.md), the [implementation audit](PROJECT_AUDIT.md) and the [milestone plan](docs/ROADMAP.md). For a disposable guest and already provisioned local model, follow the [acceptance procedure](docs/engineering/TESTING_STRATEGY.md#guest-file-acceptance).
+To download and verify the package manually, run the following in a new directory.
 
 ```bash
-cargo build --release --workspace --locked -j1
-target/release/rusted-app --config "$RUSTED_AI_CONFIG" --check-config
-target/release/rusted-app --config "$RUSTED_AI_CONFIG"
+release=https://github.com/Ashwath-Raj/Rusted-AI/releases/download/v1.0.0
+file=rusted-ai-1.0.0-linux-x86_64.tar.gz
+curl -fLO "$release/$file" && curl -fLO "$release/$file.sha256" &&
+sha256sum -c "$file.sha256" &&
+tar -xzf "$file" &&
+cd rusted-ai-1.0.0-linux-x86_64 &&
+./setup.sh &&
+"$HOME/.local/bin/rusted-ai"
 ```
 
-Set `RUSTED_AI_CONFIG` to your private runtime TOML file. Add `--headless` to serve the same Control Room without the desktop window. Check the model and guest separately. Model loading can be deferred until the first task.
+Open [127.0.0.1:8484](http://127.0.0.1:8484/) and leave the terminal running. Press Ctrl+C to stop. The first launch reports the guest offline and may show degraded health until you provision it.
 
----
+**For actual tasks**, follow [setup.md](setup.md). It covers the model download, a dedicated guest, private networking and a first verified task. The archive excludes the model, OS image, private keys and personal data. Only the optional host networking step requires administrator access on your PC.
 
-## 💻 Development Constraints
+## What you can try
 
-These are project-level constraints, not optional preferences:
+| Objective | What to inspect |
+| --- | --- |
+| Create a file in the guest and read it back | Compare the approved text with the recorded guest read. |
+| Research a topic and save a summary | Watch the guest browser and editor, then check the saved content. |
+| Research a numeric table and save a spreadsheet with a bar chart | Check the source rows, screenshot and native chart references. |
+| Repeat a workflow after restarting | Open the [memory graph](http://127.0.0.1:8484/ui/memory) to see the prior task, the observed layout and which steps were reused. |
 
-- First-party application code must be Rust.
-- No Ollama dependency or Ollama API integration.
-- No Python or Node.js agent backend.
-- No CrewAI, LangChain, or other external agent orchestration framework.
-- One neural model for reasoning and visual perception.
-- No direct model authority over host execution.
-- VM operations must be mediated by the Rust runtime.
-- Unverified actions must not be reported as completed.
+[Two live spreadsheet runs](docs/GUI_SPREADSHEET_ACCEPTANCE_2026-12-21.md) used Firefox and Gnumeric across a complete CUDA and QEMU restart. Each task used one user prompt and separate policy approvals. These results cover the recorded hardware, applications and layouts. The download uses CPU inference. Complex websites, other desktop layouts and unsupported file formats can still cause a task to stop.
 
----
+## How it works
 
-## 🎯 Long-Term Objective
+- **Local inference.** One Gemma 4 E2B-it Q4_K_M model with a BF16 vision projector handles reasoning and screenshots through embedded mistral.rs.
+- **Execution.** Rust validates typed tool calls, checks policy and asks for approval when required. QEMU/KVM runs the guest. QMP uses a private Unix socket.
+- **Control Room.** Leptos and Axum serve the loopback interface. SQLite stores task history and workflow evidence. The source build also offers a native Tao/Wry window.
+- **Isolation.** Guest internet access starts disabled. Browser tasks need explicit approval. There is no live host-home mount. The workspace broker stages granted files and reviews returned changes. A VM reduces risk but cannot eliminate it.
 
-The intended end state is a self-hosted computer operator that can:
+Snapshot changes disappear when the guest shuts down. Preserve important work through an approved transfer before stopping the app. Keep the Control Room and guest display local to a trusted machine.
 
-- Operate an Ubuntu desktop inside a VM.
-- Use terminal and graphical applications.
-- Create, inspect, modify, and organize files.
-- Work with local development projects.
-- Navigate and interact with browser interfaces.
-- Complete multi-step digital workflows.
-- Recover from unexpected execution states.
-- Retain task context and provide verifiable reports.
+## Build from source
 
-RUSTED AI aims to make computer-use autonomy inspectable and controllable:
+With the [build prerequisites](setup.md#build-from-source) installed, create the Linux CPU archive from a checkout.
 
-**The model supplies intelligence. Rust supplies operational discipline. The isolated guest supplies the workspace.**
+```bash
+./scripts/package-linux.sh
+```
 
----
+For native desktop and CUDA builds see [source build options](setup.md#build-from-source). Contributors can start with the [documentation index](docs/INDEX.md), [architecture](docs/architecture/SYSTEM_ARCHITECTURE.md), [threat model](docs/security/THREAT_MODEL.md) and [test strategy](docs/engineering/TESTING_STRATEGY.md).
 
-<div align="center">
-
-## RUSTED AI
-
-**Intelligence stays local. Execution stays controlled. The machine gets things done.**
-
-<sub>Designed with Rust · Built for local autonomy · Supervised by the user</sub>
-
-</div>
+The project uses the [Apache License 2.0](LICENSE). Included third-party components retain their own terms. Model files are obtained separately from their publishers.
