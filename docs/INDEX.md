@@ -8,6 +8,8 @@ This index explains where information belongs. The goal is one canonical home fo
 
 For the Linux package, start with the [setup guide](../setup.md), [release notes](../CHANGELOG.md) and [operator checklist](operations/OPERATOR_GUIDE_AND_RELEASE_CHECKLIST.md). The [project status](PROJECT_STATUS.md) distinguishes packaged smoke checks from earlier live model and guest runs.
 
+See the [v1.0.0 CPU acceptance report](CPU_RELEASE_ACCEPTANCE_2026-12-21.md) for the live guest file task, independent read-back, restart checks and interrupted trial.
+
 ## Read in this order
 
 | Order | Document | Canonical responsibility |
