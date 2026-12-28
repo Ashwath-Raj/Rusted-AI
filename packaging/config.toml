@@ -6,6 +6,8 @@ port = 8484
 [inference]
 backend = "cpu"
 context_length = 2048
+# Release Gemma after ten minutes without a local request. Use 0 to keep it cached.
+idle_unload_secs = 600
 model_path = "models/gemma4-e2b/gemma-4-E2B-it-Q4_K_M.gguf"
 mmproj_path = "models/gemma4-e2b/mmproj-gemma-4-E2B-it-BF16.gguf"
 tokenizer_dir = "models/gemma4-e2b/metadata"

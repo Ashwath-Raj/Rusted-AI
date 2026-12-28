@@ -7,6 +7,7 @@
 pub mod broker;
 pub mod digest;
 pub mod error;
+pub mod project;
 pub mod types;
 
 pub use broker::WorkspaceBroker;
@@ -263,6 +264,40 @@ mod tests {
         let broker = WorkspaceBroker::new(staging_base, backup_base);
         let err = broker.create_staging_snapshot(&grant);
         assert!(matches!(err, Err(WorkspaceError::NonRegularFile { .. })));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fr_011_staging_skips_disjoint_subtrees_and_denies_suffix_matches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("narrow-grant")?;
+        let host = root.path().join("host");
+        let nested = host.join("app/doc");
+        std::fs::create_dir_all(&nested)?;
+        let private = host.join("application");
+        std::fs::create_dir(&private)?;
+        std::os::unix::fs::symlink(root.path(), private.join("do-not-follow"))?;
+        std::fs::write(nested.join("README.md"), b"allowed")?;
+        std::fs::write(nested.join("private-README.md"), b"unrelated")?;
+        std::fs::write(host.join("app/README.md"), b"also allowed")?;
+        let mut grant = make_grant(
+            &host,
+            WorkspaceAccessMode::ReadOnly,
+            StagingLimits::default(),
+        )?;
+        grant.include_globs = vec!["app/**/README.md".into()];
+        let (source, _) = project::SourceTree::from_grant(&grant)?;
+        assert_eq!(
+            source
+                .files()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["app/README.md", "app/doc/README.md"]
+        );
+        grant.include_globs = vec!["app*/**/README.md".into()];
+        assert!(project::SourceTree::from_grant(&grant).is_err());
         Ok(())
     }
 

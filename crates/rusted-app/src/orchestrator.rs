@@ -2,12 +2,16 @@
 //! `rusted-policy`, `rusted-inference`, `rusted-tools`, `rusted-vm`,
 //! `rusted-workspace`, and `rusted-storage`.
 
+mod gpu;
+mod projects;
+mod review;
 use crate::adaptive_loop::{
     HierarchicalPlanState, NoProgressDetector, build_conversational_status, extract_https_links,
 };
 use crate::config::AppConfig;
 use crate::discovery::{Decision, Discovery};
 use crate::learning_memory::{AgentLearningManager, TaskMarkdownTrace};
+use review::Review;
 use rusted_agent::{AgentError, StepDispatchOutcome, TaskRecord, ToolDispatcher};
 use rusted_api::{
     ApiError, ApiFuture, ArtifactPayload, ArtifactSummary, ControlRoomEvent, ControlRoomLogEntry,
@@ -65,6 +69,8 @@ use tracing::{debug, info, warn};
 /// Bundled persistence repositories consumed by [`ComposedTaskService`].
 #[derive(Clone)]
 pub struct StorageBundle {
+    /// Durable engineering project state and ordered journal.
+    pub projects: Arc<dyn rusted_storage::ProjectRepository>,
     /// Task lifecycle, plan, recovery, and tool invocation repository.
     pub tasks: Arc<dyn TaskRepository>,
     /// Human-in-the-loop approval repository.
@@ -90,6 +96,7 @@ impl StorageBundle {
     pub fn from_store<S>(store: Arc<S>) -> Self
     where
         S: TaskRepository
+            + rusted_storage::ProjectRepository
             + ApprovalRepository
             + AuditRepository
             + ArtifactRepository
@@ -97,6 +104,7 @@ impl StorageBundle {
             + 'static,
     {
         Self {
+            projects: Arc::clone(&store) as Arc<dyn rusted_storage::ProjectRepository>,
             tasks: Arc::clone(&store) as Arc<dyn TaskRepository>,
             approvals: Arc::clone(&store) as Arc<dyn ApprovalRepository>,
             audits: Arc::clone(&store) as Arc<dyn AuditRepository>,
@@ -1452,6 +1460,49 @@ struct SerializedScreenshotGuestClient {
 }
 
 impl GuestRuntimeClient for SerializedScreenshotGuestClient {
+    fn check_project_account(
+        &self,
+        timeout: Duration,
+        requires_lease: bool,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        self.inner.check_project_account(timeout, requires_lease)
+    }
+
+    fn begin_project_lease(&self, id: &str, seconds: u64) -> Result<(), VmError> {
+        self.inner.begin_project_lease(id, seconds)
+    }
+    fn begin_manual_lease(&self, id: &str, seconds: u64) -> Result<(), VmError> {
+        self.inner.begin_manual_lease(id, seconds)
+    }
+    fn bind_session_web(&self, owner: &str, run: &str, seconds: u64) -> Result<(), VmError> {
+        self.inner.bind_session_web(owner, run, seconds)
+    }
+    fn unbind_session_web(&self, owner: &str, run: &str) -> Result<(), VmError> {
+        self.inner.unbind_session_web(owner, run)
+    }
+    fn renew_manual_lease(&self, id: &str, seconds: u64) -> Result<(), VmError> {
+        self.inner.renew_manual_lease(id, seconds)
+    }
+
+    fn verify_project_egress(&self, enabled: bool) -> Result<(), VmError> {
+        self.inner.verify_project_egress(enabled)
+    }
+
+    fn website(
+        &self,
+        step: rusted_types::web::BrowserStep,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::web::PageState, VmError>> {
+        self.inner.website(step, timeout)
+    }
+
+    fn project_process(
+        &self,
+        req: rusted_types::project::GuestProcess,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::project::ProcessState, VmError>> {
+        self.inner.project_process(req, timeout)
+    }
     fn capture_screenshot(
         &self,
         max_bytes: usize,
@@ -1562,6 +1613,10 @@ struct CaptureScheduleTimes {
 
 /// Composed Control Room application service implementing [`rusted_api::ControlRoomService`].
 pub struct ComposedTaskService {
+    project_gate: tokio::sync::Mutex<()>,
+    manual_internet: Arc<projects::internet::Controller>,
+    private_guest: Arc<AtomicBool>,
+    project_jobs: Mutex<BTreeMap<String, projects::Job>>,
     config: AppConfig,
     inference: Arc<dyn InferenceEngine>,
     guest_client: Arc<dyn GuestRuntimeClient>,
@@ -1577,6 +1632,7 @@ pub struct ComposedTaskService {
     artifact_seq: AtomicU64,
     invocation_seq: AtomicU64,
     recovery_seq: AtomicU64,
+    resume_gate: tokio::sync::Mutex<()>,
     started_at: Instant,
     screenshots: Arc<Mutex<ScreenshotRingBuffer>>,
     screenshot_seq: Arc<AtomicU64>,
@@ -1588,6 +1644,7 @@ pub struct ComposedTaskService {
     logs: Arc<Mutex<VecDeque<ControlRoomLogEntry>>>,
     log_seq: Arc<AtomicU64>,
     cpu_sample: Mutex<Option<(u64, u64)>>,
+    gpu: gpu::Monitor,
     inference_metrics: Arc<Mutex<InferenceRunMetrics>>,
     learning: Arc<AgentLearningManager>,
 }
@@ -1670,6 +1727,10 @@ impl ComposedTaskService {
         let max_buf_entries = config.control_room.max_screenshot_buffer_entries;
         let max_frame_bytes = config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
         let service = Self {
+            project_gate: tokio::sync::Mutex::new(()),
+            manual_internet: Arc::default(),
+            private_guest: Arc::new(AtomicBool::new(false)),
+            project_jobs: Mutex::new(BTreeMap::new()),
             config,
             inference,
             guest_client,
@@ -1685,6 +1746,7 @@ impl ComposedTaskService {
             artifact_seq: AtomicU64::new(1),
             invocation_seq: AtomicU64::new(1),
             recovery_seq: AtomicU64::new(1),
+            resume_gate: tokio::sync::Mutex::new(()),
             started_at: Instant::now(),
             screenshots: Arc::new(Mutex::new(ScreenshotRingBuffer::new(
                 max_buf_bytes,
@@ -1700,6 +1762,7 @@ impl ComposedTaskService {
             logs,
             log_seq,
             cpu_sample: Mutex::new(read_proc_stat_sample()),
+            gpu: gpu::Monitor::default(),
             inference_metrics: Arc::new(Mutex::new(InferenceRunMetrics::default())),
             learning,
         };
@@ -1722,6 +1785,7 @@ impl ComposedTaskService {
         if ready {
             self.start_screenshot_scheduler();
         } else {
+            self.manual_internet.stop();
             self.stop_screenshot_scheduler(true);
         }
     }
@@ -1758,6 +1822,7 @@ impl ComposedTaskService {
         let log_seq = Arc::clone(&self.log_seq);
         let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
         let interval_secs = self.config.control_room.screenshot_interval_secs.max(1);
+        let private_guest = Arc::clone(&self.private_guest);
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         if let Ok(mut guard) = self.scheduler_cancel_tx.lock() {
@@ -1785,6 +1850,7 @@ impl ComposedTaskService {
                 }
 
                 // Single-flight lock ensures scheduled and manual QMP captures never overlap.
+                if private_guest.load(Ordering::Acquire) { continue; }
                 let Ok(_cap_guard) = qmp_capture_lock.try_lock() else {
                     let now = epoch_secs();
                     if let Ok(mut tguard) = capture_schedule_times.lock() {
@@ -1796,6 +1862,7 @@ impl ComposedTaskService {
                 let qmp_timeout = Duration::from_secs(interval_secs.clamp(2, 5));
                 let cap_res = guest_client.capture_screenshot(max_bytes, qmp_timeout).await;
                 drop(_cap_guard);
+                if private_guest.load(Ordering::Acquire) {continue;}
 
                 if !vm_ready.load(Ordering::Acquire)
                     || shutting_down.load(Ordering::Acquire)
@@ -1940,6 +2007,7 @@ impl ComposedTaskService {
 
     /// Reconciles any non-terminal tasks found in persistent storage on startup.
     pub async fn recover_non_terminal_tasks(&self) -> Result<usize, ApiError> {
+        self.recover_projects().await?;
         let recoverable = self
             .storage
             .tasks
@@ -1969,8 +2037,15 @@ impl ComposedTaskService {
                 .map_err(map_storage_err)?;
 
             let next_seq = existing_events.last().map_or(1, |ev| ev.sequence + 1);
-            let is_resumable_hierarchical =
-                !existing_subtasks.is_empty() || saved_controls.as_ref().is_some_and(|c| c.paused);
+            if self.reconcile_review(&task, &existing_events).await? {
+                recovered_count += 1;
+                continue;
+            }
+            let is_resumable_hierarchical = if task.state == TaskState::AwaitingApproval {
+                task.plan.is_some()
+            } else {
+                !existing_subtasks.is_empty() || saved_controls.as_ref().is_some_and(|c| c.paused)
+            };
 
             if is_resumable_hierarchical {
                 let target_state = match task.state {
@@ -2139,9 +2214,45 @@ impl ComposedTaskService {
         Ok(recovered_count)
     }
 
+    // An exclusive operation must also exclude Control Room tasks that have
+    // finished loading but have not yet acquired an inference request handle.
+    fn try_reserve_all(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let count = u32::try_from(self.config.limits.max_concurrent_tasks).ok()?;
+        self.concurrency_limiter
+            .clone()
+            .try_acquire_many_owned(count)
+            .ok()
+    }
+
+    pub(crate) async fn try_release_model(&self, idle_for: Duration) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) || !self.inference.status().loaded {
+            return false;
+        }
+        let Some(exclusive) = self.try_reserve_all() else {
+            return false;
+        };
+        let engine = Arc::clone(&self.inference);
+        // Cleanup can wait on the device driver. If a caller goes away or
+        // times out, keep the permits on the worker through cleanup.
+        let worker = tokio::task::spawn_blocking(move || {
+            let _exclusive = exclusive;
+            engine.try_release(idle_for)
+        });
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), worker).await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+        self.gpu.invalidate();
+        true
+    }
+
     /// Cancels all active tasks and awaits bounded task completion for graceful shutdown.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), ApiError> {
         self.shutting_down.store(true, Ordering::Release);
+        self.stop_vm_internet().await;
+        self.stop_projects(timeout).await?;
         self.stop_screenshot_scheduler(true);
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
@@ -2511,6 +2622,7 @@ impl ControlRoomService for ComposedTaskService {
         req: SubmitTaskRequest,
     ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
         Box::pin(async move {
+            self.manual_internet.owner_for(false)?;
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(ApiError::ServiceUnavailable {
                     message: "control room service is shutting down".to_string(),
@@ -2656,10 +2768,13 @@ impl ControlRoomService for ComposedTaskService {
             let plan_state_arc = Arc::new(Mutex::new(init_plan));
 
             let ctx = TaskRunnerContext {
+                restored_review: None,
                 config: self.config.clone(),
                 inference: Arc::clone(&self.inference),
                 storage: self.storage.clone(),
                 concurrency_limiter: Arc::clone(&self.concurrency_limiter),
+                private_guest: Arc::clone(&self.private_guest),
+                manual_internet: self.manual_internet.clone(),
                 events_tx: self.events_tx.clone(),
                 active_tasks: Arc::clone(&self.active_tasks),
                 artifact_seq: Arc::new(AtomicU64::new(
@@ -2880,6 +2995,7 @@ impl ControlRoomService for ComposedTaskService {
         req: SubmitApprovalRequest,
     ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
         Box::pin(async move {
+            self.manual_internet.owner_for(false)?;
             req.validate()?;
             let existing = self
                 .storage
@@ -2910,6 +3026,16 @@ impl ControlRoomService for ComposedTaskService {
                 .ok_or(ApiError::NotFound {
                     resource: "pending approval",
                 })?;
+
+            // A decision on a restored row is also an explicit request to resume its waiter.
+            let needs_waiter = !self
+                .active_tasks
+                .lock()
+                .map_err(|_| ApiError::Internal)?
+                .contains_key(req.task_id.as_str());
+            if needs_waiter {
+                self.resume_task(&req.task_id).await?;
+            }
 
             // Claim before changing egress or cloning TaskRecord. A cancelled HTTP
             // request must not let a second submission replay a dispatched action.
@@ -2942,18 +3068,120 @@ impl ControlRoomService for ComposedTaskService {
                     .request
                     .capabilities
                     .contains(&Capability::GuestNetworkEgress);
+            let (mut record, mut policy_context, backend, cancel, approval_notify, prev_audit_len) = {
+                let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
+                let entry = guard
+                    .get_mut(req.task_id.as_str())
+                    .ok_or(ApiError::Internal)?;
+                (
+                    entry.record.clone(),
+                    entry.policy_context.clone(),
+                    Arc::clone(&entry.backend),
+                    entry.cancel.clone(),
+                    Arc::clone(&entry.approval_notify),
+                    entry.persisted_audit_count,
+                )
+            };
+
+            if grants_egress {
+                policy_context.network_egress_enabled = true;
+                policy_context
+                    .granted_capabilities
+                    .insert(Capability::GuestNetworkEgress);
+            }
+            if !grants_egress
+                && !self.config.vm.network_egress_enabled
+                && pending_entry
+                    .request
+                    .capabilities
+                    .contains(&Capability::GuestNetworkEgress)
+            {
+                policy_context.network_egress_enabled = false;
+            }
+
+            let rt = tokio::runtime::Handle::current();
+            let obs_timeout = Duration::from_secs(self.config.limits.default_tool_timeout_secs);
+            let max_shot = self.config.limits.max_screenshot_bytes;
+            // Consume the decision durably before touching the firewall or guest.
+            // An interruption beyond this point has an uncertain outcome, never a retry.
+            let prepared = record
+                .prepare_approval_at(
+                    &policy_context,
+                    req.decision,
+                    req.reviewer_note.clone(),
+                    now,
+                )
+                .map_err(|err| ApiError::Conflict {
+                    message: err.to_string(),
+                })?;
+            let approval_record = record
+                .approval_history()
+                .last()
+                .filter(|item| item.request == pending_entry.request)
+                .cloned()
+                .ok_or(ApiError::Internal)?;
+            let approval_audit = record
+                .audit_log()
+                .iter()
+                .skip(prev_audit_len)
+                .find(|event| event.kind == TaskAuditEventKind::ApprovalRecorded)
+                .cloned()
+                .ok_or(ApiError::Internal)?;
+            let resolve_target_state = record.state();
+            if let Err(err) = self
+                .storage
+                .approvals
+                .resolve_approval(&approval_record, resolve_target_state, &approval_audit)
+                .await
+            {
+                if let Ok(mut guard) = self.active_tasks.lock()
+                    && let Some(entry) = guard.get_mut(req.task_id.as_str())
+                    && entry.claimed_approval.as_ref() == Some(&pending_entry.request.approval_id)
+                {
+                    entry.claimed_approval = None;
+                }
+                return Err(map_storage_err(err));
+            }
+            let grants_egress = grants_egress && resolve_target_state == TaskState::Executing;
             let mut egress_audit_summary: Option<String> = None;
 
             if grants_egress {
-                self.guest_client
-                    .try_set_egress_state(VmNetworkEgressState::Enabled {
-                        profile_id: format!("task-{}", req.task_id),
-                    })
-                    .map_err(|err| ApiError::Conflict {
-                        message: format!(
-                            "failed enabling host-enforced guest network egress: {err}"
-                        ),
-                    })?;
+                if let Err(err) =
+                    self.guest_client
+                        .try_set_egress_state(VmNetworkEgressState::Enabled {
+                            profile_id: format!("task-{}", req.task_id),
+                        })
+                {
+                    let message =
+                        format!("failed enabling host-enforced guest network egress: {err}");
+                    record
+                        .transition(
+                            TaskState::Failed,
+                            Some(req.step_id.clone()),
+                            "approved network access could not be enabled",
+                        )
+                        .map_err(|_| ApiError::Internal)?;
+                    persist_delta_transitions(
+                        &self.storage,
+                        &req.task_id,
+                        record.plan(),
+                        &record.audit_log()[prev_audit_len + 1..],
+                    )
+                    .await
+                    .map_err(map_storage_err)?;
+                    if let Ok(mut tasks) = self.active_tasks.lock()
+                        && let Some(entry) = tasks.get_mut(req.task_id.as_str())
+                    {
+                        entry.record = record;
+                    }
+                    approval_notify.notify_one();
+                    return Err(ApiError::Conflict { message });
+                }
+                if let Ok(mut guard) = self.active_tasks.lock()
+                    && let Some(entry) = guard.get_mut(req.task_id.as_str())
+                {
+                    entry.policy_context = policy_context;
+                }
                 let host_enforced = self.guest_client.is_host_firewall_enforced();
                 egress_audit_summary = Some(format!(
                     "scoped guest network egress enabled (host_firewall={host_enforced})"
@@ -2982,51 +3210,6 @@ impl ControlRoomService for ComposedTaskService {
                     "scoped guest network egress denied/revoked on approval rejection".to_string(),
                 );
             }
-
-            let (mut record, mut policy_context, backend, cancel, approval_notify, prev_audit_len) = {
-                let mut guard = self.active_tasks.lock().map_err(|_| ApiError::Internal)?;
-                let Some(entry) = guard.get_mut(req.task_id.as_str()) else {
-                    if grants_egress && !self.config.vm.network_egress_enabled {
-                        let _ = self
-                            .guest_client
-                            .try_set_egress_state(VmNetworkEgressState::Disabled);
-                    }
-                    return Err(ApiError::Conflict {
-                        message: "task is no longer active in memory".to_string(),
-                    });
-                };
-                if grants_egress {
-                    entry.policy_context.network_egress_enabled = true;
-                    entry
-                        .policy_context
-                        .granted_capabilities
-                        .insert(Capability::GuestNetworkEgress);
-                }
-                (
-                    entry.record.clone(),
-                    entry.policy_context.clone(),
-                    Arc::clone(&entry.backend),
-                    entry.cancel.clone(),
-                    Arc::clone(&entry.approval_notify),
-                    entry.persisted_audit_count,
-                )
-            };
-
-            if !grants_egress
-                && !self.config.vm.network_egress_enabled
-                && pending_entry
-                    .request
-                    .capabilities
-                    .contains(&Capability::GuestNetworkEgress)
-            {
-                policy_context.network_egress_enabled = false;
-            }
-
-            let rt = tokio::runtime::Handle::current();
-            let obs_timeout = Duration::from_secs(self.config.limits.default_tool_timeout_secs);
-            let max_shot = self.config.limits.max_screenshot_bytes;
-            let decision = req.decision;
-            let note = req.reviewer_note.clone();
 
             let settle_delay = if self.vm_ready.load(Ordering::Acquire) {
                 Duration::from_millis(4_500)
@@ -3062,13 +3245,7 @@ impl ControlRoomService for ComposedTaskService {
                         max_shot,
                         settle_delay,
                     );
-                    let outcome = record.resolve_approval_and_dispatch_at(
-                        &policy_context,
-                        decision,
-                        note,
-                        now,
-                        &mut dispatcher,
-                    );
+                    let outcome = prepared.dispatch(&mut record, &mut dispatcher);
                     let shot = dispatcher.take_screenshot();
                     (record, outcome, shot)
                 })
@@ -3089,39 +3266,6 @@ impl ControlRoomService for ComposedTaskService {
                 (all_events.len(), delta)
             };
             let new_state = updated_record.state();
-
-            let approval_record = updated_record
-                .approval_history()
-                .last()
-                .filter(|resolved| resolved.request == pending_entry.request)
-                .cloned()
-                .ok_or(ApiError::Internal)?;
-            let approval_audit = new_events
-                .iter()
-                .find(|e| e.kind == TaskAuditEventKind::ApprovalRecorded)
-                .cloned()
-                .unwrap_or_else(|| TaskAuditEvent {
-                    sequence: (all_events_len as u64) + 1,
-                    task_id: req.task_id.clone(),
-                    state: new_state,
-                    kind: TaskAuditEventKind::ApprovalRecorded,
-                    step_id: Some(req.step_id.clone()),
-                    summary: format!("approval resolved: {:?}", req.decision),
-                });
-
-            let resolve_target_state = if new_events.iter().any(|e| {
-                e.kind == TaskAuditEventKind::StateTransition && e.state == TaskState::Executing
-            }) {
-                TaskState::Executing
-            } else {
-                new_state
-            };
-
-            self.storage
-                .approvals
-                .resolve_approval(&approval_record, resolve_target_state, &approval_audit)
-                .await
-                .map_err(map_storage_err)?;
 
             let trailing_events: Vec<TaskAuditEvent> = new_events
                 .iter()
@@ -3266,6 +3410,7 @@ impl ControlRoomService for ComposedTaskService {
             }
 
             if !self.config.vm.network_egress_enabled
+                && self.manual_internet.owner_for(false).is_ok()
                 && matches!(
                     self.guest_client.egress_state(),
                     VmNetworkEgressState::Enabled { .. }
@@ -3460,7 +3605,7 @@ impl ControlRoomService for ComposedTaskService {
         Box::pin(async move {
             let collected_at_epoch_secs = epoch_secs();
             let host = self.collect_host_telemetry();
-            let gpu = collect_gpu_telemetry().await;
+            let gpu = self.gpu.console().await;
             let inference = self.collect_inference_telemetry().await;
             let vm = self.collect_vm_telemetry().await;
             Ok(TelemetrySnapshot {
@@ -3478,6 +3623,11 @@ impl ControlRoomService for ComposedTaskService {
         path: Option<&'a str>,
     ) -> ApiFuture<'a, Result<GuestDirectoryListing, ApiError>> {
         Box::pin(async move {
+            if self.private_guest.load(Ordering::Acquire) {
+                return Err(ApiError::Conflict {
+                    message: "Private browsing is active in Projects.".into(),
+                });
+            }
             if !self.vm_ready.load(Ordering::Acquire) {
                 return Err(ApiError::ServiceUnavailable {
                     message: "guest VM is offline; file browser unavailable".to_string(),
@@ -3528,6 +3678,11 @@ impl ControlRoomService for ComposedTaskService {
             }
             let max_bytes = self.config.limits.max_screenshot_bytes.min(8 * 1024 * 1024);
             let _cap_guard = self.qmp_capture_lock.lock().await;
+            if self.private_guest.load(Ordering::Acquire) {
+                return Err(ApiError::Conflict {
+                    message: "Guest screenshots are paused for private browsing.".into(),
+                });
+            }
             let shot = match self
                 .guest_client
                 .capture_screenshot(max_bytes, Duration::from_secs(5))
@@ -3769,6 +3924,8 @@ impl ControlRoomService for ComposedTaskService {
         task_id: &'a TaskId,
     ) -> ApiFuture<'a, Result<TaskSummary, ApiError>> {
         Box::pin(async move {
+            self.manual_internet.owner_for(false)?;
+            let _resume = self.resume_gate.lock().await;
             let existing = self
                 .storage
                 .tasks
@@ -3872,12 +4029,26 @@ impl ControlRoomService for ComposedTaskService {
                     Arc::clone(&self.workspace_broker),
                     grant,
                 ));
-                let record = TaskRecord::resume_from_state(
-                    task_id.clone(),
-                    existing.state,
-                    next_seq,
-                    deadline,
-                );
+                let (record, restored_review) = if existing.state == TaskState::AwaitingApproval {
+                    let (record, review) = self
+                        .restore_review(&existing, &existing_audits, &policy_context)
+                        .await?
+                        .ok_or_else(|| ApiError::Conflict {
+                            message: "Approval scope or policy changed. Cannot resume this action."
+                                .into(),
+                        })?;
+                    (record, Some(review))
+                } else {
+                    (
+                        TaskRecord::resume_from_state(
+                            task_id.clone(),
+                            existing.state,
+                            next_seq,
+                            deadline,
+                        ),
+                        None,
+                    )
+                };
                 let cancel = CancellationToken::new();
                 let (inference_cancel_tx, inference_cancel_rx) = watch::channel(false);
                 let approval_notify = Arc::new(Notify::new());
@@ -3893,10 +4064,13 @@ impl ControlRoomService for ComposedTaskService {
                     .map_err(map_storage_err)?;
 
                 let ctx = TaskRunnerContext {
+                    restored_review,
                     config: self.config.clone(),
                     inference: Arc::clone(&self.inference),
                     storage: self.storage.clone(),
                     concurrency_limiter: Arc::clone(&self.concurrency_limiter),
+                    private_guest: Arc::clone(&self.private_guest),
+                    manual_internet: self.manual_internet.clone(),
                     events_tx: self.events_tx.clone(),
                     active_tasks: Arc::clone(&self.active_tasks),
                     artifact_seq: Arc::new(AtomicU64::new(
@@ -4453,7 +4627,9 @@ fn sanitize_guest_dir_path(raw: &str) -> Result<String, ApiError> {
         });
     }
     if trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
-        || trimmed.split('/').any(|seg| seg == "..")
+        || trimmed
+            .split('/')
+            .any(|seg| seg == ".." || seg.starts_with(".rusted-website-"))
     {
         return Err(ApiError::InvalidRequest {
             message: "guest directory path contains disallowed characters or traversal".to_string(),
@@ -4823,86 +4999,11 @@ fn read_host_cpu_temp() -> (Option<f32>, Option<String>) {
     (None, None)
 }
 
-async fn collect_gpu_telemetry() -> GpuTelemetry {
-    let cmd = tokio::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-    match tokio::time::timeout(Duration::from_secs(2), cmd).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let line = stdout.lines().next().unwrap_or_default().trim();
-            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-            if cols.len() >= 6 {
-                return GpuTelemetry {
-                    state: MetricState::Live,
-                    source: "nvidia-smi".to_string(),
-                    name: Some(cols[0].to_string()),
-                    vram_used_mib: cols[1].parse::<u64>().ok(),
-                    vram_total_mib: cols[2].parse::<u64>().ok(),
-                    utilization_percent: cols[3].parse::<f32>().ok(),
-                    gpu_temp_c: cols[4].parse::<f32>().ok(),
-                    vram_temp_c: None,
-                    power_draw_w: cols[5].parse::<f32>().ok(),
-                    reason: None,
-                };
-            }
-            GpuTelemetry {
-                state: MetricState::Error,
-                source: "nvidia-smi".to_string(),
-                name: None,
-                utilization_percent: None,
-                vram_used_mib: None,
-                vram_total_mib: None,
-                gpu_temp_c: None,
-                vram_temp_c: None,
-                power_draw_w: None,
-                reason: Some("unexpected nvidia-smi CSV output".to_string()),
-            }
-        }
-        Ok(Ok(output)) => GpuTelemetry {
-            state: MetricState::Unavailable,
-            source: "nvidia-smi".to_string(),
-            name: None,
-            utilization_percent: None,
-            vram_used_mib: None,
-            vram_total_mib: None,
-            gpu_temp_c: None,
-            vram_temp_c: None,
-            power_draw_w: None,
-            reason: Some(format!("nvidia-smi exited {}", output.status)),
-        },
-        Ok(Err(err)) => GpuTelemetry {
-            state: MetricState::Unavailable,
-            source: "nvidia-smi".to_string(),
-            name: None,
-            utilization_percent: None,
-            vram_used_mib: None,
-            vram_total_mib: None,
-            gpu_temp_c: None,
-            vram_temp_c: None,
-            power_draw_w: None,
-            reason: Some(format!("nvidia-smi unavailable: {err}")),
-        },
-        Err(_) => GpuTelemetry {
-            state: MetricState::Error,
-            source: "nvidia-smi".to_string(),
-            name: None,
-            utilization_percent: None,
-            vram_used_mib: None,
-            vram_total_mib: None,
-            gpu_temp_c: None,
-            vram_temp_c: None,
-            power_draw_w: None,
-            reason: Some("nvidia-smi timed out".to_string()),
-        },
-    }
-}
-
 #[derive(Clone)]
 struct TaskRunnerContext {
+    private_guest: Arc<AtomicBool>,
+    manual_internet: Arc<projects::internet::Controller>,
+    restored_review: Option<Review>,
     config: AppConfig,
     inference: Arc<dyn InferenceEngine>,
     storage: StorageBundle,
@@ -4940,6 +5041,34 @@ async fn run_task_loop(
     objective: String,
     inference_cancel_rx: watch::Receiver<bool>,
 ) {
+    // Keep the execution permit through the final firewall revocation. A VM
+    // session cannot start in the gap between a task and its cleanup.
+    let _permit = match ctx.concurrency_limiter.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            let message = format!("task worker could not acquire execution capacity: {err}");
+            let _ = transition_and_persist(
+                &ctx,
+                &task_id,
+                TaskState::Failed,
+                None,
+                &redact_secrets(&message),
+            )
+            .await;
+            return;
+        }
+    };
+    if ctx.manual_internet.owner_for(false).is_err() {
+        let _ = transition_and_persist(
+            &ctx,
+            &task_id,
+            TaskState::Blocked,
+            None,
+            "Disconnect VM internet before starting a console task.",
+        )
+        .await;
+        return;
+    }
     let _egress_guard = TaskEgressScopeGuard {
         guest_client: Arc::clone(&ctx.guest_client),
         permanent_egress: ctx.config.vm.network_egress_enabled,
@@ -5284,27 +5413,168 @@ fn exact_typing_goals(objective: &str) -> Vec<&str> {
         .collect()
 }
 
+fn format_tool_result(result: &ToolExecutionResult) -> String {
+    let compact_obs = result.observed_state.as_deref().map(|s| {
+        if result.tool_name == "guest_fs_read" || s.len() <= 280 {
+            redact_secrets(s)
+        } else {
+            let snippet: String = s.chars().take(240).collect();
+            format!("{}...", redact_secrets(&snippet))
+        }
+    });
+    serde_json::json!({
+        "tool": result.tool_name,
+        "status": result.status,
+        "summary": redact_secrets(&result.summary),
+        "observed_state": compact_obs,
+    })
+    .to_string()
+}
+
+// Live and restored workers consume exactly the same committed result.
+async fn wait_for_decision(
+    ctx: &TaskRunnerContext,
+    task_id: &TaskId,
+    approval_req: &rusted_types::ApprovalRequest,
+    approval_notify: &Notify,
+) -> Option<ToolExecutionResult> {
+    let expiry = snapshot_active_task(&ctx.active_tasks, task_id)
+        .and_then(|s| s.0.deadline_epoch_secs())
+        .unwrap_or(u64::MAX)
+        .min(approval_req.expires_at_epoch_secs);
+    let _ = ctx
+        .events_tx
+        .send(ControlRoomEvent::ApprovalRequested(approval_req.clone()));
+    let wait = Duration::from_secs(expiry.saturating_sub(epoch_secs()));
+    if tokio::time::timeout(wait, approval_notify.notified())
+        .await
+        .is_err()
+    {
+        let timed_out = {
+            let Ok(mut tasks) = ctx.active_tasks.lock() else {
+                return None;
+            };
+            let entry = tasks.get_mut(task_id.as_str())?;
+            if entry.claimed_approval.as_ref() == Some(&approval_req.approval_id) {
+                None
+            } else {
+                if !matches!(entry.record.enforce_deadline(expiry), Ok(true)) {
+                    return None;
+                }
+                let resolved = entry.record.approval_history().last().cloned()?;
+                let event = entry
+                    .record
+                    .audit_log()
+                    .iter()
+                    .rev()
+                    .find(|ev| ev.kind == TaskAuditEventKind::ApprovalRecorded)
+                    .cloned()?;
+                Some((resolved, event))
+            }
+        };
+        if let Some((resolved, event)) = timed_out {
+            if let Err(err) = ctx
+                .storage
+                .approvals
+                .resolve_approval(&resolved, TaskState::TimedOut, &event)
+                .await
+            {
+                push_log_entry(
+                    &ctx.logs,
+                    &ctx.log_seq,
+                    LogSeverity::Error,
+                    "storage",
+                    Some(task_id.as_str().to_string()),
+                    format!("failed persisting expired approval: {err}"),
+                );
+            } else {
+                let _ = ctx
+                    .events_tx
+                    .send(ControlRoomEvent::ApprovalResolved(resolved));
+                let _ = ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
+                    task_id: task_id.clone(),
+                    previous: TaskState::AwaitingApproval,
+                    current: TaskState::TimedOut,
+                });
+            }
+            return None;
+        }
+        // A reviewer claimed the request before expiry. Wait for its bounded dispatch.
+        if tokio::time::timeout(
+            Duration::from_secs(ctx.config.limits.default_tool_timeout_secs),
+            approval_notify.notified(),
+        )
+        .await
+        .is_err()
+        {
+            return None;
+        }
+    }
+    if is_task_cancelled(&ctx.active_tasks, task_id) {
+        return None;
+    }
+
+    let (rec_after, _, _, _, _, _) = snapshot_active_task(&ctx.active_tasks, task_id)?;
+    if rec_after.state() == TaskState::Observing {
+        let recorded_inv = ctx
+            .storage
+            .tasks
+            .list_tool_invocations(task_id)
+            .await
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .rfind(|inv| inv.result.step_id == approval_req.step_id)
+            });
+        let Some(real_inv) = recorded_inv else {
+            let _ = transition_and_persist(
+                ctx,
+                task_id,
+                TaskState::Failed,
+                Some(approval_req.step_id.clone()),
+                "missing persisted tool invocation record after approval",
+            )
+            .await;
+            return None;
+        };
+        if !verify_and_advance(ctx, task_id, &approval_req.step_id, &real_inv.result, true).await {
+            return None;
+        }
+
+        return Some(real_inv.result);
+    }
+    None
+}
+
+fn take_review_frame(
+    ctx: &TaskRunnerContext,
+    task_id: &TaskId,
+) -> Option<(PlanStepId, ImageInput, Option<ArtifactId>)> {
+    ctx.active_tasks
+        .lock()
+        .ok()?
+        .get_mut(task_id.as_str())?
+        .pending_approval_screenshot
+        .take()
+}
+
 async fn run_task_loop_inner(
     ctx: &TaskRunnerContext,
     task_id: &TaskId,
     objective: &str,
     inference_cancel_rx: &watch::Receiver<bool>,
 ) {
-    let _permit = match ctx.concurrency_limiter.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(err) => {
-            let message = format!("task worker could not acquire execution capacity: {err}");
-            let _ = transition_and_persist(
-                ctx,
-                task_id,
-                TaskState::Failed,
-                None,
-                &redact_secrets(&message),
-            )
-            .await;
-            return;
-        }
-    };
+    if ctx.private_guest.load(Ordering::Acquire) {
+        let _ = transition_and_persist(
+            ctx,
+            task_id,
+            TaskState::Blocked,
+            None,
+            "Private browsing is active. Release the guest in Projects before using the desktop.",
+        )
+        .await;
+        return;
+    }
 
     if is_task_cancelled(&ctx.active_tasks, task_id) {
         return;
@@ -5318,7 +5588,22 @@ async fn run_task_loop_inner(
     let mut latest_screenshot_id: Option<String> = None;
     let mut latest_display_dims: (i32, i32) = (1280, 800);
 
-    if initial_state == TaskState::Queued {
+    let mut restored_result = None;
+    if let Some(review) = &ctx.restored_review {
+        // Never transition AwaitingApproval -> Planning or regenerate the pending proposal.
+        let Some((_, _, _, _, notify, _)) = snapshot_active_task(&ctx.active_tasks, task_id) else {
+            return;
+        };
+        let Some(result) = wait_for_decision(ctx, task_id, &review.request, &notify).await else {
+            return;
+        };
+        restored_result = Some(result);
+        if let Some((step, image, saved)) = take_review_frame(ctx, task_id) {
+            latest_screenshot_id = saved.map(|id| id.as_str().to_owned());
+            latest_display_dims = png_dimensions(&image.bytes).unwrap_or(latest_display_dims);
+            resumed_desktop_shot = Some((step, image));
+        }
+    } else if initial_state == TaskState::Queued {
         // 1. Queued -> Understanding -> Planning
         if !transition_and_persist(
             ctx,
@@ -5539,9 +5824,6 @@ async fn run_task_loop_inner(
         InferenceMessage::text(InferenceRole::System, system_prompt),
         InferenceMessage::text(InferenceRole::User, objective),
     ];
-    if let Some(shot) = resumed_desktop_shot {
-        append_screenshot_observations(&mut messages, vec![shot]);
-    }
     let mut global_step_counter: usize = 0;
     let mut gui_action_counter: u64 = 0;
     let mut pending_file_verification = BTreeMap::<String, (String, String)>::new();
@@ -5556,7 +5838,45 @@ async fn run_task_loop_inner(
 
     // Permit one final model turn after the maximum number of tool steps so the model
     // can inspect the last tool result and provide an evidence-based response.
-    for iteration in 0..=max_tool_steps {
+    let mut first_iteration = 0;
+    if let (Some(review), Some(result)) = (&ctx.restored_review, restored_result) {
+        global_step_counter = review.step_number().unwrap_or(max_tool_steps);
+        first_iteration = review.iteration + 1;
+        seen_ids.insert(review.call_id.clone());
+        let request = &review.request;
+        if request.tool_name == "guest_fs_write" {
+            let Some((path, contents)) = request
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .zip(request.arguments.get("contents").and_then(|v| v.as_str()))
+            else {
+                return;
+            };
+            pending_file_verification.insert(
+                path.to_owned(),
+                (contents.to_owned(), review.call_id.clone()),
+            );
+        }
+        messages.push(InferenceMessage::assistant_tool_calls(
+            "",
+            vec![InferenceToolCall {
+                id: review.call_id.clone(),
+                name: request.tool_name.clone(),
+                arguments_json: serde_json::Value::from_iter(request.arguments.clone()).to_string(),
+            }],
+        ));
+        messages.push(InferenceMessage::tool_result(
+            &review.call_id,
+            format_tool_result(&result),
+        ));
+    }
+    if let Some(shot) = resumed_desktop_shot
+        && file_goal.is_none()
+    {
+        append_screenshot_observations(&mut messages, vec![shot]);
+    }
+    for iteration in first_iteration..=max_tool_steps {
         if !wait_while_paused(ctx, task_id).await {
             return;
         }
@@ -6677,6 +6997,36 @@ async fn run_task_loop_inner(
                         break result;
                     }
                     StepDispatchOutcome::AwaitingApproval(approval_req) => {
+                        let review = Review {
+                            request: approval_req.clone(),
+                            call_id: call.id.clone(),
+                            issued_at: now,
+                            iteration,
+                            deadline: snapshot_active_task(&ctx.active_tasks, task_id)
+                                .and_then(|s| s.0.deadline_epoch_secs()),
+                        };
+                        let Ok(checkpoint) = review.checkpoint() else {
+                            let _ = transition_and_persist(
+                                ctx,
+                                task_id,
+                                TaskState::Failed,
+                                Some(step.id.clone()),
+                                "Could not serialize pending review",
+                            )
+                            .await;
+                            return;
+                        };
+                        if !record_task_audit(
+                            ctx,
+                            task_id,
+                            TaskAuditEventKind::PolicyEvaluated,
+                            Some(step.id.clone()),
+                            checkpoint,
+                        )
+                        .await
+                        {
+                            return;
+                        }
                         if let Err(err) = ctx
                             .storage
                             .approvals
@@ -6704,151 +7054,24 @@ async fn run_task_loop_inner(
                             .await;
                             return;
                         }
-                        let expiry = snapshot_active_task(&ctx.active_tasks, task_id)
-                            .and_then(|s| s.0.deadline_epoch_secs())
-                            .unwrap_or(u64::MAX)
-                            .min(approval_req.expires_at_epoch_secs);
-                        let _ = ctx
-                            .events_tx
-                            .send(ControlRoomEvent::ApprovalRequested(approval_req.clone()));
-                        let wait = Duration::from_secs(expiry.saturating_sub(epoch_secs()));
-                        if tokio::time::timeout(wait, approval_notify.notified())
-                            .await
-                            .is_err()
-                        {
-                            let timed_out = {
-                                let Ok(mut tasks) = ctx.active_tasks.lock() else {
-                                    return;
-                                };
-                                let Some(entry) = tasks.get_mut(task_id.as_str()) else {
-                                    return;
-                                };
-                                if entry.claimed_approval.as_ref()
-                                    == Some(&approval_req.approval_id)
-                                {
-                                    None
-                                } else {
-                                    if !matches!(entry.record.enforce_deadline(expiry), Ok(true)) {
-                                        return;
-                                    }
-                                    let Some(resolved) =
-                                        entry.record.approval_history().last().cloned()
-                                    else {
-                                        return;
-                                    };
-                                    let Some(event) = entry
-                                        .record
-                                        .audit_log()
-                                        .iter()
-                                        .rev()
-                                        .find(|ev| ev.kind == TaskAuditEventKind::ApprovalRecorded)
-                                        .cloned()
-                                    else {
-                                        return;
-                                    };
-                                    Some((resolved, event))
-                                }
-                            };
-                            if let Some((resolved, event)) = timed_out {
-                                if let Err(err) = ctx
-                                    .storage
-                                    .approvals
-                                    .resolve_approval(&resolved, TaskState::TimedOut, &event)
-                                    .await
-                                {
-                                    push_log_entry(
-                                        &ctx.logs,
-                                        &ctx.log_seq,
-                                        LogSeverity::Error,
-                                        "storage",
-                                        Some(task_id.as_str().to_string()),
-                                        format!("failed persisting expired approval: {err}"),
-                                    );
-                                } else {
-                                    let _ = ctx
-                                        .events_tx
-                                        .send(ControlRoomEvent::ApprovalResolved(resolved));
-                                    let _ =
-                                        ctx.events_tx.send(ControlRoomEvent::TaskStateChanged {
-                                            task_id: task_id.clone(),
-                                            previous: TaskState::AwaitingApproval,
-                                            current: TaskState::TimedOut,
-                                        });
-                                }
-                                return;
-                            }
-                            // A reviewer claimed the request before expiry. Wait for its bounded dispatch.
-                            if tokio::time::timeout(
-                                Duration::from_secs(ctx.config.limits.default_tool_timeout_secs),
-                                approval_notify.notified(),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        if is_task_cancelled(&ctx.active_tasks, task_id) {
-                            return;
-                        }
-
-                        // Check post-approval state recorded by submit_approval.
-                        let Some((rec_after, _, _, _, _, _)) =
-                            snapshot_active_task(&ctx.active_tasks, task_id)
+                        let Some(result) =
+                            wait_for_decision(ctx, task_id, &approval_req, &approval_notify).await
                         else {
                             return;
                         };
-                        if rec_after.state() == TaskState::Observing {
-                            if let Ok(mut guard) = ctx.active_tasks.lock()
-                                && let Some(entry) = guard.get_mut(task_id.as_str())
-                                && let Some((observed_step, img, saved)) =
-                                    entry.pending_approval_screenshot.take()
-                            {
-                                // An approved input has its own post-action frame.
-                                // Never attribute it to an earlier screenshot if
-                                // persistence of the current frame failed.
-                                latest_screenshot_id = saved.map(|id| id.as_str().to_owned());
-                                if let Some(dims) = png_dimensions(&img.bytes) {
-                                    latest_display_dims = dims;
-                                }
-                                screenshot_observations.push((observed_step, img));
+                        if let Some((observed_step, img, saved)) = take_review_frame(ctx, task_id) {
+                            // An approved input has its own post-action frame.
+                            // Never attribute it to an earlier screenshot if
+                            // persistence of the current frame failed.
+                            latest_screenshot_id = saved.map(|id| id.as_str().to_owned());
+                            if let Some(dims) = png_dimensions(&img.bytes) {
+                                latest_display_dims = dims;
                             }
-                            let recorded_inv = ctx
-                                .storage
-                                .tasks
-                                .list_tool_invocations(task_id)
-                                .await
-                                .ok()
-                                .and_then(|list| {
-                                    list.into_iter().rfind(|inv| inv.result.step_id == step.id)
-                                });
-                            let Some(real_inv) = recorded_inv else {
-                                let _ = transition_and_persist(
-                                    ctx,
-                                    task_id,
-                                    TaskState::Failed,
-                                    Some(step.id.clone()),
-                                    "missing persisted tool invocation record after approval",
-                                )
-                                .await;
-                                return;
-                            };
-                            if !verify_and_advance(
-                                ctx,
-                                task_id,
-                                &step.id,
-                                &real_inv.result,
-                                has_more_steps,
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                            tool_results.push(real_inv.result.clone());
-                            break real_inv.result;
-                        } else if rec_after.state().is_terminal() {
-                            return;
+                            screenshot_observations.push((observed_step, img));
                         }
+
+                        tool_results.push(result.clone());
+                        break result;
                     }
                     StepDispatchOutcome::RetryScheduled { result, .. } => {
                         if !record_tool_invocation_and_broadcast(ctx, task_id, &result).await {
@@ -7112,21 +7335,7 @@ async fn run_task_loop_inner(
                 .get(idx)
                 .cloned()
                 .unwrap_or_else(|| format!("rusted-{}-{}", iteration + 1, idx + 1));
-            let compact_obs = result.observed_state.as_deref().map(|s| {
-                if result.tool_name == "guest_fs_read" || s.len() <= 280 {
-                    redact_secrets(s)
-                } else {
-                    let snippet: String = s.chars().take(240).collect();
-                    format!("{}...", redact_secrets(&snippet))
-                }
-            });
-            let result_json = serde_json::json!({
-                "tool": result.tool_name,
-                "status": result.status,
-                "summary": redact_secrets(&result.summary),
-                "observed_state": compact_obs,
-            })
-            .to_string();
+            let result_json = format_tool_result(result);
             messages.push(InferenceMessage::tool_result(tool_call_id, result_json));
         }
         // The screenshot is already stored as an artifact. Only file bytes
@@ -7805,6 +8014,10 @@ fn epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "sqlite-sqlx")]
+    mod approval_restart;
+    #[cfg(feature = "sqlite-sqlx")]
+    mod projects;
     #[test]
     fn canonical_x11_keys_preserve_printable_text() {
         for (input, expected) in [
@@ -7866,10 +8079,15 @@ mod tests {
 
     struct FakeGuestClient {
         egress: VmNetworkEgressState,
+        manual_test: bool,
+        manual_open: AtomicBool,
+        reject_close: AtomicBool,
         mutate_workspace_on_transfer: bool,
+        transfer_count: AtomicUsize,
         active_calls: AtomicUsize,
         max_observed_calls: AtomicUsize,
         delay: Duration,
+        write_count: AtomicUsize,
         guest_files: Mutex<BTreeMap<String, Vec<u8>>>,
     }
 
@@ -8052,10 +8270,15 @@ mod tests {
         fn new() -> Self {
             Self {
                 egress: VmNetworkEgressState::Disabled,
+                manual_test: false,
+                manual_open: AtomicBool::new(false),
+                reject_close: AtomicBool::new(false),
                 mutate_workspace_on_transfer: false,
+                transfer_count: AtomicUsize::new(0),
                 active_calls: AtomicUsize::new(0),
                 max_observed_calls: AtomicUsize::new(0),
                 delay: Duration::ZERO,
+                write_count: AtomicUsize::new(0),
                 guest_files: Mutex::new(BTreeMap::new()),
             }
         }
@@ -8073,6 +8296,54 @@ mod tests {
     }
 
     impl GuestRuntimeClient for FakeGuestClient {
+        fn is_host_firewall_enforced(&self) -> bool {
+            self.manual_test
+        }
+
+        fn begin_manual_lease(&self, owner: &str, seconds: u64) -> Result<(), VmError> {
+            assert!(self.manual_test && owner.starts_with("vm-internet-"));
+            assert!((1..=90).contains(&seconds));
+            assert!(!self.manual_open.swap(true, Ordering::SeqCst));
+            Ok(())
+        }
+
+        fn verify_project_egress(&self, expected: bool) -> Result<(), VmError> {
+            if self.manual_test && self.manual_open.load(Ordering::SeqCst) == expected {
+                Ok(())
+            } else {
+                Err(VmError::ProjectEgressUnavailable)
+            }
+        }
+
+        fn try_set_egress_state(&self, state: VmNetworkEgressState) -> Result<(), VmError> {
+            if self.manual_test && state == VmNetworkEgressState::Disabled {
+                if self.reject_close.load(Ordering::SeqCst) {
+                    return Err(VmError::ProjectEgressUnavailable);
+                }
+                self.manual_open.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn check_project_account(
+            &self,
+            _timeout: Duration,
+            requires_lease: bool,
+        ) -> VmFuture<'_, Result<(), VmError>> {
+            // Legacy host and guest. A network request stops at the host
+            // probe, an offline request reaches the unsupported guest probe.
+            Box::pin(async move {
+                if self.manual_test && requires_lease {
+                    return Ok(());
+                }
+                Err(if requires_lease {
+                    VmError::ProjectEgressUnavailable
+                } else {
+                    VmError::NotImplemented
+                })
+            })
+        }
+
         fn capture_screenshot(
             &self,
             _max_bytes: usize,
@@ -8164,6 +8435,7 @@ mod tests {
             _timeout: Duration,
         ) -> VmFuture<'_, Result<(), VmError>> {
             Box::pin(async move {
+                self.write_count.fetch_add(1, AtomicOrdering::SeqCst);
                 self.guest_files
                     .lock()
                     .map_err(|_| VmError::NotImplemented)?
@@ -8178,6 +8450,7 @@ mod tests {
             _guest_dest: &str,
             _timeout: Duration,
         ) -> VmFuture<'_, Result<(), VmError>> {
+            self.transfer_count.fetch_add(1, AtomicOrdering::SeqCst);
             Box::pin(async { Ok(()) })
         }
 
@@ -8899,6 +9172,7 @@ mod tests {
         let dir = TempDirGuard::new("completion-write-failure")?;
         let backing = Arc::new(InMemoryTaskStore::new());
         let storage = StorageBundle {
+            projects: backing.clone(),
             tasks: Arc::new(FailOnceOnCompletionStore {
                 inner: Arc::clone(&backing),
                 fail_completion: std::sync::atomic::AtomicBool::new(true),

@@ -1,0 +1,20 @@
+# RUSTED AI Projects · Linux preview
+
+Run the preview from this directory as your regular user.
+
+```sh
+sha256sum --check --quiet --strict SHA256SUMS &&
+./rusted-ai --preview
+```
+
+Open [Projects](http://127.0.0.1:18484/projects) on this computer. If you see **Open local projects**, select it to enter. Stop the preview with Ctrl+C.
+
+**Start offline.** Follow the [first project walkthrough](PROJECTS.md#try-a-local-project-first) to create a project, add a file and verify its contents. This works without a model or a virtual machine.
+
+- This CPU build keeps configuration and state under `${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai-projects`. Opening the preview does not install an app or reuse a normal installation.
+- Model files, virtual disks, guest credentials and optional speech are excluded. A configured Ubuntu guest is needed to execute project commands. Website access requires a visible guest browser. Approve one operation at a time or use [VM internet → Give VM full internet access](PROJECTS.md#give-the-vm-internet-access) for the session. Disconnect before starting isolated builds.
+- [ChatGPT web](PROJECTS.md#through-a-visible-chatgpt-session) starts with **Without sign-in** selected. You can choose **Signed-in account** and sign in manually in the guest. The website may limit access or require an account. Small changes can also arrive as [text files](PROJECTS.md#when-the-signed-out-site-only-returns-text).
+- Use [preview setup](setup.md#use-the-unpacked-projects-preview) to add a local model or guest. Start setup commands with `./setup.sh --preview` to keep the new keys, disk and profile separate.
+- Use [Projects](PROJECTS.md) for the workflow, [setup](setup.md) for provisioning, the [verification matrix](docs/V2_ACCEPTANCE.md) for tested behavior and [local model results](docs/V2_MODEL_TRIALS.md) for limitations.
+
+This is Projects preview 1 (v1.0.0-projects.1). The binary reports workspace version 1.0.0. Use `--preview` on each launch to keep the preview separate from the stable installation.

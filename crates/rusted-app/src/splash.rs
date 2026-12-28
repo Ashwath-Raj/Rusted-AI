@@ -4,6 +4,8 @@
 //! [`crate::StartupEvent`] updates via `window.__rustedSplashUpdate`, and
 //! exposes Retry / Quit IPC controls on failure without fake progress percentages.
 
+pub(crate) const LOCAL_PROJECTS: &str = "rusted-ai://startup/local-projects";
+
 /// Builds the self-contained splash HTML document embedding the official SVG mark.
 #[must_use]
 pub fn render_splash_html(brand_mark_svg: &str) -> String {
@@ -242,22 +244,33 @@ pub fn render_splash_html(brand_mark_svg: &str) -> String {
     .sp-actions {{
       display: flex;
       gap: 8px;
+      flex-wrap: wrap;
       justify-content: flex-end;
     }}
     .sp-btn {{
-      min-height: 32px;
-      padding: 5px 14px;
+      min-height: 38px;
+      padding: 8px 15px;
       border-radius: 7px;
       border: 1px solid var(--border);
       background: var(--panel-raised);
       color: var(--text-primary);
       font-family: inherit;
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 600;
       cursor: pointer;
     }}
     .sp-btn:hover {{ border-color: var(--border-strong); }}
-    .sp-btn-primary {{ background: var(--accent); border-color: var(--accent); color: #ffffff; }}
+    .sp-btn:focus-visible {{ outline: 2px solid var(--accent-bright); outline-offset: 3px; }}
+    .sp-btn-primary {{ background: var(--accent-bright); border-color: var(--accent-bright); color: var(--bg); }}
+    .sp-btn-primary:hover {{ background: #6ecbff; }}
+    .sp-local {{ display: none; text-decoration: none; align-items: center; margin-right: auto; }}
+    .sp-stages:has(.is-failed:is([data-stage="3"],[data-stage="4"],[data-stage="5"],[data-stage="6"])) + .sp-error-panel .sp-local {{ display: inline-flex; }}
+    @media (max-height: 720px) {{
+      .sp-shell {{ padding: 14px 22px; gap: 10px; }}
+      .sp-main {{ gap: 10px; }}
+      .sp-card {{ padding: 10px 14px; gap: 6px; }}
+      .sp-error-msg {{ max-height: 80px; }}
+    }}
     .sp-btn-danger {{ border-color: rgba(240, 100, 107, 0.5); color: var(--danger); }}
     .sp-footer {{
       display: flex;
@@ -310,6 +323,7 @@ pub fn render_splash_html(brand_mark_svg: &str) -> String {
         <strong id="sp-error-title">Startup failed</strong>
         <pre id="sp-error-msg" class="sp-error-msg"></pre>
         <div class="sp-actions">
+          <a class="sp-btn sp-local" href="{LOCAL_PROJECTS}">Open Projects without guest</a>
           <button type="button" id="sp-retry-btn" class="sp-btn sp-btn-primary">Retry</button>
           <button type="button" id="sp-quit-btn" class="sp-btn sp-btn-danger">Quit</button>
         </div>
@@ -431,7 +445,7 @@ pub fn render_splash_html(brand_mark_svg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_splash_html;
+    use super::{LOCAL_PROJECTS, render_splash_html};
     use crate::{StartupEvent, StartupEventStatus, StartupStage};
 
     #[test]
@@ -440,6 +454,8 @@ mod tests {
         assert!(html.contains("<svg id=\"mark\"></svg>"));
         assert!(html.contains("Autonomous Operations Console"));
         assert!(html.contains("sp-retry-btn"));
+        assert!(html.contains(LOCAL_PROJECTS));
+        assert!(html.contains("Open Projects without guest"));
         assert!(html.contains("sp-quit-btn"));
         assert!(html.contains("sp-elapsed"));
         assert!(html.contains("sp-slide"));

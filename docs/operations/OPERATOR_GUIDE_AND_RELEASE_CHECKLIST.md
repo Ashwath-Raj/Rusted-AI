@@ -69,3 +69,18 @@ shellcheck setup.sh packaging/rusted-ai packaging/install.sh.in scripts/{package
 ./scripts/package-linux.sh
 ./scripts/test-linux-package.sh dist/rusted-ai-1.0.0-linux-x86_64.tar.gz
 ```
+
+## Project preview checks
+
+Use the [Projects walkthrough](../../PROJECTS.md) for grant setup, manual sign-in, local and connected operation, export and recovery. Current source and guest helpers must be deployed together. An older egress helper may lack timed leases. Reprovision the dedicated TAP and firewall using the reviewed host scripts before connected use. Keep persistent egress disabled. Confirm denial before opening the guest browser and again after any approved network action. If a check fails, stop the guest and inspect host firewall state.
+
+Before promoting a release with connected work enabled, record the following evidence with synthetic, non-sensitive data.
+
+- Complete the local file-only example in a clean installation and reopen the project after a restart.
+- Run the isolation, disk-pressure, Git and cancellation checks in the [testing strategy](../engineering/TESTING_STRATEGY.md). Verify the intended guest account cannot administer the guest.
+- With a dedicated manually authenticated test account, inspect the correct existing conversation, then try a new one. Review each external send separately. Check the attachment, generated ZIP, tree, repair diff, actual failing and passing commands and the same visible thread. Exercise a restart. Never bypass an account challenge.
+- Confirm the host transfer preserves untracked files and rejects a concurrent edit. Open the exported summary and the source ZIP. Delete only the dedicated test project.
+- Keep optional application and messaging submission disabled for any untested destination. Use dedicated consenting test recipients and explicit per-action approval. Record no credentials or raw personal data in release evidence.
+- Review the [model trial results](../V2_MODEL_TRIALS.md). A candidate load does not establish task quality. Keep failed roles out of production routing.
+
+A preview built with `RUSTED_PACKAGE_OUT` can be tested separately from `dist/`. Use `scripts/test-linux-package.sh` with the resulting archive. An existing installation with the same version and a different digest is protected from replacement. Use a separate test home or a source build until a new release version is assigned.

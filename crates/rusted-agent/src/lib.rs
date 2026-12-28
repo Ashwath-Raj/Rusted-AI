@@ -12,6 +12,8 @@ use rusted_types::{
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+pub mod project;
+
 /// Crate metadata preserved for runtime inventory reporting.
 pub const SCAFFOLD: ScaffoldDescriptor = ScaffoldDescriptor {
     crate_name: "rusted-agent",
@@ -108,6 +110,32 @@ struct PendingApproval {
     proposal: ToolProposal,
     classification: ClassifiedAction,
     request: ApprovalRequest,
+}
+
+/// Single-use outcome of authorization. Persist the decision before calling dispatch.
+pub enum PreparedApproval {
+    /// A fresh authorization, consumed only once.
+    Dispatch(PlanStepId, AuthorizedToolCall),
+    /// A terminal decision which needs no dispatch.
+    Settled(StepDispatchOutcome),
+}
+
+impl PreparedApproval {
+    /// Consume the authorization once, after the decision has committed.
+    pub fn dispatch<D: ToolDispatcher>(
+        self,
+        record: &mut TaskRecord,
+        dispatcher: &mut D,
+    ) -> Result<StepDispatchOutcome, AgentError> {
+        match self {
+            Self::Settled(outcome) => Ok(outcome),
+            Self::Dispatch(step, call) => {
+                let classification = call.classification().clone();
+                let result = dispatcher.dispatch(&step, call)?;
+                record.handle_tool_result(&step, &classification, result, false)
+            }
+        }
+    }
 }
 
 /// In-memory task lifecycle state machine and audit-trail coordinator.
@@ -570,6 +598,85 @@ impl TaskRecord {
         now_epoch_secs: u64,
         dispatcher: &mut D,
     ) -> Result<StepDispatchOutcome, AgentError> {
+        self.prepare_approval_at(context, decision, reviewer_note, now_epoch_secs)?
+            .dispatch(self, dispatcher)
+    }
+
+    /// Restore an unconsumed review only if the original policy and plan still match.
+    pub fn restore_pending_approval(
+        &mut self,
+        plan: &TaskPlan,
+        context: &PolicyContext,
+        request: &ApprovalRequest,
+        issued_at: u64,
+    ) -> Result<(), AgentError> {
+        let invalid = || {
+            AgentError::Domain(DomainError::validation(
+                "approval scope, plan or policy changed during interruption",
+            ))
+        };
+        plan.validate()?;
+        let step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == request.step_id)
+            .ok_or_else(invalid)?;
+        let prefix = format!("{}:{}:", self.task_id, step.id);
+        let nonce = request
+            .approval_id
+            .strip_prefix(&prefix)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0 && *n < u64::MAX)
+            .ok_or_else(invalid)?;
+        if self.state != TaskState::AwaitingApproval
+            || self.pending_approval.is_some()
+            || plan.task_id != self.task_id
+            || step.tool_name != request.tool_name
+            || self.consumed_approval_ids.contains(&request.approval_id)
+        {
+            return Err(invalid());
+        }
+        let proposal = ToolProposal {
+            schema_version: rusted_types::CONTRACT_SCHEMA_VERSION,
+            tool_name: request.tool_name.clone(),
+            arguments: request.arguments.clone(),
+        };
+        let PolicyDecision::RequiresApproval {
+            request: evaluated,
+            classification,
+        } = PolicyEngine::evaluate_at(
+            context,
+            &self.task_id,
+            &step.id,
+            &proposal,
+            issued_at,
+            request.approval_id.clone(),
+        )
+        else {
+            return Err(invalid());
+        };
+        if &evaluated != request {
+            return Err(invalid());
+        }
+        self.approval_nonce = nonce;
+        self.plan = Some(plan.clone());
+        self.pending_approval = Some(PendingApproval {
+            step_id: step.id.clone(),
+            proposal,
+            classification,
+            request: evaluated,
+        });
+        Ok(())
+    }
+
+    /// Checks approval, deadline and policy without performing any external effect.
+    pub fn prepare_approval_at(
+        &mut self,
+        context: &PolicyContext,
+        decision: ApprovalDecision,
+        reviewer_note: Option<String>,
+        now_epoch_secs: u64,
+    ) -> Result<PreparedApproval, AgentError> {
         if self.state != TaskState::AwaitingApproval {
             return Err(AgentError::InvalidState {
                 state: self.state,
@@ -577,7 +684,7 @@ impl TaskRecord {
             });
         }
         if self.enforce_deadline(now_epoch_secs)? {
-            return Ok(StepDispatchOutcome::TimedOut);
+            return Ok(PreparedApproval::Settled(StepDispatchOutcome::TimedOut));
         }
         if self.cancelled {
             let _ = self.pending_approval.take();
@@ -586,7 +693,7 @@ impl TaskRecord {
                 None,
                 "task cancelled while awaiting approval",
             )?;
-            return Ok(StepDispatchOutcome::Cancelled);
+            return Ok(PreparedApproval::Settled(StepDispatchOutcome::Cancelled));
         }
 
         let Some(pending) = self.pending_approval.take() else {
@@ -627,7 +734,9 @@ impl TaskRecord {
                         Some(pending.step_id),
                         "capability revoked while awaiting approval",
                     )?;
-                    return Ok(StepDispatchOutcome::Blocked { reason });
+                    return Ok(PreparedApproval::Settled(StepDispatchOutcome::Blocked {
+                        reason,
+                    }));
                 }
                 let call = PolicyEngine::apply_approval(
                     &pending.request,
@@ -639,14 +748,12 @@ impl TaskRecord {
                     now_epoch_secs,
                     &mut self.consumed_approval_ids,
                 )?;
-                let classification = call.classification().clone();
                 self.transition(
                     TaskState::Executing,
                     Some(pending.step_id.clone()),
                     "executing human-approved step",
                 )?;
-                let result = dispatcher.dispatch(&pending.step_id, call)?;
-                self.handle_tool_result(&pending.step_id, &classification, result, false)
+                Ok(PreparedApproval::Dispatch(pending.step_id, call))
             }
             ApprovalDecision::Rejected | ApprovalDecision::Cancelled => {
                 self.transition(
@@ -654,7 +761,7 @@ impl TaskRecord {
                     Some(pending.step_id),
                     "approval rejected or cancelled",
                 )?;
-                Ok(StepDispatchOutcome::Cancelled)
+                Ok(PreparedApproval::Settled(StepDispatchOutcome::Cancelled))
             }
             ApprovalDecision::TimedOut => {
                 self.transition(
@@ -662,7 +769,7 @@ impl TaskRecord {
                     Some(pending.step_id),
                     "approval timed out",
                 )?;
-                Ok(StepDispatchOutcome::TimedOut)
+                Ok(PreparedApproval::Settled(StepDispatchOutcome::TimedOut))
             }
         }
     }

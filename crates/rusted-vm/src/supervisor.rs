@@ -3,6 +3,7 @@
 //! Owns the QEMU child process, private QMP Unix-domain client, and per-VM runtime
 //! directory. Raw QMP commands are never exposed outside `rusted-vm`.
 
+mod socket;
 use crate::config::{VmConfig, VmDisplayConfig, validate_safe_path};
 use crate::error::{VmError, VmLifecycleState};
 use crate::qmp::{QmpClient, QmpClientConfig, QmpEvent};
@@ -89,6 +90,7 @@ pub struct VmSupervisor {
     config: VmConfig,
     state: VmLifecycleState,
     runtime_prepared: bool,
+    socket_lock: Option<socket::Lease>,
     child: Option<Child>,
     qmp: Option<QmpClient>,
     event_rx: Option<mpsc::Receiver<QmpEvent>>,
@@ -103,6 +105,7 @@ impl VmSupervisor {
             config,
             state: VmLifecycleState::Stopped,
             runtime_prepared: false,
+            socket_lock: None,
             child: None,
             qmp: None,
             event_rx: None,
@@ -214,6 +217,12 @@ impl VmSupervisor {
 
         match self.wait_for_qmp_ready().await {
             Ok((qmp_client, event_rx)) => {
+                if let Err(err) = socket::remember(&self.config.qmp.socket_path) {
+                    self.terminate_owned_child().await?;
+                    self.cleanup_runtime_dir().await?;
+                    self.state = VmLifecycleState::Failed;
+                    return Err(err);
+                }
                 self.qmp = Some(qmp_client);
                 self.event_rx = Some(event_rx);
                 self.state = VmLifecycleState::Running;
@@ -397,11 +406,6 @@ impl VmSupervisor {
     }
 
     async fn prepare_runtime_dir(&mut self) -> Result<(), VmError> {
-        if self.config.qmp.socket_path.exists() {
-            return Err(VmError::InvalidConfig {
-                message: "QMP socket path is already in use; refusing to unlink it".into(),
-            });
-        }
         tokio::fs::create_dir_all(&self.config.runtime_dir)
             .await
             .map_err(|source| VmError::Io {
@@ -423,6 +427,7 @@ impl VmSupervisor {
             enforce_unix_mode(parent, 0o700, "set QMP parent dir mode 0700").await?;
         }
 
+        self.socket_lock = Some(socket::claim(&self.config.qmp.socket_path).await?);
         self.runtime_prepared = true;
         Ok(())
     }
@@ -439,6 +444,8 @@ impl VmSupervisor {
                 source,
             });
         }
+        socket::forget(&self.config.qmp.socket_path);
+        self.socket_lock = None;
         if let Err(source) = tokio::fs::remove_dir(&self.config.runtime_dir).await
             && !matches!(
                 source.kind(),
@@ -579,6 +586,7 @@ impl Drop for VmSupervisor {
     fn drop(&mut self) {
         if self.runtime_prepared {
             let _ = std::fs::remove_file(&self.config.qmp.socket_path);
+            socket::forget(&self.config.qmp.socket_path);
         }
     }
 }
@@ -737,19 +745,7 @@ mod tests {
         ) -> Result<PathBuf, std::io::Error> {
             let path = self.root.join(name);
             let content = format!("#!/bin/sh\n{script_body}\n");
-            // A concurrent test can fork while we have a writable descriptor
-            // open, making an immediate exec fail with ETXTBSY. Only the
-            // short-lived installer opens the executable itself for writing.
-            let source = path.with_extension("source");
-            std::fs::write(&source, content)?;
-            let status = std::process::Command::new("install")
-                .args(["-m", "700", "--"])
-                .arg(source)
-                .arg(&path)
-                .status()?;
-            if !status.success() {
-                return Err(std::io::Error::other("failed to install test fixture"));
-            }
+            crate::install_fixture(&path, content)?;
             Ok(path)
         }
 
@@ -918,6 +914,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_qmp_requires_recorded_identity_dead_listener_and_exclusive_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = TestWorkspace::new("socket")?;
+        let path = ws.root.join("control.sock");
+        let listener = UnixListener::bind(&path)?;
+        assert!(socket::claim(&path).await.is_err());
+        socket::remember(&path)?;
+        assert!(socket::claim(&path).await.is_err());
+        drop(listener);
+        // Concurrent process-spawn tests can briefly inherit the listener until
+        // exec. Prove it is actually dead before testing stale-socket recovery.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .await??;
+        let guard = socket::claim(&path).await?;
+        assert!(!path.exists());
+        assert!(socket::claim(&path).await.is_err());
+        drop(guard);
+        let original = UnixListener::bind(&path)?;
+        socket::remember(&path)?;
+        drop(original);
+        std::fs::remove_file(&path)?;
+        let replacement = UnixListener::bind(&path)?;
+        assert!(socket::claim(&path).await.is_err());
+        tokio::net::UnixStream::connect(&path).await?;
+        drop(replacement);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_launch_preserves_existing_socket() -> Result<(), Box<dyn std::error::Error>> {
         let ws = TestWorkspace::new("occupied")?;
         let cfg = ws.vm_config(ws.write_fake_binary("fake-qemu.sh", "exit 1")?);
@@ -940,7 +975,9 @@ mod tests {
     async fn supervisor_escalates_to_force_kill_on_shutdown_timeout()
     -> Result<(), Box<dyn std::error::Error>> {
         let ws = TestWorkspace::new("escalate")?;
-        let bin = ws.write_fake_binary("fake-qemu-hang.sh", "sleep 60")?;
+        // Replace the shell so killing the supervised PID also closes the
+        // fixture's descriptors. An orphaned sleep holds test pipes open.
+        let bin = ws.write_fake_binary("fake-qemu-hang.sh", "exec sleep 60")?;
         let mut cfg = ws.vm_config(bin);
         cfg.timeouts.graceful_shutdown_timeout = Duration::from_millis(80);
         let sock = cfg.qmp.socket_path.clone();
@@ -979,7 +1016,7 @@ mod tests {
 
         // Startup timeout when QMP socket never appears
         let ws_to = TestWorkspace::new("timeout")?;
-        let hang_bin = ws_to.write_fake_binary("fake-qemu-noqmp.sh", "sleep 60")?;
+        let hang_bin = ws_to.write_fake_binary("fake-qemu-noqmp.sh", "exec sleep 60")?;
         let mut cfg_to = ws_to.vm_config(hang_bin);
         cfg_to.timeouts.startup_timeout = Duration::from_millis(100);
         let runtime_dir = cfg_to.runtime_dir.clone();

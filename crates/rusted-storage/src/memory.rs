@@ -19,8 +19,18 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::debug;
 
+mod projects;
+
 #[derive(Debug, Default)]
 struct StoreState {
+    project_cleanup: std::collections::BTreeSet<String>,
+    projects: BTreeMap<
+        String,
+        (
+            rusted_types::project::Project,
+            Vec<rusted_types::project::ProjectEvent>,
+        ),
+    >,
     tasks: BTreeMap<String, PersistedTask>,
     audit_events: BTreeMap<String, Vec<TaskAuditEvent>>,
     approvals: BTreeMap<String, PersistedApproval>,

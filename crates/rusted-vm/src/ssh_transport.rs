@@ -49,140 +49,8 @@ pub struct WorkspaceTransferFile {
 /// Computes lowercase hex FIPS 180-4 SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let bit_len = (bytes.len() as u64).saturating_mul(8);
-    let mut padded = bytes.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
-        let mut w = [0_u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Configuration for the authenticated private host/guest SSH management channel.
@@ -295,6 +163,12 @@ impl SshManagementConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum GuestManagementOp {
+    /// Check the Projects helper and its account before staging or connecting.
+    ProjectAccount,
+    /// One interaction in the isolated browser profile.
+    Website(rusted_types::web::BrowserStep),
+    /// One fixed sandboxed project command or its reconciliation record.
+    ProjectProcess(rusted_types::project::GuestProcess),
     /// Execute a bounded, non-shell-interpolated program inside the guest.
     Exec(GuestExecRequest),
     /// Read up to `max_bytes` from a guest workspace file.
@@ -367,6 +241,12 @@ pub struct GuestChannelEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GuestChannelResult {
+    /// The isolated helper confirmed a supported, non-administrative account.
+    ProjectAccount,
+    /// Visible, bounded browser observations.
+    Website(rusted_types::web::PageState),
+    /// Durable guest project command observation.
+    ProjectProcess(rusted_types::project::ProcessState),
     /// Command execution result.
     Exec(GuestExecResponse),
     /// File bytes read from the guest.
@@ -524,7 +404,29 @@ impl SshGuestTransport {
     /// Builds the explicit, non-shell-interpolated `ssh` argument vector.
     #[must_use]
     pub fn build_ssh_argv(&self) -> Vec<OsString> {
-        let mut argv = Vec::new();
+        // This point-to-point management connection has its own key and
+        // pinned host identity. Never inherit workstation proxy, multiplexing,
+        // forwarding or identity settings from system or user SSH profiles.
+        let mut argv: Vec<_> = [
+            "-F",
+            "/dev/null",
+            "-T",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "IdentityAgent=none",
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "KbdInteractiveAuthentication=no",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "HostKeyAlgorithms=ssh-ed25519",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         argv.push(OsString::from("-o"));
         argv.push(OsString::from("BatchMode=yes"));
         argv.push(OsString::from("-o"));
@@ -575,7 +477,11 @@ impl SshGuestTransport {
         self.config.validate()?;
         self.config.verify_key_permissions()?;
 
-        if matches!(operation, GuestManagementOp::NetworkRequest { .. })
+        let online_recipe = matches!(&operation, GuestManagementOp::ProjectProcess(rusted_types::project::GuestProcess {action:rusted_types::project::ProcessAction::Start {recipe,..},..}) if recipe.network());
+        if (matches!(
+            operation,
+            GuestManagementOp::NetworkRequest { .. } | GuestManagementOp::Website(_)
+        ) || online_recipe)
             && matches!(self.current_egress_state(), NetworkEgressState::Disabled)
         {
             return Err(VmError::PolicyViolation {
@@ -807,7 +713,23 @@ pub struct QemuGuestRuntimeClient {
     transport: Arc<SshGuestTransport>,
     screenshot_scratch_dir: PathBuf,
     host_firewall: Option<Arc<dyn HostEgressFirewall>>,
+    session_web: std::sync::Mutex<Option<WebScope>>,
     screenshot_capture_lock: tokio::sync::Mutex<()>,
+}
+
+struct WebScope {
+    owner: String,
+    run: String,
+    expires: std::time::Instant,
+}
+
+fn manual_profile(id: &str) -> bool {
+    id.strip_prefix("vm-internet-").is_some_and(|key| {
+        key.len() == 32
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
 }
 
 impl QemuGuestRuntimeClient {
@@ -839,6 +761,7 @@ impl QemuGuestRuntimeClient {
             transport,
             screenshot_scratch_dir,
             host_firewall,
+            session_web: std::sync::Mutex::new(None),
             screenshot_capture_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -881,7 +804,75 @@ impl QemuGuestRuntimeClient {
     }
 }
 
+fn confirm_project_egress(
+    firewall: &dyn HostEgressFirewall,
+    transport: &SshGuestTransport,
+    enabled: bool,
+    requires_lease: bool,
+) -> Result<(), VmError> {
+    let observed = if requires_lease {
+        firewall.probe_project_status()?
+    } else {
+        firewall.probe_status()?
+    };
+    if firewall.is_host_enforced()
+        && observed.trim() == if enabled { "allow" } else { "deny" }
+        && matches!(
+            transport.current_egress_state(),
+            NetworkEgressState::Enabled { .. }
+        ) == enabled
+    {
+        return Ok(());
+    }
+    Err(VmError::PolicyViolation {
+        message: "Cannot verify the host firewall state.".into(),
+    })
+}
+
 impl GuestRuntimeClient for QemuGuestRuntimeClient {
+    fn check_project_account(
+        &self,
+        timeout: Duration,
+        requires_lease: bool,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        Box::pin(async move {
+            let manual = requires_lease
+                && matches!(self.egress_state(),
+                NetworkEgressState::Enabled{profile_id} if manual_profile(&profile_id));
+            if !manual && self.egress_state() != NetworkEgressState::Disabled {
+                return Err(VmError::PolicyViolation {
+                    message: "Project preparation requires an offline guest.".into(),
+                });
+            }
+            // Normal QEMU clients have an independent host firewall. A client
+            // without one cannot obtain a network lease even after this check.
+            if let Some(firewall) = self.host_firewall.clone() {
+                // The bounded status helper runs a subprocess. Only its
+                // read-only probe may outlive cancellation of this future.
+                let transport = Arc::clone(&self.transport);
+                tokio::task::spawn_blocking(move || {
+                    confirm_project_egress(firewall.as_ref(), &transport, manual, requires_lease)
+                })
+                .await
+                .map_err(|_| VmError::PolicyViolation {
+                    message: "The host firewall check did not finish.".into(),
+                })??;
+            } else if requires_lease {
+                return Err(VmError::ProjectEgressUnavailable);
+            }
+            match self
+                .transport
+                .send_envelope(GuestManagementOp::ProjectAccount, timeout)
+                .await?
+            {
+                GuestChannelResult::ProjectAccount => Ok(()),
+                _ => Err(VmError::GuestChannel {
+                    detail: "The project helper did not confirm its account.".into(),
+                }),
+            }
+        })
+    }
+
     fn capture_screenshot(
         &self,
         max_bytes: usize,
@@ -1210,6 +1201,178 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
         self.transport.current_egress_state()
     }
 
+    fn website(
+        &self,
+        request: rusted_types::web::BrowserStep,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::web::PageState, VmError>> {
+        Box::pin(async move {
+            let permitted = match self.egress_state() {
+                NetworkEgressState::Enabled { profile_id } if manual_profile(&profile_id) => {
+                    self.session_web.lock().is_ok_and(|binding| {
+                        binding.as_ref().is_some_and(|scope| {
+                            scope.owner == profile_id
+                                && scope.run == request.run
+                                && scope.expires > std::time::Instant::now()
+                        })
+                    })
+                }
+                NetworkEgressState::Enabled { profile_id } => profile_id == request.run,
+                NetworkEgressState::Disabled => false,
+            };
+            if !permitted {
+                return Err(VmError::PolicyViolation {
+                    message: "Browser approval and egress profiles differ".into(),
+                });
+            }
+            match self
+                .transport
+                .send_envelope(GuestManagementOp::Website(request), timeout)
+                .await?
+            {
+                GuestChannelResult::Website(page) => Ok(page),
+                _ => Err(VmError::GuestChannel {
+                    detail: "Missing browser observation".into(),
+                }),
+            }
+        })
+    }
+
+    fn project_process(
+        &self,
+        request: rusted_types::project::GuestProcess,
+        timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::project::ProcessState, VmError>> {
+        Box::pin(async move {
+            if let rusted_types::project::ProcessAction::Start { recipe, .. } = request.action {
+                match self.transport.current_egress_state() {
+                    NetworkEgressState::Disabled if !recipe.network() => {}
+                    NetworkEgressState::Enabled { profile_id }
+                        if recipe.network() && profile_id == request.run => {}
+                    _ => {
+                        return Err(VmError::PolicyViolation {
+                            message: "The recipe and approved guest network scope differ".into(),
+                        });
+                    }
+                }
+            }
+            match self
+                .transport
+                .send_envelope(GuestManagementOp::ProjectProcess(request), timeout)
+                .await?
+            {
+                GuestChannelResult::ProjectProcess(state) => Ok(state),
+                _ => Err(VmError::GuestChannel {
+                    detail: "Missing project process receipt".into(),
+                }),
+            }
+        })
+    }
+
+    fn begin_project_lease(&self, id: &str, seconds: u64) -> Result<(), VmError> {
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !(1..=600).contains(&seconds)
+        {
+            return Err(VmError::PolicyViolation {
+                message: "Invalid project network scope.".into(),
+            });
+        }
+        self.verify_project_egress(false)?;
+        let fw = self.host_firewall.as_ref().ok_or(VmError::NotImplemented)?;
+        fw.enable_project_lease(id, seconds)?;
+        self.transport
+            .set_egress_state(NetworkEgressState::Enabled {
+                profile_id: id.to_owned(),
+            });
+        Ok(())
+    }
+
+    fn begin_manual_lease(&self, owner: &str, seconds: u64) -> Result<(), VmError> {
+        if !manual_profile(owner) || !(1..=90).contains(&seconds) {
+            return Err(VmError::ProjectEgressUnavailable);
+        }
+        self.verify_project_egress(false)?;
+        self.host_firewall
+            .as_ref()
+            .ok_or(VmError::NotImplemented)?
+            .enable_project_lease(owner, seconds)?;
+        self.transport
+            .set_egress_state(NetworkEgressState::Enabled {
+                profile_id: owner.into(),
+            });
+        self.verify_project_egress(true)
+    }
+
+    fn bind_session_web(&self, owner: &str, run: &str, seconds: u64) -> Result<(), VmError> {
+        if !manual_profile(owner)
+            || !(1..=600).contains(&seconds)
+            || run.len() != 64
+            || !run
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(VmError::ProjectEgressUnavailable);
+        }
+        self.verify_project_egress(true)?;
+        let mut scope = self
+            .session_web
+            .lock()
+            .map_err(|_| VmError::ProjectEgressUnavailable)?;
+        if scope.is_some()
+            || !matches!(self.egress_state(),
+            NetworkEgressState::Enabled {profile_id} if owner == profile_id)
+        {
+            return Err(VmError::ProjectEgressUnavailable);
+        }
+        *scope = Some(WebScope {
+            owner: owner.into(),
+            run: run.into(),
+            expires: std::time::Instant::now() + Duration::from_secs(seconds),
+        });
+        Ok(())
+    }
+
+    fn unbind_session_web(&self, owner: &str, run: &str) -> Result<(), VmError> {
+        let mut scope = self
+            .session_web
+            .lock()
+            .map_err(|_| VmError::ProjectEgressUnavailable)?;
+        if !scope
+            .as_ref()
+            .is_some_and(|s| s.owner == owner && s.run == run)
+        {
+            return Err(VmError::ProjectEgressUnavailable);
+        }
+        *scope = None;
+        Ok(())
+    }
+
+    fn renew_manual_lease(&self, id: &str, seconds: u64) -> Result<(), VmError> {
+        if !manual_profile(id)
+            || !(1..=90).contains(&seconds)
+            || !matches!(self.egress_state(), NetworkEgressState::Enabled { profile_id } if profile_id == id)
+        {
+            return Err(VmError::ProjectEgressUnavailable);
+        }
+        self.verify_project_egress(true)?;
+        self.host_firewall
+            .as_ref()
+            .ok_or(VmError::NotImplemented)?
+            .enable_project_lease(id, seconds)?;
+        self.verify_project_egress(true)
+    }
+
+    fn verify_project_egress(&self, enabled: bool) -> Result<(), VmError> {
+        let firewall = self
+            .host_firewall
+            .as_deref()
+            .ok_or(VmError::NotImplemented)?;
+        confirm_project_egress(firewall, &self.transport, enabled, true)
+    }
+
     fn set_egress_state(&self, state: NetworkEgressState) {
         let _ = self.try_set_egress_state(state);
     }
@@ -1219,6 +1382,9 @@ impl GuestRuntimeClient for QemuGuestRuntimeClient {
             NetworkEgressState::Disabled => {
                 self.transport
                     .set_egress_state(NetworkEgressState::Disabled);
+                if let Ok(mut scope) = self.session_web.lock() {
+                    *scope = None;
+                }
                 if let Some(fw) = &self.host_firewall {
                     fw.revoke_egress("task_scope_revoked")?;
                 }
@@ -1580,13 +1746,12 @@ mod tests {
         let ssh_bin = dir.join("fake_ssh.sh");
         let key_path = dir.join("id_ed25519");
         let known_hosts = dir.join("known_hosts");
-        std::fs::write(&ssh_bin, "#!/bin/sh\necho '{}'\n")?;
+        crate::install_fixture(&ssh_bin, "#!/bin/sh\necho '{}'\n")?;
         std::fs::write(&key_path, "fake-key")?;
         std::fs::write(&known_hosts, "127.0.0.1 ssh-ed25519 AAAA\n")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o700))?;
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(SshManagementConfig {
@@ -1604,7 +1769,7 @@ mod tests {
     #[test]
     fn ssh_config_rejects_root_wildcard_and_insecure_key_permissions()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_ssh_cfg_test");
+        let temp = std::env::temp_dir().join(format!("rusted_ssh_cfg_test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp)?;
         let cfg = sample_ssh_config(&temp)?;
@@ -1636,7 +1801,8 @@ mod tests {
     #[test]
     fn ssh_argv_enforces_strict_host_key_checking_and_batch_mode()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_ssh_argv_test");
+        let temp =
+            std::env::temp_dir().join(format!("rusted_ssh_argv_test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp)?;
         let cfg = sample_ssh_config(&temp)?;
@@ -1647,6 +1813,9 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         assert!(argv.contains(&"BatchMode=yes".to_string()));
+        assert!(argv.starts_with(&["-F".to_owned(), "/dev/null".to_owned(), "-T".to_owned()]));
+        assert!(argv.contains(&"IdentityAgent=none".to_owned()));
+        assert!(argv.contains(&"GlobalKnownHostsFile=/dev/null".to_owned()));
         assert!(argv.contains(&"StrictHostKeyChecking=yes".to_string()));
         assert!(argv.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(argv.contains(&"rusted@127.0.0.1".to_string()));
@@ -1657,20 +1826,16 @@ mod tests {
     #[tokio::test]
     async fn ssh_transport_correlates_envelopes_and_rejects_egress_when_disabled()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_ssh_exec_test");
+        let temp =
+            std::env::temp_dir().join(format!("rusted_ssh_exec_test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp)?;
         let mut cfg = sample_ssh_config(&temp)?;
         let fake_ssh = temp.join("fake_ssh_echo.sh");
-        std::fs::write(
+        crate::install_fixture(
             &fake_ssh,
             "#!/bin/sh\nread _line\nprintf '{\"protocol_version\":1,\"correlation_id\":1,\"ok\":true,\"result\":{\"kind\":\"exec\",\"exit_code\":0,\"stdout\":\"ok\",\"stderr\":\"\",\"truncated\":false},\"error\":null}'\n",
         )?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700))?;
-        }
         cfg.ssh_binary = fake_ssh;
         let transport = SshGuestTransport::new(cfg)?;
 
@@ -1706,7 +1871,10 @@ mod tests {
     #[test]
     fn workspace_transfer_roundtrip_verifies_sha256_and_rejects_tampering()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_workspace_transfer_test");
+        let temp = std::env::temp_dir().join(format!(
+            "rusted_workspace_transfer_test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&temp);
         let src = temp.join("src");
         let dst = temp.join("dst");
@@ -1742,11 +1910,25 @@ mod tests {
     }
 
     struct StubHostFirewall {
+        timed: bool,
         fail_allow: bool,
         calls: std::sync::Mutex<Vec<String>>,
+        first_probe: std::sync::OnceLock<std::thread::ThreadId>,
     }
 
     impl HostEgressFirewall for StubHostFirewall {
+        fn enable_project_lease(&self, owner: &str, seconds: u64) -> Result<(), VmError> {
+            assert!(self.timed && (1..=90).contains(&seconds));
+            self.enable_task_egress(owner)
+        }
+
+        fn probe_project_status(&self) -> Result<String, VmError> {
+            if self.timed {
+                self.probe_status()
+            } else {
+                Err(VmError::ProjectEgressUnavailable)
+            }
+        }
         fn enforce_default_denied(&self) -> Result<(), VmError> {
             if let Ok(mut g) = self.calls.lock() {
                 g.push("deny-default".to_string());
@@ -1774,6 +1956,7 @@ mod tests {
         }
 
         fn probe_status(&self) -> Result<String, VmError> {
+            self.first_probe.get_or_init(|| std::thread::current().id());
             let allowed = self
                 .calls
                 .lock()
@@ -1788,10 +1971,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn qemu_guest_client_fails_closed_when_host_firewall_denies_or_revokes()
+    #[tokio::test]
+    async fn qemu_guest_client_fails_closed_when_host_firewall_denies_or_revokes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_vm_fw_fail_closed");
+        let temp =
+            std::env::temp_dir().join(format!("rusted_vm_fw_fail_closed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp)?;
         let key_path = temp.join("id_ed25519");
@@ -1841,8 +2025,10 @@ mod tests {
 
         // 1. Failing host firewall keeps transport egress Disabled (fail closed).
         let failing_fw = Arc::new(StubHostFirewall {
+            timed: false,
             fail_allow: true,
             calls: std::sync::Mutex::new(Vec::new()),
+            first_probe: Default::default(),
         });
         let client_fail = QemuGuestRuntimeClient::with_host_firewall(
             Arc::clone(&sup),
@@ -1862,8 +2048,10 @@ mod tests {
 
         // 2. Working host firewall transitions deny -> allow -> revoke cleanly.
         let ok_fw = Arc::new(StubHostFirewall {
+            timed: false,
             fail_allow: false,
             calls: std::sync::Mutex::new(Vec::new()),
+            first_probe: Default::default(),
         });
         let client_ok = QemuGuestRuntimeClient::with_host_firewall(
             sup,
@@ -1882,13 +2070,44 @@ mod tests {
         client_ok.try_set_egress_state(NetworkEgressState::Disabled)?;
         assert_eq!(client_ok.egress_state(), NetworkEgressState::Disabled);
 
-        let calls = ok_fw.calls.lock().map_err(|_| "lock poisoned")?;
-        assert_eq!(
-            *calls,
-            vec!["deny-default", "allow:task-2", "revoke:task_scope_revoked"]
-        );
+        {
+            let calls = ok_fw.calls.lock().map_err(|_| "lock poisoned")?;
+            assert_eq!(
+                *calls,
+                vec!["deny-default", "allow:task-2", "revoke:task_scope_revoked"]
+            );
+        }
 
-        drop(calls);
+        // A mismatch must fail before preparing an SSH request. The helper
+        // must not run on this single-threaded async executor.
+        let next = || {
+            client_ok
+                .transport()
+                .next_correlation_id
+                .load(Ordering::Relaxed)
+        };
+        let before = next();
+        ok_fw.enable_task_egress("external")?;
+        assert!(matches!(
+            client_ok
+                .check_project_account(Duration::from_secs(1), false)
+                .await,
+            Err(VmError::PolicyViolation { .. })
+        ));
+        assert_eq!(next(), before);
+        let thread = ok_fw.first_probe.get().ok_or("missing firewall probe")?;
+        assert_ne!(*thread, std::thread::current().id());
+        ok_fw.revoke_egress("test")?;
+        // A legacy firewall can report "deny" but has no project lease.
+        assert!(matches!(
+            client_ok
+                .check_project_account(Duration::from_secs(1), true)
+                .await,
+            Err(VmError::ProjectEgressUnavailable)
+        ));
+        assert!(client_ok.verify_project_egress(false).is_err());
+        assert_eq!(next(), before);
+
         client_ok.enable_persistent_egress(PROTOTYPE_PERSISTENT_EGRESS_PROFILE)?;
         assert_eq!(
             client_ok.egress_state(),
@@ -1897,6 +2116,39 @@ mod tests {
             }
         );
 
+        // The operator grant gives no browser run permission. A nested web
+        // action has its own ID and cannot reconnect a disconnected guest.
+        let timed = Arc::new(StubHostFirewall {
+            timed: true,
+            fail_allow: false,
+            calls: Default::default(),
+            first_probe: Default::default(),
+        });
+        let client = QemuGuestRuntimeClient::with_host_firewall(
+            client_ok.supervisor.clone(),
+            client_ok.transport.clone(),
+            temp.join("manual"),
+            Some(timed.clone()),
+        );
+        client.enforce_default_denied_egress()?;
+        let owner = format!("vm-internet-{}", "d".repeat(32));
+        let run = "c".repeat(64);
+        client.begin_manual_lease(&owner, 90)?;
+        assert!(client.bind_session_web("wrong", &run, 30).is_err());
+        client.bind_session_web(&owner, &run, 30)?;
+        assert!(client.bind_session_web(&owner, &run, 30).is_err());
+        assert!(client.unbind_session_web(&owner, "other").is_err());
+        client.renew_manual_lease(&owner, 90)?;
+        client.unbind_session_web(&owner, &run)?;
+        client.verify_project_egress(true)?;
+        timed.revoke_egress("expiry")?;
+        assert!(client.renew_manual_lease(&owner, 90).is_err());
+        assert_eq!(timed.probe_status()?, "deny");
+        client.try_set_egress_state(NetworkEgressState::Disabled)?;
+        assert!(client.bind_session_web(&owner, &run, 30).is_err());
+        assert!(client.renew_manual_lease(&owner, 90).is_err());
+        client.verify_project_egress(false)?;
+
         let _ = std::fs::remove_dir_all(&temp);
         Ok(())
     }
@@ -1904,7 +2156,8 @@ mod tests {
     #[tokio::test]
     async fn display_observer_subscription_streams_events_and_kills_child_on_cancel()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = std::env::temp_dir().join("rusted_vm_display_sub_test");
+        let temp =
+            std::env::temp_dir().join(format!("rusted_vm_display_sub_test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp)?;
 
@@ -1917,10 +2170,10 @@ mod tests {
             &known_hosts,
             "169.254.42.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n",
         )?;
-        std::fs::write(
+        crate::install_fixture(
             &fake_ssh,
             format!(
-                "#!/bin/sh\necho $$ > \"{}\"\necho '{{\"type\":\"connected\",\"display\":\":0\",\"width\":1280,\"height\":800}}'\necho '{{\"type\":\"changed\",\"seq\":1,\"width\":1280,\"height\":800,\"region_count\":2,\"reason\":\"damage\"}}'\nsleep 30\n",
+                "#!/bin/sh\necho $$ > \"{}\"\necho '{{\"type\":\"connected\",\"display\":\":0\",\"width\":1280,\"height\":800}}'\necho '{{\"type\":\"changed\",\"seq\":1,\"width\":1280,\"height\":800,\"region_count\":2,\"reason\":\"damage\"}}'\nexec sleep 30\n",
                 pid_file.display()
             ),
         )?;
@@ -1928,7 +2181,6 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))?;
         }
 
         let transport = Arc::new(SshGuestTransport::new(SshManagementConfig {
@@ -2029,12 +2281,7 @@ mod tests {
 
         // Dead observer when VM is stopped reports Disconnected cleanly.
         let dead_ssh = temp.join("dead_ssh.sh");
-        std::fs::write(&dead_ssh, "#!/bin/sh\nexit 1\n")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dead_ssh, std::fs::Permissions::from_mode(0o755))?;
-        }
+        crate::install_fixture(&dead_ssh, "#!/bin/sh\nexit 1\n")?;
         let dead_transport = Arc::new(SshGuestTransport::new(SshManagementConfig {
             ssh_binary: dead_ssh,
             management_host: "169.254.42.2".to_string(),

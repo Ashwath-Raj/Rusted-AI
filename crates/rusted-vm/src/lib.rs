@@ -56,6 +56,25 @@ pub const fn scaffold_info() -> ScaffoldDescriptor {
     SCAFFOLD
 }
 
+// A sibling test can fork while this process holds a writable descriptor,
+// making exec fail with ETXTBSY. Only the installer opens the executable
+// itself for writing, and exits before the test can try to run it.
+#[cfg(test)]
+fn install_fixture(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let source = path.with_extension("source");
+    std::fs::write(&source, content)?;
+    let status = std::process::Command::new("install")
+        .args(["-m", "700", "--"])
+        .arg(&source)
+        .arg(path)
+        .status()?;
+    std::fs::remove_file(source)?;
+    if !status.success() {
+        return Err(std::io::Error::other("failed to install test fixture"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

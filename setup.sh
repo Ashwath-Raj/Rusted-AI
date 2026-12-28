@@ -13,7 +13,10 @@ No options installs the local CPU Control Room. Existing profiles are kept.
 --model-dir DIR    Use existing verified model assets in place
 --guest-kit        Generate a private identity and a public guest provisioning ISO
 --attach-guest     Register a powered-off dedicated guest and its verified SSH public key
---check            Report readiness of the default installation without changing it
+--check            Report readiness of the selected installation
+--preview          Put this first to configure the unpacked Projects preview.
+                   No release install, launcher replacement or shared guest.
+                   Example: ./setup.sh --preview --guest-kit
 Read setup.md before preparing a guest or downloading model assets.
 HELP
 }
@@ -22,10 +25,18 @@ state=${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai
 config=${XDG_CONFIG_HOME:-$HOME/.config}/rusted-ai
 releases=${XDG_DATA_HOME:-$HOME/.local/share}/rusted-ai/releases
 bin=$HOME/.local/bin
-vm=$state/state/vm-runtime
-model=$state/models/gemma4-e2b
 profile=$config/config.toml
 launcher=$bin/rusted-ai
+preview=0
+if [[ ${1:-} == --preview ]]; then
+    shift
+    preview=1
+    state=${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai-projects
+    profile=$state/config.toml
+    launcher=$root/rusted-ai
+fi
+vm=$state/state/vm-runtime
+model=$state/models/gemma4-e2b
 mode=install
 assets=
 disk=
@@ -56,7 +67,11 @@ done
 if [[ $mode == check ]]; then
     [[ -x $launcher && -f $profile ]] || fail 'Run ./setup.sh to install the Control Room'
     "$launcher" --version
-    RUSTED_AI_CONFIG="$profile" "$launcher" --check-config
+    if ((preview)); then
+        "$launcher" --preview --check-config
+    else
+        RUSTED_AI_CONFIG="$profile" "$launcher" --check-config
+    fi
     missing=0
     for path in "$model"/*.gguf "$model/metadata/tokenizer.json" "$vm/id_ed25519" \
         "$vm/known_hosts" "$vm/guest-overlay.qcow2" "$state/vm/ubuntu-desktop-guest.qcow2" \
@@ -67,6 +82,10 @@ if [[ $mode == check ]]; then
         echo 'Model verification failed'; missing=1
     fi
     if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then echo 'KVM unavailable'; missing=1; fi
+    if ! cmp -s /usr/local/sbin/rusted-ai-egress-ctl "$(dirname -- "$(readlink -f -- "$launcher")")/scripts/rusted-ai-egress-ctl"; then
+        echo 'Host firewall helper differs from this package. Check timed access in setup.md before connecting.'
+        missing=1
+    fi
     if [[ ! -e /sys/class/net/rustedtap0 ]]; then echo 'Private guest TAP unavailable'; missing=1; fi
     if ((missing)); then echo 'Control Room installed. Optional task prerequisites are incomplete.'; exit 2; fi
     echo 'Default files and devices present. Start the app to verify live VM and inference readiness.'
@@ -82,47 +101,61 @@ fi
 (cd "$root" && sha256sum --check --quiet --strict SHA256SUMS) || fail 'Damaged archive. Download it again.'
 version=$(<"$root/VERSION")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid release version'
-dest=$releases/$version
-if [[ -e $launcher || -L $launcher ]]; then
-    [[ -L $launcher && $(readlink -- "$launcher") == "$releases/"*/rusted-ai ]] ||
-        fail "Refusing to replace an unrelated $launcher"
+if ((preview)); then
+    dest=$root
+    "$launcher" --preview --check-config
+    for path in "$state"/{state,vm,models,data,artifacts} "$vm"; do
+        [[ ! -L $path ]] || fail "Refusing symlinked preview directory $path"
+        mkdir -p -- "$path"
+        [[ -O $path && -d $path ]] || fail "Expected a directory owned by this user at $path"
+        chmod 700 "$path"
+    done
+    stage=$(mktemp -d "$state/.prepare.XXXXXXXX")
+else
+    dest=$releases/$version
+    if [[ -e $launcher || -L $launcher ]]; then
+        [[ -L $launcher && $(readlink -- "$launcher") == "$releases/"*/rusted-ai ]] ||
+            fail "Refusing to replace an unrelated $launcher"
+    fi
+    [[ ! -L $profile && ! -L $dest ]] || fail 'Refusing symlinked profile or release directory'
+    mkdir -p -- "$bin" "$config" "$releases" "$state"/{data,artifacts,models,vm} "$vm"
+    chmod 700 "$state" "$config" "$state/state" "$vm"
+    stage=$(mktemp -d "$releases/.install.XXXXXXXX")
 fi
-[[ ! -L $profile && ! -L $dest ]] || fail 'Refusing symlinked profile or release directory'
-mkdir -p -- "$bin" "$config" "$releases" "$state"/{data,artifacts,models,vm} "$vm"
-chmod 700 "$state" "$config" "$state/state" "$vm"
-stage=$(mktemp -d "$releases/.install.XXXXXXXX")
 tmpmodel=
 cleanup() {
     rm -rf -- "$stage"
     if [[ -n $tmpmodel ]]; then rm -rf -- "$tmpmodel"; fi
 }
 trap cleanup EXIT
-if [[ ! -e $dest ]]; then
-    mkdir "$stage/package"
-    # Install only manifest entries, never adjacent downloads or personal files.
-    while read -r digest file; do
-        [[ $digest =~ ^[[:xdigit:]]{64}$ && $file == ./* && $file != *..* && ! -L $root/$file ]] ||
-            fail 'Invalid manifest entry'
-        install -Dm600 -- "$root/$file" "$stage/package/$file"
-    done <"$root/SHA256SUMS"
-    install -m600 "$root/SHA256SUMS" "$stage/package/"
-    (cd "$stage/package"; sha256sum --check --quiet --strict SHA256SUMS
-     chmod 700 rusted-ai setup.sh bin/* scripts/*)
-    [[ $("$stage/package/bin/rusted-app" --version) == "RUSTED AI $version" ]] ||
-        fail 'This binary cannot run on this host. See setup.md.'
-    mv -T -- "$stage/package" "$dest"
-else
-    if ! cmp -s "$dest/SHA256SUMS" "$root/SHA256SUMS" ||
-        ! (cd "$dest" && sha256sum --check --quiet --strict SHA256SUMS); then
-        fail "Existing $dest differs. Move that directory aside before reinstalling."
+if ((!preview)); then
+    if [[ ! -e $dest ]]; then
+        mkdir "$stage/package"
+        # Install only manifest entries, never adjacent downloads or personal files.
+        while read -r digest file; do
+            [[ $digest =~ ^[[:xdigit:]]{64}$ && $file == ./* && $file != *..* && ! -L $root/$file ]] ||
+                fail 'Invalid manifest entry'
+            install -Dm600 -- "$root/$file" "$stage/package/$file"
+        done <"$root/SHA256SUMS"
+        install -m600 "$root/SHA256SUMS" "$stage/package/"
+        (cd "$stage/package"; sha256sum --check --quiet --strict SHA256SUMS
+         chmod 700 rusted-ai setup.sh bin/* scripts/*)
+        [[ $("$stage/package/bin/rusted-app" --version) == "RUSTED AI $version" ]] ||
+            fail 'This binary cannot run on this host. See setup.md.'
+        mv -T -- "$stage/package" "$dest"
+    else
+        if ! cmp -s "$dest/SHA256SUMS" "$root/SHA256SUMS" ||
+            ! (cd "$dest" && sha256sum --check --quiet --strict SHA256SUMS); then
+            fail "Existing $dest differs. Move that directory aside before reinstalling."
+        fi
     fi
+    if [[ ! -e $profile ]]; then
+        install -m600 "$dest/packaging/config.toml" "$profile"
+    fi
+    (cd "$state" && "$dest/bin/rusted-app" --check-config --config "$profile")
+    ln -sfnT -- "$dest/rusted-ai" "$launcher"
+    printf 'Installed %s\nProfile   %s\nState     %s\n' "$launcher" "$profile" "$state"
 fi
-if [[ ! -e $profile ]]; then
-    install -m600 "$dest/packaging/config.toml" "$profile"
-fi
-(cd "$state" && "$dest/bin/rusted-app" --check-config --config "$profile")
-ln -sfnT -- "$dest/rusted-ai" "$launcher"
-printf 'Installed %s\nProfile   %s\nState     %s\n' "$launcher" "$profile" "$state"
 
 verify_model() { (cd "$1" && sha256sum --check --strict "$dest/packaging/model.sha256"); }
 if [[ -n $assets ]]; then
@@ -154,6 +187,8 @@ if [[ -n $assets ]]; then
 fi
 if ((kit)); then
     for tool in ssh-keygen genisoimage; do command -v "$tool" >/dev/null || fail "Missing $tool"; done
+    [[ ! -L $vm/id_ed25519 && ! -L $vm/id_ed25519.pub && ! -L $state/guest-kit.iso ]] ||
+        fail 'Refusing linked guest credentials or provisioning disc'
     if [[ ! -f $vm/id_ed25519 ]]; then
         [[ ! -e $vm/id_ed25519.pub && ! -e $vm/known_hosts ]] || fail 'Incomplete guest identity. Check your backup.'
         ssh-keygen -q -t ed25519 -N '' -C rusted-guest -f "$vm/id_ed25519"
@@ -166,6 +201,7 @@ if ((kit)); then
     echo "Provisioning disc for the guest: $state/guest-kit.iso"
 fi
 if [[ -n $disk ]]; then
+    [[ ! -L $vm/id_ed25519 && ! -L $vm/id_ed25519.pub ]] || fail 'Refusing linked guest credentials'
     [[ -f $vm/id_ed25519 && -f $vm/id_ed25519.pub ]] || fail 'Prepare the guest with --guest-kit first'
     [[ $disk != *','* && $disk != *$'\n'* ]] || fail 'Choose a disk path without commas or newlines'
     base=$state/vm/ubuntu-desktop-guest.qcow2
@@ -185,4 +221,8 @@ if [[ -n $disk ]]; then
     mv -T "$stage/overlay.qcow2" "$overlay"
     echo 'Attached the guest with a dedicated overlay. Keep its base image in place.'
 fi
-printf 'Start with "%s" and open the loopback address printed at startup.\n' "$launcher"
+if ((preview)); then
+    printf 'Start the preview with "%s" --preview\n' "$launcher"
+else
+    printf 'Start with "%s" and open the loopback address printed at startup.\n' "$launcher"
+fi

@@ -1,5 +1,15 @@
 # Release notes
 
+## Projects preview 1 · v1.0.0-projects.1
+
+- Give every guest app public internet for the current VM session from Console or Projects. Disconnect at any time. The grant ends on shutdown and a host firewall deadline covers controller failure.
+
+- Create a durable project from a brief, references and an optional workspace grant. Review changes against an immutable checkpoint, run isolated checks, inspect evidence and approve delivery.
+- Prepare a prompt for a visible guest browser, review each disclosure and reconcile interrupted turns. This workflow has been exercised on an isolated test site. A real signed-in website session remains unverified.
+- Use optional local Gemma advice and offline speech, or run file checks without a model. Local proposals never authorize actions.
+- Keep private applications and message drafts separate from the engineering dossier. Review the exact recipient, contents and attachments before any external action.
+- Upgrade the guest tools and the opt-in host egress helper before using connected actions. See the [walkthrough](PROJECTS.md) and [verification matrix](docs/V2_ACCEPTANCE.md).
+
 ## 1.0.0 · 2026-12-21
 
 The first packaged RUSTED AI release provides a CPU build for x86-64 Linux with a browser-based Control Room. [Download the archive and checksum](https://github.com/Ashwath-Raj/Rusted-AI/releases/tag/v1.0.0) and follow [setup.md](setup.md).

@@ -4,17 +4,35 @@ set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [ "$#" = 1 ] || exit 64
 case "$1" in
-    status)
+    status|project-status)
+        prefix=
+        if [ "$1" = project-status ]; then prefix=timed-; fi
         ip link show dev rustedtap0 >/dev/null 2>&1 || { echo missing_tap:rustedtap0; exit 3; }
         rules=$(nft list chain inet rusted_ai_egress forward) || exit 4
         case "$rules" in
-            *'"rusted-approved"'*) echo allow ;;
-            *'iifname "rustedtap0" drop'*) echo deny ;;
+            *'"rusted-lease"'*)
+                nft list set inet rusted_ai_egress lease >/dev/null || exit 4
+                if nft get element inet rusted_ai_egress lease '{ 169.254.42.2 }' >/dev/null 2>&1; then
+                    echo "${prefix}allow"
+                else
+                    echo "${prefix}deny"
+                fi ;;
+            *'"rusted-approved"'*)
+                # Unbounded legacy access must never satisfy a project check.
+                [ "$1" = status ] || exit 4
+                echo allow ;;
+            *'iifname "rustedtap0" drop'*) echo "${prefix}deny" ;;
             *) echo uninitialized; exit 4 ;;
         esac
         exit ;;
     deny) ;;
-    allow)
+    lease|allow)
+        if [ "$1" = lease ]; then
+            # Read only the numeric lifetime. The sudo command is fixed.
+            IFS= read -r seconds || exit 64
+            case "$seconds" in ''|0*|*[!0-9]*|????*) exit 64 ;; esac
+            [ "$seconds" -le 600 ] || exit 64
+        fi
         # Resolve the host's current IPv4 uplink only for an approved request.
         wan=$(ip -4 route show default | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')
         case "$wan" in ''|lo|rustedtap0|*[!a-zA-Z0-9_-]*) echo 'No suitable IPv4 uplink' >&2; exit 2 ;; esac
@@ -23,7 +41,7 @@ case "$1" in
         sysctl -w net.ipv4.conf.rustedtap0.forwarding=1 >/dev/null
         sysctl -w "net.ipv4.conf.$wan.forwarding=1" >/dev/null
         ;;
-    *) echo 'usage: rusted-ai-egress-ctl {deny|allow|status}' >&2; exit 64 ;;
+    *) echo 'usage: rusted-ai-egress-ctl {deny|allow|lease|status|project-status}' >&2; exit 64 ;;
 esac
 
 # One nft transaction replaces only our table. Never expose an empty ruleset
@@ -39,12 +57,21 @@ add rule inet rusted_ai_egress input iifname "rustedtap0" drop
 add chain inet rusted_ai_egress forward { type filter hook forward priority filter - 10; policy accept; }
 add chain inet rusted_ai_egress postrouting { type nat hook postrouting priority srcnat; policy accept; }
 NFT
-    if [ "$1" = allow ]; then
+    if [ "$1" != deny ]; then
+        peer=169.254.42.2
+        label=rusted-approved
+        if [ "$1" = lease ]; then
+            # A kernel deadline remains effective if the controller dies.
+            echo 'add set inet rusted_ai_egress lease { type ipv4_addr; flags timeout; }'
+            echo "add element inet rusted_ai_egress lease { 169.254.42.2 timeout ${seconds}s }"
+            peer=@lease
+            label=rusted-lease
+        fi
         cat <<NFT
 add rule inet rusted_ai_egress forward iifname "rustedtap0" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
-add rule inet rusted_ai_egress forward iifname "rustedtap0" ip saddr 169.254.42.2 oifname "$wan" accept comment "rusted-approved"
-add rule inet rusted_ai_egress forward iifname "$wan" oifname "rustedtap0" ip daddr 169.254.42.2 ct state established,related accept
-add rule inet rusted_ai_egress postrouting oifname "$wan" ip saddr 169.254.42.2 masquerade
+add rule inet rusted_ai_egress forward iifname "rustedtap0" ip saddr $peer oifname "$wan" accept comment "$label"
+add rule inet rusted_ai_egress forward iifname "$wan" oifname "rustedtap0" ip daddr $peer ct state established,related accept
+add rule inet rusted_ai_egress postrouting oifname "$wan" ip saddr $peer masquerade
 NFT
     fi
     echo 'add rule inet rusted_ai_egress forward iifname "rustedtap0" drop'

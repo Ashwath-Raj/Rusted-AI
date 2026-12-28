@@ -46,6 +46,9 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant as TokioInstant;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
+#[cfg(test)]
+mod benchmark;
+
 /// Decoded image dimension and memory allocation bounds enforced via [`image::Limits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageDecodeLimits {
@@ -82,6 +85,19 @@ impl BackendStream<'_> {
 }
 
 pub(crate) trait BackendModel: Send + Sync {
+    fn chat_text_tokens(
+        &self,
+        _system: String,
+        _user: String,
+    ) -> InferenceFuture<'_, Result<Option<usize>, InferenceError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    // Called with the sole reference by the blocking release worker.
+    fn release(self: Arc<Self>) {
+        drop(self);
+    }
+
     fn send_chat(
         &self,
         request: RequestBuilder,
@@ -93,9 +109,62 @@ pub(crate) trait BackendModel: Send + Sync {
     ) -> InferenceFuture<'_, Result<BackendStream<'_>, InferenceError>>;
 }
 
-struct RealMistralModel(Model);
+struct RealMistralModel(Model, #[allow(dead_code)] crate::broker::Residency);
 
 impl BackendModel for RealMistralModel {
+    fn chat_text_tokens(
+        &self,
+        system: String,
+        user: String,
+    ) -> InferenceFuture<'_, Result<Option<usize>, InferenceError>> {
+        Box::pin(async move {
+            let messages = mistralrs::TextMessages::new()
+                .add_message(TextMessageRole::System, system)
+                .add_message(TextMessageRole::User, user);
+            // Match the normal chat path in the pinned engine's add_request.
+            self.0
+                .tokenize(
+                    either::Either::Left(messages),
+                    None,
+                    true,
+                    true,
+                    Some(false),
+                )
+                .await
+                .map(|tokens| Some(tokens.len()))
+                .map_err(|_| InferenceError::InvalidRequest {
+                    message: "Could not measure the local chat input.".into(),
+                })
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn release(self: Arc<Self>) {
+        let Ok(Self(model, _residency)) = Arc::try_unwrap(self) else {
+            return;
+        };
+        let device = model.config().map(|config| config.device);
+        // The SDK terminates its engine asynchronously. Keep the reservation
+        // through teardown and trim only this process's inactive allocations.
+        // Establish the context on this blocking worker before any CUDA
+        // destructors run. The final synchronization still follows teardown.
+        if let Ok(ref cuda @ mistralrs::Device::Cuda(_)) = device
+            && let Err(error) = mistralrs::core::MemoryUsage.synchronize_cuda_context(cuda)
+        {
+            warn!(%error, "could not synchronize CUDA before model shutdown");
+        }
+        drop(model);
+        match device {
+            Ok(device @ mistralrs::Device::Cuda(_)) => {
+                if let Err(error) = release_cuda_pool(&device) {
+                    warn!(%error, "could not trim the CUDA memory pool after unload");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => warn!(%error, "could not identify the loaded device for cleanup"),
+        }
+    }
+
     fn send_chat(
         &self,
         request: RequestBuilder,
@@ -132,7 +201,13 @@ pub(crate) trait BackendLoader: Send + Sync {
     ) -> InferenceFuture<'a, Result<Arc<dyn BackendModel>, InferenceError>>;
 }
 
-struct GgufMistralLoader;
+#[derive(Default)]
+struct GgufMistralLoader {
+    // The SDK caches temporary workspaces by device identity and CUDA stream.
+    // Keep that identity stable across reloads, without pinning the pipeline.
+    #[cfg(feature = "cuda")]
+    device: std::sync::OnceLock<mistralrs::Device>,
+}
 
 impl BackendLoader for GgufMistralLoader {
     fn load<'a>(
@@ -176,6 +251,7 @@ impl BackendLoader for GgufMistralLoader {
             let (model_dir, model_file) = split_dir_and_file(&config.model_path)?;
             let mmproj_file = file_name_str(&config.mmproj_path)?;
 
+            let resident = crate::broker::admit_baseline(config).await?;
             let mut builder = GgufModelBuilder::new(model_dir, vec![model_file])
                 .with_mmproj_files(vec![mmproj_file])
                 .with_max_model_len(config.context_length as usize)
@@ -195,6 +271,10 @@ impl BackendLoader for GgufMistralLoader {
 
             // Bound CUDA activation memory on the 6 GiB RTX 3050.
             if config.backend == InferenceBackendKind::Cuda {
+                #[cfg(feature = "cuda")]
+                if let Some(device) = self.device.get() {
+                    builder = builder.with_device(device.clone());
+                }
                 let paged_attn = mistralrs::PagedAttentionConfig::new(
                     None,
                     mistralrs::MemoryGoal::Auto,
@@ -221,21 +301,100 @@ impl BackendLoader for GgufMistralLoader {
                     message: err.to_string(),
                 })?;
 
-            Ok(Arc::new(RealMistralModel(model)) as Arc<dyn BackendModel>)
+            #[cfg(feature = "cuda")]
+            if config.backend == InferenceBackendKind::Cuda && self.device.get().is_none() {
+                let device = model
+                    .config()
+                    .map_err(|err| InferenceError::ModelLoadFailed {
+                        message: err.to_string(),
+                    })?
+                    .device;
+                if !matches!(device, mistralrs::Device::Cuda(_)) {
+                    return Err(InferenceError::ModelLoadFailed {
+                        message: "The CUDA profile did not load on the selected GPU.".into(),
+                    });
+                }
+                let _ = self.device.set(device);
+            }
+            Ok(Arc::new(RealMistralModel(model, resident)) as Arc<dyn BackendModel>)
         })
     }
+}
+
+#[cfg(feature = "cuda")]
+fn release_cuda_pool(device: &mistralrs::Device) -> mistralrs::Result<()> {
+    use mistralrs::core::MemoryUsage;
+    use std::time::Duration;
+
+    // Dropping the runner sends Terminate. Give the engine a bounded window
+    // to finish freeing the weights before asking CUDA to return unused pages.
+    let start = Instant::now();
+    let Some(initial) = MemoryUsage.query_cuda_memory_pool(device)? else {
+        return Ok(());
+    };
+    while start.elapsed() < Duration::from_secs(2) {
+        let usage = match MemoryUsage.query_cuda_memory_pool(device) {
+            Ok(Some(usage)) => usage,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                // cudarc can surface a deferred drop error once on the
+                // worker while the engine thread is still releasing tensors.
+                // Never attempt a trim without a successful synchronization.
+                warn!(%error, "CUDA cleanup reported a deferred error");
+                break;
+            }
+        };
+        // Shared SDK workspaces can stay resident on the device after
+        // the model is gone. They are still in use and cannot be trimmed.
+        if usage.used <= 64 * 1024 * 1024 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    MemoryUsage.synchronize_cuda_context(device)?;
+    MemoryUsage.trim_cuda_memory_pool(device, 0)?;
+    if let Some(after) = MemoryUsage.query_cuda_memory_pool(device)? {
+        info!(
+            before_bytes = initial.reserved,
+            after_bytes = after.reserved,
+            in_use = after.used,
+            elapsed_ms = start.elapsed().as_millis(),
+            "trimmed CUDA model cache"
+        );
+    }
+    Ok(())
 }
 
 struct LoadedModel {
     model: Arc<dyn BackendModel>,
     load_time_ms: u64,
+    last_use: Instant,
+}
+
+// A streamed request moves this guard into its producer task. Start the
+// idle clock when the request ends, including cancellation and errors.
+struct ModelUse {
+    model: Arc<dyn BackendModel>,
+    state: Arc<RwLock<Option<LoadedModel>>>,
+}
+
+impl Drop for ModelUse {
+    fn drop(&mut self) {
+        // The model Arc prevents replacement until this guard is dropped.
+        if let Ok(mut state) = self.state.write()
+            && let Some(entry) = state.as_mut()
+        {
+            entry.last_use = Instant::now();
+        }
+    }
 }
 
 /// Embedded `mistral.rs` runtime adapter for the selected Gemma 4 GGUF and BF16 projector.
 pub struct MistralRsEngine {
     config: InferenceEngineConfig,
-    state: RwLock<Option<LoadedModel>>,
+    state: Arc<RwLock<Option<LoadedModel>>>,
     load_guard: Mutex<()>,
+    measurement_guard: Arc<Mutex<()>>,
     loader: Arc<dyn BackendLoader>,
 }
 
@@ -254,9 +413,10 @@ impl MistralRsEngine {
         config.validate()?;
         Ok(Self {
             config,
-            state: RwLock::new(None),
+            state: Arc::new(RwLock::new(None)),
             load_guard: Mutex::new(()),
-            loader: Arc::new(GgufMistralLoader),
+            measurement_guard: Arc::new(Mutex::new(())),
+            loader: Arc::new(GgufMistralLoader::default()),
         })
     }
 
@@ -268,8 +428,9 @@ impl MistralRsEngine {
         config.validate()?;
         Ok(Self {
             config,
-            state: RwLock::new(None),
+            state: Arc::new(RwLock::new(None)),
             load_guard: Mutex::new(()),
+            measurement_guard: Arc::new(Mutex::new(())),
             loader,
         })
     }
@@ -282,37 +443,96 @@ impl MistralRsEngine {
     }
 
     fn cached_load_status(&self) -> Result<Option<ModelLoadStatus>, InferenceError> {
-        let guard = self
+        let mut guard = self
             .state
-            .read()
+            .write()
             .map_err(|_| InferenceError::ModelLoadFailed {
                 message: "inference engine state lock poisoned".to_string(),
             })?;
-        Ok(guard.as_ref().map(|entry| ModelLoadStatus {
-            schema_version: CONTRACT_SCHEMA_VERSION,
-            loaded: true,
-            backend: self.config.backend,
-            model_path: self.config.model_path.display().to_string(),
-            mmproj_path: self.config.mmproj_path.display().to_string(),
-            load_time_ms: Some(entry.load_time_ms),
+        Ok(guard.as_mut().map(|entry| {
+            entry.last_use = Instant::now();
+            ModelLoadStatus {
+                schema_version: CONTRACT_SCHEMA_VERSION,
+                loaded: true,
+                backend: self.config.backend,
+                model_path: self.config.model_path.display().to_string(),
+                mmproj_path: self.config.mmproj_path.display().to_string(),
+                load_time_ms: Some(entry.load_time_ms),
+            }
         }))
     }
 
-    fn loaded_model(&self) -> Result<Arc<dyn BackendModel>, InferenceError> {
+    fn loaded_model(&self) -> Result<ModelUse, InferenceError> {
         let guard = self
             .state
             .read()
             .map_err(|_| InferenceError::ModelLoadFailed {
                 message: "inference engine state lock poisoned".to_string(),
             })?;
-        guard
-            .as_ref()
-            .map(|loaded| Arc::clone(&loaded.model))
-            .ok_or(InferenceError::ModelNotLoaded)
+        let loaded = guard.as_ref().ok_or(InferenceError::ModelNotLoaded)?;
+        Ok(ModelUse {
+            model: Arc::clone(&loaded.model),
+            state: Arc::clone(&self.state),
+        })
     }
 }
 
 impl InferenceEngine for MistralRsEngine {
+    fn chat_text_tokens(
+        &self,
+        system: String,
+        user: String,
+    ) -> InferenceFuture<'_, Result<Option<usize>, InferenceError>> {
+        Box::pin(async move {
+            if system.len().saturating_add(user.len()) > 64 * 1024 {
+                return Err(InferenceError::InvalidRequest {
+                    message: "The local chat input is too long to measure.".into(),
+                });
+            }
+            // Wait before spawning. Even a series of cancelled requests can
+            // leave at most one tokenizer reply outstanding on this engine.
+            let guard = self.measurement_guard.clone().lock_owned().await;
+            let active = self.loaded_model()?;
+            // This SDK expects a live receiver for successful tokenization.
+            // If the caller cancels, drain that one bounded reply and keep the
+            // model borrowed until it arrives. Never start generation here.
+            tokio::spawn(async move {
+                let _guard = guard;
+                active.model.chat_text_tokens(system, user).await
+            })
+            .await
+            .map_err(|_| InferenceError::InferenceFailed {
+                message: "Local token inspection stopped.".into(),
+            })?
+        })
+    }
+
+    fn try_release(&self, idle_for: std::time::Duration) -> bool {
+        let Ok(_load) = self.load_guard.try_lock() else {
+            return false;
+        };
+        let Ok(mut state) = self.state.try_write() else {
+            return false;
+        };
+        let Some(entry) = state.as_mut() else {
+            return false;
+        };
+        // All requests, including channel-backed streams, borrow this Arc.
+        // Require exclusive access while new borrowers are locked out.
+        if entry.last_use.elapsed() < idle_for || Arc::get_mut(&mut entry.model).is_none() {
+            return false;
+        }
+        let Some(resident) = state.take() else {
+            return false;
+        };
+        drop(state);
+        // Drop the entire SDK handle and its lease. The next request has
+        // to pass the normal digest, memory and device gates again.
+        resident.model.release();
+        info!("released the idle Gemma model and projector");
+        true
+    }
+
     fn load(&self) -> InferenceFuture<'_, Result<ModelLoadStatus, InferenceError>> {
         Box::pin(async move {
             let started_at = TokioInstant::now();
@@ -373,6 +593,7 @@ impl InferenceEngine for MistralRsEngine {
                     *guard = Some(LoadedModel {
                         model: backend_model,
                         load_time_ms: elapsed_ms,
+                        last_use: Instant::now(),
                     });
                 }
 
@@ -441,7 +662,7 @@ impl InferenceEngine for MistralRsEngine {
             )?;
             request.validate(self.config.max_image_bytes)?;
             ensure_before_deadline(deadline, timeout_secs, InferenceStage::RequestValidation)?;
-            let model = self.loaded_model()?;
+            let active = self.loaded_model()?;
 
             let profile_id = request.sampling.profile_id.clone();
             let has_images = request.messages.iter().any(|m| !m.images.is_empty());
@@ -477,7 +698,7 @@ impl InferenceEngine for MistralRsEngine {
 
                 let exec_start = Instant::now();
                 let response = execute_stage_with_deadline_and_cancel(
-                    async { model.send_chat(req_builder).await },
+                    async { active.model.send_chat(req_builder).await },
                     deadline,
                     timeout_secs,
                     InferenceStage::ModelExecution,
@@ -582,7 +803,7 @@ impl InferenceEngine for MistralRsEngine {
             )?;
             request.validate(self.config.max_image_bytes)?;
             ensure_before_deadline(deadline, timeout_secs, InferenceStage::RequestValidation)?;
-            let model = self.loaded_model()?;
+            let active = self.loaded_model()?;
 
             let allowed_names: Vec<String> = request
                 .effective_allowed_tool_names()
@@ -612,7 +833,7 @@ impl InferenceEngine for MistralRsEngine {
 
                 let submit_start = Instant::now();
                 let mut stream = match execute_stage_with_deadline_and_cancel(
-                    async { model.stream_chat(req_builder).await },
+                    async { active.model.stream_chat(req_builder).await },
                     deadline,
                     timeout_secs,
                     InferenceStage::ModelSubmission,
@@ -1399,6 +1620,93 @@ mod tests {
                 Ok(Arc::clone(&self.model))
             })
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn loc_004_cancelling_measurements_bounds_detached_work_and_preserves_the_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = MistralRsEngine::new(adapter_test_config())?;
+        assert!(matches!(
+            engine
+                .chat_text_tokens("x".repeat(64 * 1024), "y".into())
+                .await,
+            Err(InferenceError::InvalidRequest { .. })
+        ));
+        let backend = Arc::new(FakeBackendModel {
+            non_stream_response: None,
+            non_stream_delay: Duration::ZERO,
+            stream_factory: None,
+        });
+        *engine.state.write().map_err(|_| "poisoned")? = Some(LoadedModel {
+            model: backend.clone(),
+            load_time_ms: 6,
+            last_use: Instant::now(),
+        });
+        // Poll each caller once and cancel without yielding to the worker.
+        for _ in 0..16 {
+            tokio::select! {
+                biased;
+                _ = engine.chat_text_tokens("system".into(), "question".into()) => {
+                    return Err("the tokenizer should still be pending".into());
+                }
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(Arc::strong_count(&backend), 3);
+        drop(backend);
+        assert!(!engine.try_release(Duration::ZERO));
+        let drained =
+            tokio::time::timeout(Duration::from_secs(1), engine.measurement_guard.lock()).await?;
+        drop(drained);
+        assert!(engine.try_release(Duration::ZERO));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loc_004_only_an_idle_exclusively_owned_model_can_be_released()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = MistralRsEngine::new(adapter_test_config())?;
+        let release = || engine.try_release(Duration::ZERO);
+        assert!(!release());
+        *engine.state.write().map_err(|_| "poisoned")? = Some(LoadedModel {
+            model: Arc::new(FakeBackendModel {
+                non_stream_response: None,
+                non_stream_delay: Duration::ZERO,
+                stream_factory: None,
+            }),
+            load_time_ms: 6,
+            last_use: Instant::now(),
+        });
+        assert!(!engine.try_release(Duration::from_secs(600)));
+        let loading = engine.load_guard.lock().await;
+        assert!(!release());
+        drop(loading);
+        let age = || -> Result<(), Box<dyn std::error::Error>> {
+            engine
+                .state
+                .write()
+                .map_err(|_| "poisoned")?
+                .as_mut()
+                .ok_or("missing")?
+                .last_use = Instant::now() - Duration::from_secs(601);
+            Ok(())
+        };
+        let stream = engine.loaded_model()?;
+        age()?;
+        assert!(!release());
+        assert!(!engine.try_release(Duration::from_secs(600)));
+        drop(stream);
+        assert!(!engine.try_release(Duration::from_secs(600)));
+        age()?;
+        assert!(engine.load().await?.loaded);
+        assert!(!engine.try_release(Duration::from_secs(600)));
+        age()?;
+        assert!(engine.status().loaded);
+        assert!(engine.try_release(Duration::from_secs(600)));
+        assert!(!engine.status().loaded);
+        assert!(engine.status().load_time_ms.is_none());
+        assert!(!release());
+        Ok(())
     }
 
     #[tokio::test]

@@ -401,6 +401,25 @@ pub(crate) async fn deliver_terminal_stream_error(
 ///
 /// Implementations must not expose `mistral.rs`-specific types across this trait.
 pub trait InferenceEngine: Send + Sync {
+    /// Count a tool-free, non-thinking system/user exchange with the loaded
+    /// chat template. This includes the reply prefix and excludes image tokens.
+    /// An engine without a tokenizer can decline to report a measurement.
+    fn chat_text_tokens(
+        &self,
+        _system: String,
+        _user: String,
+    ) -> InferenceFuture<'_, Result<Option<usize>, InferenceError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Release a cached model only if no load or request owns it and the
+    /// minimum time since last use has elapsed. Zero is a manual request.
+    /// May perform device cleanup on the calling thread. Use a blocking worker.
+    /// Engines without a releasable cache leave their state untouched.
+    fn try_release(&self, _idle_for: Duration) -> bool {
+        false
+    }
+
     /// Loads the configured local model and vision projector into memory (single-flight & idempotent).
     fn load(&self) -> InferenceFuture<'_, Result<ModelLoadStatus, InferenceError>>;
 
@@ -547,6 +566,13 @@ impl MockInferenceEngine {
 }
 
 impl InferenceEngine for MockInferenceEngine {
+    fn try_release(&self, idle_for: Duration) -> bool {
+        let Ok(_guard) = self.load_guard.try_lock() else {
+            return false;
+        };
+        idle_for.is_zero() && self.loaded.swap(false, Ordering::AcqRel)
+    }
+
     fn load(&self) -> InferenceFuture<'_, Result<ModelLoadStatus, InferenceError>> {
         Box::pin(async move {
             let started_at = Instant::now();

@@ -1,13 +1,15 @@
 # RUSTED AI — System Architecture
 
 **Status:** Accepted target architecture  
-**Last reviewed:** 2026-12-09
+**Last reviewed:** 2026-12-28
 
 ## 1. Architecture summary
 
 RUSTED AI is one local Rust application composed of cooperating Rust crates. It embeds one multimodal model through the mistral.rs Rust SDK, owns a deterministic policy engine, and operates a QEMU-managed Ubuntu guest. The Control Room is served locally by Axum with a Leptos UI.
 
-There is no separate cloud agent, no Ollama process, and no second neural decision model.
+Under [ADR-0008](../decisions/ADR-0008-OPT-IN-REASONING-CHANNELS.md), an operator may opt into a visible ChatGPT guest browser session. Any additional local model must pass sequential evaluation before use. Rust alone controls state, permissions and dispatch.
+
+The [project workflow](PROJECT_WORKFLOW.md) connects the durable project repository, broker, guest checks and Control Room. A private content store retains immutable checkpoints and reviewed material. The application holds single-instance leases for mutable runtime resources. [ADR-0009](../decisions/ADR-0009-OFFLINE-SPEECH-IO.md) permits opt-in offline CPU transcription and playback. Audio never enters the authorization interface.
 
 ```mermaid
 flowchart TB
@@ -34,7 +36,7 @@ flowchart TB
 | Async | Tokio |
 | Local Control Room API | Axum, bound to loopback only |
 | UI | Leptos, written in Rust and compiled for the browser |
-| Inference | Embedded mistral.rs Rust SDK |
+| Inference | Embedded mistral.rs Rust SDK for text and vision. Optional sherpa-onnx for offline speech I/O. |
 | Model | `google/gemma-4-E2B-it` (`gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-BF16.gguf`, per ADR-0002 2026-12-08 addendum; supersedes initial 12B selection) |
 | Serialization | Serde |
 | Persistence | SQLite via SQLx |
@@ -80,11 +82,11 @@ The initial workspace uses these crates. Names may gain internal submodules, but
 ### Dependency direction
 
 - `rusted-types` is the lowest-level shared contract crate (no OS, network, database, or model dependencies).
-- `rusted-policy`, `rusted-inference`, `rusted-vm`, `rusted-workspace`, `rusted-storage`, and `rusted-ui` depend on `rusted-types` and must not depend on each other directly.
+- `rusted-policy`, `rusted-inference`, `rusted-vm`, `rusted-workspace`, `rusted-storage`, and `rusted-ui` use `rusted-types`. The workspace broker also depends on `rusted-policy` to verify authorized operations.
 - `rusted-inference` returns typed model outputs; it cannot dispatch tools.
 - `rusted-tools` depends on `rusted-types`, `rusted-vm`, and `rusted-workspace` interfaces; it executes only `AuthorizedToolCall` values minted by `rusted-policy`.
 - `rusted-agent` coordinates `rusted-inference`, `rusted-policy`, `rusted-tools`, `rusted-storage`, and `rusted-types` (never `rusted-vm`, `rusted-workspace`, `rusted-api`, or `rusted-ui` directly).
-- `rusted-api` depends on `rusted-agent` and `rusted-types` only, exposing application-facing interfaces to `rusted-ui`.
+- `rusted-api` exposes the task and project service contracts. It uses shared types and the agent, storage and workspace interfaces. The app supplies the UI renderer and service implementations.
 - `rusted-app` wires implementations together.
 
 Avoid circular crate dependencies. Where an interface is needed across layers, define a narrow Rust trait in the owning domain crate.
@@ -105,6 +107,7 @@ The host owns VM lifecycle and the workspace broker. The guest performs task act
 - The host workspace broker stages only explicitly granted paths into a per-task guest workspace.
 - Guest modifications return as a manifest/diff. Copy-back to the original host workspace requires the policy-defined approval path.
 - Guest outbound network access is off by default and requires a task capability plus approval.
+- The operator can authorize one [interactive VM internet task](PROJECT_WORKFLOW.md#interactive-vm-internet) for the session. Its renewable deadline is independent of approved website operations. Model tools cannot create or inherit the operator grant.
 - No inbound guest port forwarding or bridged guest networking is permitted in the baseline design.
 
 See `docs/security/THREAT_MODEL.md` and ADR-0004/0006.

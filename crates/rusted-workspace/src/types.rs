@@ -315,7 +315,19 @@ impl WorkspaceGrant {
         !self
             .exclude_globs
             .iter()
-            .any(|pat| matches_glob(pat, path_str))
+            .any(|pat| match_path(pat, path_str, Rule::Exclude))
+    }
+
+    /// Only descend when the literal part of an allowlist entry could reach
+    /// this directory. A leading wildcard must keep all subtrees in play.
+    pub(crate) fn may_include_descendants(&self, dir: &WorkspaceRelativePath) -> bool {
+        let dir = dir.as_str();
+        self.include_globs.is_empty()
+            || self.include_globs.iter().any(|glob| {
+                let prefix = &glob[..glob.find(['*', '?']).unwrap_or(glob.len())];
+                prefix.strip_prefix(dir).is_some_and(|s| s.starts_with('/'))
+                    || prefix.len() < glob.len() && dir.starts_with(prefix)
+            })
     }
 }
 
@@ -727,51 +739,107 @@ pub struct CopyBackReceipt {
     pub new_host_manifest_hash: ContentHash,
 }
 
-/// Simple deterministic glob matcher supporting `*`, `?`, and `**`.
-pub(crate) fn matches_glob(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_match_impl(&p, &t)
+/// Simple deterministic glob matcher supporting `*`, `?`, and `**`. The
+/// optional directory prefix in **/ must end on a path component boundary.
+fn matches_glob(pattern: &str, text: &str) -> bool {
+    match_path(pattern, text, Rule::Include)
 }
 
-fn glob_match_impl(p: &[char], t: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
-    }
-    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
-        // `**` matches zero or more characters including `/`.
-        let mut rest_p = &p[2..];
-        if rest_p.first() == Some(&'/') {
-            rest_p = &rest_p[1..];
-        }
-        for idx in 0..=t.len() {
-            if glob_match_impl(rest_p, &t[idx..]) {
-                return true;
-            }
-        }
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Rule {
+    Include,
+    Exclude,
+}
+
+fn match_path(pattern: &str, text: &str, rule: Rule) -> bool {
+    let Some(start) = pattern.find(['*', '?']) else {
+        return text == pattern;
+    };
+    let (literal, rest) = pattern.split_at(start);
+    let Some(suffix) = text.strip_prefix(literal) else {
         return false;
+    };
+    // The default exclusions are literal subtrees. Avoid allocating for them.
+    if rest == "**" {
+        return true;
     }
-    match p[0] {
-        '*' => {
-            // Single `*` matches zero or more non-`/` characters.
-            if glob_match_impl(&p[1..], t) {
-                return true;
+    if let Some(tail) = rest.strip_prefix("**/")
+        && !tail.contains(['*', '?'])
+    {
+        return suffix.strip_suffix(tail).is_some_and(|head| {
+            rule == Rule::Exclude
+                || head.ends_with('/')
+                || head.is_empty() && (literal.is_empty() || literal.ends_with('/'))
+        });
+    }
+
+    // reachable[i] means the pattern consumed so far can match the first i
+    // Unicode scalars. One row is enough. No stack recursion or backtracking.
+    let path: Vec<_> = suffix.chars().collect();
+    let mut reachable = vec![false; path.len() + 1];
+    reachable[0] = true;
+    let mut tokens = rest.chars().peekable();
+    let mut boundary = literal.is_empty() || literal.ends_with('/');
+    while let Some(token) = tokens.next() {
+        if token == '*' && tokens.next_if_eq(&'*').is_some() {
+            // Before V2, **/ could also consume a partial filename. Retain
+            // those denials so existing exclusions can never grant new access.
+            let directory =
+                (boundary || rule == Rule::Exclude) && tokens.next_if_eq(&'/').is_some();
+            let mut any = false;
+            for (i, &ch) in path.iter().enumerate() {
+                any |= reachable[i];
+                reachable[i + 1] |= any && (!directory || rule == Rule::Exclude || ch == '/');
             }
-            if let Some(&first) = t.first()
-                && first != '/'
-            {
-                return glob_match_impl(p, &t[1..]);
+            boundary = directory;
+        } else if token == '*' {
+            for (i, &ch) in path.iter().enumerate() {
+                reachable[i + 1] |= reachable[i] && ch != '/';
             }
-            false
+            boundary = false;
+        } else {
+            for (i, &ch) in path.iter().enumerate().rev() {
+                reachable[i + 1] =
+                    reachable[i] && if token == '?' { ch != '/' } else { ch == token };
+            }
+            reachable[0] = false;
+            boundary = token == '/';
         }
-        '?' => {
-            if let Some(&first) = t.first()
-                && first != '/'
-            {
-                return glob_match_impl(&p[1..], &t[1..]);
-            }
-            false
+    }
+    reachable[path.len()]
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn fr_011_recursive_includes_require_a_full_component_and_exclusions_stay_conservative() {
+        for path in ["README.md", "docs/README.md", "a/b/README.md"] {
+            assert!(matches_glob("**/README.md", path));
         }
-        ch => t.first() == Some(&ch) && glob_match_impl(&p[1..], &t[1..]),
+        for path in ["private-README.md", "docs/otherREADME.md"] {
+            assert!(!matches_glob("**/README.md", path));
+            assert!(match_path("**/README.md", path, Rule::Exclude));
+        }
+        assert!(matches_glob("app/**/src/?*.rs", "app/src/é.rs"));
+        assert!(matches_glob("app/**/src/?*.rs", "app/foo/bar/src/lib.rs"));
+        assert!(!matches_glob("app/**/src/?*.rs", "app/foo-src/lib.rs"));
+        assert!(!matches_glob("app/**/src/?*.rs", "app/src/.rs"));
+        assert!(!matches_glob("*.rs", "src/lib.rs"));
+        assert!(matches_glob("src/**", "src/lib.rs"));
+        assert!(!matches_glob("src/**", "src2/lib.rs"));
+        assert!(!matches_glob("dir?name", "dir/name"));
+        assert!(matches_glob("file-?.md", "file-私.md"));
+        assert!(!matches_glob("log**/week", "logweek"));
+        assert!(matches_glob("log**/week", "logs/week"));
+    }
+
+    #[test]
+    fn repeated_wildcards_remain_bounded_on_a_missing_suffix() {
+        let pattern = format!("{}z", "*a".repeat(80));
+        let text = "a".repeat(180);
+        assert!(!matches_glob(&pattern, &text));
+        assert!(matches_glob(&pattern, &format!("{text}z")));
     }
 }

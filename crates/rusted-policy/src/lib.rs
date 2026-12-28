@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+pub mod project;
+
 /// Crate metadata preserved for runtime inventory reporting.
 pub const SCAFFOLD: ScaffoldDescriptor = ScaffoldDescriptor {
     crate_name: "rusted-policy",
@@ -265,6 +267,12 @@ impl PolicyEngine {
         }
 
         let mut capabilities = BTreeSet::new();
+        if proposal.tool_name.starts_with("project_")
+            || proposal.tool_name == "workspace_copy_back"
+                && proposal.arguments.contains_key("operation")
+        {
+            return project::classify(proposal);
+        }
         match proposal.tool_name.as_str() {
             "guest_screenshot" | "guest_gui_move" | "guest_gui_wait" => {
                 capabilities.insert(Capability::GuestGuiObserve);
@@ -603,6 +611,7 @@ impl PolicyEngine {
         }
 
         let is_persistent_egress_exempt = context.persistent_network_egress
+            && !classification.tool_name.starts_with("project_")
             && context.network_egress_enabled
             && context
                 .granted_capabilities

@@ -1,7 +1,8 @@
 //! Control Room CSS stylesheet matching the approved RUSTED AI design tokens and layout spec.
 
 /// Stylesheet served at `/assets/control_room.css` and embedded by Leptos components.
-pub const CONTROL_ROOM_CSS: &str = r#"
+pub const CONTROL_ROOM_CSS: &str = concat!(
+    r#"
 :root, [data-theme="dark"] {
   color-scheme: dark;
   --app-bg: #0B1118;
@@ -705,4 +706,6 @@ html, body { height: 100%; margin: 0; padding: 0; background: var(--app-bg); col
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
-"#;
+"#,
+    include_str!("projects.css")
+);

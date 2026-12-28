@@ -44,7 +44,7 @@ A user gives RUSTED AI a natural-language objective. The system should be able t
 
 - Cloud-hosted inference or a cloud agent control plane.
 - Ollama integration or an Ollama-compatible dependency.
-- Multiple neural models, model committees, or a separate neural System One classifier.
+- Model committees and a separate neural System One classifier. [ADR-0008](decisions/ADR-0008-OPT-IN-REASONING-CHANNELS.md) allows benchmark-gated local candidates and optional assistance through the visible guest browser.
 - Python, JavaScript, TypeScript, or Node.js first-party application logic.
 - Unrestricted host desktop control or direct host shell access by the model.
 - Live mounting of the user's home directory into the guest.

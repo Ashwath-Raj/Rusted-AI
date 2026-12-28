@@ -5,9 +5,12 @@
 //! **Must not own:** Tool authorization or direct tool execution.
 
 pub mod adapter;
+pub mod broker;
 pub mod engine;
 pub mod error;
 pub mod parser;
+#[cfg(feature = "speech")]
+pub mod speech;
 
 pub use adapter::MistralRsEngine;
 pub use engine::{

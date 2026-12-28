@@ -250,6 +250,17 @@ pub fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
 
 type SharedVm = Arc<tokio::sync::Mutex<rusted_vm::VmSupervisor>>;
 
+/// Explicit launch choice. Skipping a configured guest never authorizes
+/// execution on the host and does not modify the on-disk configuration.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestStartup {
+    /// Boot the provisioned desktop with its normal firewall checks.
+    #[default]
+    Configured,
+    /// Only make local projects, inference and file inspection available.
+    Skip,
+}
+
 /// Full asynchronous application runtime owning the Control Room API handler,
 /// composed task service, persistence bundle, and bounded task execution loop.
 pub struct ApplicationRuntime {
@@ -261,6 +272,56 @@ pub struct ApplicationRuntime {
     session_token: String,
     csrf_token: String,
     vm_supervisor: Option<SharedVm>,
+    idle_unload: Option<tokio::task::JoinHandle<()>>,
+    // Held until all normal runtime owners are dropped, including shutdown.
+    _instance: Option<InstanceLease>,
+}
+
+/// Protect recovery and the VM even when two configurations use different
+/// Control Room ports, runtime directories or aliases for the same files.
+struct InstanceLease(Vec<std::fs::File>);
+
+impl InstanceLease {
+    fn acquire(config: &AppConfig, guest: GuestStartup) -> anyhow::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut lease = Self(Vec::new());
+        let database = &config.storage.database_path;
+        if database.as_os_str() != ":memory:" {
+            if let Some(parent) = database.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(database)?;
+            file.try_lock().map_err(|_| {
+                anyhow::anyhow!("Another instance owns this task database or it cannot be locked")
+            })?;
+            lease.0.push(file);
+        }
+        if guest == GuestStartup::Configured
+            && config.vm.overlay_image_path.try_exists()?
+            && config.vm.guest_image_path.try_exists()?
+        {
+            let overlay = std::fs::File::open(&config.vm.overlay_image_path)?;
+            overlay.try_lock().map_err(|_| {
+                anyhow::anyhow!("Another instance owns this VM overlay or it cannot be locked")
+            })?;
+            lease.0.push(overlay);
+        }
+        Ok(lease)
+    }
+}
+
+impl Drop for InstanceLease {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = file.unlock();
+        }
+    }
 }
 
 impl ApplicationRuntime {
@@ -289,6 +350,17 @@ impl ApplicationRuntime {
         config_path: Option<&Path>,
         observer: &(impl Fn(StartupEvent) + Send + Sync),
         stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::start_with_guest(config_path, observer, stop, GuestStartup::Configured).await
+    }
+
+    /// Starts with an explicit guest choice for this process only. A failed
+    /// boot still returns an error and never becomes an implicit mode switch.
+    pub async fn start_with_guest(
+        config_path: Option<&Path>,
+        observer: &(impl Fn(StartupEvent) + Send + Sync),
+        stop: impl Future<Output = ()>,
+        guest: GuestStartup,
     ) -> anyhow::Result<Option<Self>> {
         let startup_t0 = std::time::Instant::now();
         let emit_started = |stage: StartupStage, vm_status: Option<&'static str>| {
@@ -326,7 +398,11 @@ impl ApplicationRuntime {
             Ok(b) => b,
             Err(err) => return Err(emit_failed(StartupStage::LoadingConfig, &err)),
         };
-        let config = base.config().clone();
+        let mut config = base.config().clone();
+        if guest == GuestStartup::Skip {
+            config.vm.network_egress_enabled = false;
+            config.control_room.start_in_projects = true;
+        }
         let inference = base.inference();
         emit_done(
             StartupStage::LoadingConfig,
@@ -337,6 +413,8 @@ impl ApplicationRuntime {
         // Stage 2: Initializing Rust services (SQLite persistence + migrations)
         let s2 = std::time::Instant::now();
         emit_started(StartupStage::InitializingServices, None);
+        let instance = InstanceLease::acquire(&config, guest)
+            .map_err(|err| emit_failed(StartupStage::InitializingServices, &err))?;
         #[cfg(feature = "sqlite-sqlx")]
         let storage = {
             if let Some(parent) = config.storage.database_path.parent()
@@ -379,7 +457,13 @@ impl ApplicationRuntime {
         );
 
         // Stages 3..=6: QEMU supervisor, QMP handshake, guest boot, authenticated SSH
-        let prepared = Self::prepare_guest(&config, startup_t0, observer)?;
+        let prepared = if guest == GuestStartup::Skip {
+            info!("opening local projects without starting a guest");
+            Self::skip_guest_stages(observer, "Offline (Skipped by operator)");
+            None
+        } else {
+            Self::prepare_guest(&config, startup_t0, observer)?
+        };
         let vm_ready = prepared.is_some();
         let (guest_client, vm_supervisor): (Arc<dyn GuestRuntimeClient>, Option<SharedVm>) =
             if let Some(guest) = prepared {
@@ -413,6 +497,7 @@ impl ApplicationRuntime {
                 }
             };
         runtime.vm_supervisor = vm_supervisor;
+        runtime._instance = Some(instance);
         emit_done(
             StartupStage::InitializingControlRoom,
             s7.elapsed().as_millis() as u64,
@@ -506,7 +591,7 @@ impl ApplicationRuntime {
                 runtime_dir: runtime_dir.join("ephemeral"),
                 display: rusted_vm::VmDisplayConfig::VncLoopback {
                     display_offset: 0,
-                    clipboard: true,
+                    clipboard: false,
                 },
                 timeouts: rusted_vm::VmTimeouts {
                     startup_timeout: Duration::from_secs(config.vm.startup_timeout_secs),
@@ -551,6 +636,11 @@ impl ApplicationRuntime {
             known_hosts = %known_hosts.display(),
             "QEMU/SSH guest runtime assets not provisioned; starting with UnavailableGuestRuntimeClient (vm_ready = false)"
         );
+        Self::skip_guest_stages(observer, "Offline (Assets Not Provisioned)");
+        Ok(None)
+    }
+
+    fn skip_guest_stages(observer: &impl Fn(StartupEvent), reason: &'static str) {
         for stage in [
             StartupStage::StartingQemu,
             StartupStage::EstablishingQmp,
@@ -558,10 +648,9 @@ impl ApplicationRuntime {
             StartupStage::WaitingGuestSsh,
         ] {
             let mut ev = StartupEvent::new(stage, StartupEventStatus::Skipped);
-            ev.vm_status = Some("Offline (Assets Not Provisioned)");
+            ev.vm_status = Some(reason);
             observer(ev);
         }
-        Ok(None)
     }
 
     /// Returns the desktop session token for the loopback Control Room.
@@ -581,6 +670,7 @@ impl ApplicationRuntime {
     #[must_use]
     pub fn control_room_app_state(&self) -> rusted_api::AppState {
         rusted_api::AppState::new(Arc::clone(&self.api_handler))
+            .with_projects(self.service(), rusted_ui::render_project)
             .with_control_room_css(rusted_ui::CONTROL_ROOM_CSS)
             .with_control_room_js(rusted_ui::CONTROL_ROOM_JS)
             .with_brand_mark_svg(rusted_ui::RUSTED_AI_MARK_SVG)
@@ -658,6 +748,21 @@ impl ApplicationRuntime {
             "RUSTED AI ApplicationRuntime started"
         );
 
+        let idle = Duration::from_secs(config.inference.idle_unload_secs);
+        let idle_unload = (!idle.is_zero()).then(|| {
+            // The timer cannot retain the runtime, the SQLite store or the model.
+            let service = Arc::downgrade(&service);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(idle.min(Duration::from_secs(30))).await;
+                    let Some(service) = service.upgrade() else {
+                        break;
+                    };
+                    service.try_release_model(idle).await;
+                }
+            })
+        });
+
         Ok(Self {
             config,
             inference,
@@ -667,6 +772,8 @@ impl ApplicationRuntime {
             session_token: session_token_value,
             csrf_token: csrf_token_value,
             vm_supervisor: None,
+            idle_unload,
+            _instance: None,
         })
     }
 
@@ -718,6 +825,9 @@ impl ApplicationRuntime {
 
     /// Gracefully cancels active tasks and drains runtime handles.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
+        if let Some(timer) = &self.idle_unload {
+            timer.abort();
+        }
         let svc_res = self
             .service
             .shutdown(Duration::from_secs(self.config.vm.shutdown_timeout_secs))
@@ -927,6 +1037,30 @@ fn generate_csprng_hex(len_bytes: usize) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sys_006_exclusive_database_and_overlay_before_recovery() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(generate_csprng_hex(16)?);
+        std::fs::create_dir(&root)?;
+        let mut config = AppConfig::default();
+        config.storage.database_path = root.join("one.db");
+        config.vm.guest_image_path = root.join("base");
+        config.vm.overlay_image_path = root.join("overlay");
+        std::fs::write(&config.vm.guest_image_path, b"base")?;
+        std::fs::write(&config.vm.overlay_image_path, b"overlay")?;
+        let first = InstanceLease::acquire(&config, GuestStartup::Configured)?;
+        assert!(InstanceLease::acquire(&config, GuestStartup::Configured).is_err());
+        assert!(InstanceLease::acquire(&config, GuestStartup::Skip).is_err());
+        config.storage.database_path = root.join("two.db");
+        assert!(InstanceLease::acquire(&config, GuestStartup::Configured).is_err());
+        let local = InstanceLease::acquire(&config, GuestStartup::Skip)?;
+        assert!(InstanceLease::acquire(&config, GuestStartup::Skip).is_err());
+        drop(local);
+        drop(first);
+        drop(InstanceLease::acquire(&config, GuestStartup::Configured)?);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn startup_wires_all_nine_subsystem_scaffolds() -> anyhow::Result<()> {

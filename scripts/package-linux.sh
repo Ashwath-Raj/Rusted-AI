@@ -6,7 +6,15 @@ umask 022
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Build on x86-64 Linux' >&2; exit 1; }
 for tool in cargo jq sha256sum tar gzip; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
-out=$PWD/dist
+case ${1:-} in
+    '') suffix='' ;;
+    --preview) suffix=-projects ;;
+    *) echo 'Usage: scripts/package-linux.sh [--preview]' >&2; exit 1 ;;
+esac
+(( $# <= 1 )) || { echo 'Unexpected packaging arguments' >&2; exit 1; }
+destination=$PWD/dist
+if [[ -n $suffix ]]; then destination+=/projects-preview; fi
+out=${RUSTED_PACKAGE_OUT:-$destination}
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -18,7 +26,7 @@ features=(--no-default-features --features 'rusted-app/axum-server,rusted-app/sq
 packages=(-p rusted-app -p rusted-vm)
 cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu "${features[@]}" >"$tmp/meta"
 version=$(jq -er '.packages[] | select(.name=="rusted-app") | .version' "$tmp/meta")
-name=rusted-ai-$version-linux-x86_64
+name=rusted-ai-$version$suffix-linux-x86_64
 stage=$tmp/$name
 mkdir -p "$stage"/{bin,scripts,packaging}
 jobs=${CARGO_BUILD_JOBS:-2}
@@ -34,10 +42,18 @@ for exe in rusted-app rusted-guest-agent rusted-display-observer rusted-controls
 done
 [[ $("$stage/bin/rusted-app" --version) == "RUSTED AI $version" ]]
 printf '%s\n' "$version" >"$stage/VERSION"
-install -m644 LICENSE README.md setup.md CHANGELOG.md "$stage/"
-sed -i "s@](docs/@](https://github.com/Ashwath-Raj/Rusted-AI/blob/v$version/docs/@g" "$stage/README.md"
+install -m644 LICENSE Cargo.lock PROJECTS.md setup.md CHANGELOG.md "$stage/"
+install -Dm644 -t "$stage/docs" docs/V2_ACCEPTANCE.md docs/V2_MODEL_TRIALS.md
+# Keep the two preview reports readable offline. Source paths in the
+# checkout are useful references but aren't files in a binary distribution.
+sed -Ei 's@\[([^][]+)\]\(((\.\./(crates/|Cargo\.lock)|architecture/|engineering/)[^)]*)\)@\1 (source checkout \2)@g' "$stage/docs"/V2_*.md
+if [[ -n $suffix ]]; then
+    install -m644 packaging/PROJECTS_PREVIEW.md.in "$stage/README.md"
+else
+    sed "s@](docs/@](https://github.com/Ashwath-Raj/Rusted-AI/blob/v$version/docs/@g" README.md >"$stage/README.md"
+fi
 install -m755 setup.sh packaging/rusted-ai "$stage/"
-install -m644 packaging/{config.toml,model.sha256} "$stage/packaging/"
+install -m644 packaging/{config.toml,model.sha256,speech.sha256} "$stage/packaging/"
 install -m755 scripts/{setup-host-tap-and-firewall.sh,rusted-ai-egress-ctl,install-guest.sh} "$stage/scripts/"
 # Collect notices for the binary's dependency graph. Only public package metadata is written.
 cargo tree --locked "${packages[@]}" "${features[@]}" --edges normal --prefix none --format '{p}' |
@@ -49,7 +65,7 @@ jq -r '.packages[] | [.name+"-"+.version,.license//"See upstream",.manifest_path
 shopt -s nocaseglob nullglob
 {
     echo 'RUSTED AI | Third-party packages, declared terms, attribution and available notices'
-    echo 'For the exact upstream sources see the corresponding GitHub release Cargo.lock.'
+    echo 'For the exact upstream sources see the included Cargo.lock.'
     echo 'Crates.io source archives are at https://crates.io/api/v1/crates/NAME/VERSION/download.'
     echo 'Mozilla Public License 2.0: https://www.mozilla.org/MPL/2.0/'
     while IFS=$'\t' read -r id terms manifest repo authors; do
@@ -73,7 +89,9 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOC
     -C "$tmp" -cf - "$name" | gzip -n >"$tmp/$archive"
 mv -T "$tmp/$archive" "$out/$archive"
 (cd "$out" && sha256sum "$archive" >"$archive.sha256")
-read -r digest _ <"$out/$archive.sha256"
-sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$digest/g" packaging/install.sh.in >"$out/install.sh"
-chmod 755 "$out/install.sh"
+if [[ -z $suffix ]]; then
+    read -r digest _ <"$out/$archive.sha256"
+    sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$digest/g" packaging/install.sh.in >"$out/install.sh"
+    chmod 755 "$out/install.sh"
+fi
 echo "Built $out/$archive"

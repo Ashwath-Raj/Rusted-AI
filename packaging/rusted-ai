@@ -2,12 +2,51 @@
 # Installed launcher. The runtime and all agent logic are in rusted-app.
 set -euo pipefail
 umask 077
+# Limit allocator retention after large local model loads. Keep operator overrides.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
 root=$(dirname -- "$(readlink -f -- "$0")")
 profile=${RUSTED_AI_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rusted-ai/config.toml}
 state=${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai
 if [[ $EUID == 0 ]]; then echo 'Run RUSTED AI as your regular user.' >&2; exit 1; fi
 case ${1:-} in
     --version|-V|--help|-h) exec "$root/bin/rusted-app" "$@" ;;
+    --preview)
+        # A source preview and an installed release can share a version number.
+        # Keep the preview's database, guest and configuration independent.
+        if (( $# > 2 )) || [[ -n ${2:-} && $2 != --check-config && $2 != --check-model && $2 != --no-guest ]]; then
+            echo 'Usage: ./rusted-ai --preview [--check-config | --check-model | --no-guest]' >&2
+            exit 1
+        fi
+        state=${XDG_STATE_HOME:-$HOME/.local/state}/rusted-ai-projects
+        profile=$state/config.toml
+        if [[ $state != /* || -L $state || -L $profile ]]; then
+            echo 'Use a private absolute preview directory without symlinks.' >&2
+            exit 1
+        fi
+        mkdir -p -- "$state"
+        [[ -d $state && -O $state ]] || { echo 'Expected a preview directory owned by this user.' >&2; exit 1; }
+        chmod 700 "$state"
+        if [[ ! -e $profile ]]; then
+            tmp=$(mktemp "$state/.profile.XXXXXXXX")
+            trap 'rm -f -- "$tmp"' EXIT
+            sed 's/^port = 8484$/port = 18484/' "$root/packaging/config.toml" >"$tmp"
+            grep -qx 'port = 18484' "$tmp"
+            ln -- "$tmp" "$profile"
+            rm -f -- "$tmp"
+            trap - EXIT
+        fi
+        [[ -f $profile && -O $profile && ! -L $profile ]] || { echo 'Expected a regular preview configuration file owned by this user.' >&2; exit 1; }
+        echo "Using private preview configuration $profile"
+        if [[ ( $# == 1 || ${2:-} == --no-guest ) && $(grep -c '^port = 18484$' "$profile") == 1 ]]; then
+            echo "RUSTED AI Projects · http://127.0.0.1:18484/projects"
+        fi
+        shift
+        cd -- "$state"
+        export HF_HUB_OFFLINE=1
+        exec "$root/bin/rusted-app" --headless --config "$profile" "$@"
+        ;;
 esac
 # Resolve explicit config paths before switching to the state directory.
 if [[ $profile != /* ]]; then profile=$PWD/$profile; fi

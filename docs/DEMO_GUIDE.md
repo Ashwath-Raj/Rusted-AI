@@ -2,6 +2,8 @@
 
 > This is a development benchmark for a preconfigured workstation. For the 1.0.0 CPU release follow [setup.md](../setup.md). Keep persistent network egress disabled. The [operator guide](operations/OPERATOR_GUIDE_AND_RELEASE_CHECKLIST.md) describes the task-scoped network profile.
 
+> For the current Projects preview, use the [local workflow](../PROJECTS.md) and [source build](../setup.md#build-from-source). The prototype commands and model policy below describe the older demo environment. The recorded laptop driver could not load the PTX produced by CUDA 13.4. Verify the toolkit and driver together using `--check-model`. See the [GPU test notes](V2_MODEL_TRIALS.md).
+
 This guide documents how to run the **RUSTED AI** local-first autonomous computer-operator prototype, including the offline verification suite and the live isolated-VM browser image-search benchmark.
 
 ---

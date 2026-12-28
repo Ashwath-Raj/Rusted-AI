@@ -16,6 +16,7 @@ sqlite-sqlx = ["rusted-storage/sqlite-sqlx"]
 axum-server = ["rusted-api/axum-server"]
 desktop = ["dep:tao", "dep:wry", "dep:gtk", "dep:webkit2gtk"]
 cuda = ["rusted-inference/cuda"]
+speech = ["rusted-inference/speech"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -27,7 +28,7 @@ rusted-policy = { workspace = true }
 rusted-storage = { workspace = true }
 rusted-tools = { workspace = true }
 rusted-types = { workspace = true }
-rusted-ui = { workspace = true }
+rusted-ui = { workspace = true, features = ["ssr"] }
 rusted-vm = { workspace = true }
 rusted-workspace = { workspace = true }
 serde = { workspace = true }
@@ -42,3 +43,8 @@ wry = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18.2", optional = true }
 webkit2gtk = { version = "2.0.1", optional = true }
+
+[dev-dependencies]
+# Exercise the shipping loopback router and renderer with the production store.
+axum = { workspace = true }
+tower = { workspace = true }

@@ -9,8 +9,10 @@
 pub mod axum_router;
 pub mod contracts;
 pub mod error;
+pub mod projects;
 pub mod security;
 pub mod service;
+pub use projects::ProjectService;
 
 #[cfg(feature = "axum-server")]
 pub use axum_router::{

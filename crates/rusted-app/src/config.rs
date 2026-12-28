@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub schema_version: u32,
     /// Inference runtime and Gemma 4 model paths.
     pub inference: InferenceConfig,
+    /// Optional, CPU-only speech conversion, disabled without local assets.
+    pub speech: SpeechConfig,
     /// QEMU/KVM guest and QMP Unix socket settings.
     pub vm: VmConfig,
     /// Loopback-only Control Room server settings.
@@ -39,6 +41,7 @@ impl Default for AppConfig {
         Self {
             schema_version: CONTRACT_SCHEMA_VERSION,
             inference: InferenceConfig::default(),
+            speech: SpeechConfig::default(),
             vm: VmConfig::default(),
             control_room: ControlRoomConfig::default(),
             workspace: WorkspaceConfig::default(),
@@ -49,7 +52,17 @@ impl Default for AppConfig {
     }
 }
 
-/// Inference asset configuration for the single Gemma 4 model and projector.
+/// Local candidate speech assets. No runtime download or remote fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeechConfig {
+    /// Absolute directory matching packaging/speech.sha256. Omit to disable.
+    pub directory: Option<PathBuf>,
+    /// Select the larger Whisper Small candidate instead of Base.
+    pub small: bool,
+}
+
+/// Inference asset configuration for the Gemma 4 model and projector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InferenceConfig {
@@ -61,6 +74,8 @@ pub struct InferenceConfig {
     pub tokenizer_dir: PathBuf,
     /// Execution backend (`cpu` by default; `cuda` requires `cuda` build feature).
     pub backend: InferenceBackendKind,
+    /// Release a loaded model after this many idle seconds. Zero leaves it cached.
+    pub idle_unload_secs: u64,
     /// Maximum model context window in tokens.
     pub context_length: u32,
     /// Maximum compressed image attachment size in bytes.
@@ -84,6 +99,7 @@ impl Default for InferenceConfig {
             mmproj_path: PathBuf::from("models/gemma4-e2b").join(DEFAULT_GEMMA4_MMPROJ_FILENAME),
             tokenizer_dir: PathBuf::from("models/gemma4-e2b/metadata"),
             backend: InferenceBackendKind::Cpu,
+            idle_unload_secs: 0,
             context_length: 8192,
             max_image_bytes: 16 * 1024 * 1024,
             max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
@@ -158,6 +174,8 @@ pub struct ControlRoomConfig {
     pub bind_addr: IpAddr,
     /// Local TCP port for the Control Room server.
     pub port: u16,
+    /// Open Projects first in the native window. The Console remains at the root URL.
+    pub start_in_projects: bool,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_body_bytes: usize,
     /// Capacity of the broadcast channel for [`rusted_api::ControlRoomEvent`]s.
@@ -180,7 +198,9 @@ impl Default for ControlRoomConfig {
         Self {
             bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 8484,
-            max_body_bytes: rusted_api::DEFAULT_MAX_BODY_BYTES,
+            start_in_projects: false,
+            // A bounded project archive or WAV plus multipart headers.
+            max_body_bytes: 5 * 512 * 1024,
             event_channel_capacity: 128,
             max_screenshot_buffer_bytes: 512 * 1024 * 1024,
             max_screenshot_buffer_entries: 100,
@@ -527,9 +547,13 @@ impl AppConfig {
             });
         }
 
-        if self.limits.max_concurrent_tasks == 0 {
+        if self.limits.max_concurrent_tasks == 0
+            || self.limits.max_concurrent_tasks > tokio::sync::Semaphore::MAX_PERMITS
+            || u32::try_from(self.limits.max_concurrent_tasks).is_err()
+        {
             return Err(DomainError::Invalid {
-                message: "limits.max_concurrent_tasks must be at least 1".to_string(),
+                message: "limits.max_concurrent_tasks must be a positive supported permit count"
+                    .to_string(),
             });
         }
         if self.limits.default_tool_timeout_secs == 0
@@ -589,9 +613,21 @@ mod tests {
     fn default_config_is_valid_and_secure() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = AppConfig::load_or_default(None)?;
         assert!(cfg.control_room.bind_addr.is_loopback());
+        assert!(!cfg.control_room.start_in_projects);
         assert!(!cfg.vm.network_egress_enabled);
         assert_eq!(cfg.vm.startup_timeout_secs, 180);
         assert!(cfg.workspace.granted_paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_start_page_is_an_opt_in_local_choice() -> anyhow::Result<()> {
+        let cfg = AppConfig::from_toml_str("[control_room]\nstart_in_projects = true")?;
+        assert!(cfg.control_room.start_in_projects);
+        assert!(
+            AppConfig::from_toml_str("[control_room]\nstart_in_projects = 'https://example.com'")
+                .is_err()
+        );
         Ok(())
     }
 
@@ -641,6 +677,7 @@ filter = "invalid[directive"
             "[vm]\nmemory_mb = 256\n",
             "[vm]\nvcpus = 0\n",
             "[limits]\nmax_concurrent_tasks = 0\n",
+            "[limits]\nmax_concurrent_tasks = 4294967296\n",
             "[limits]\ndefault_tool_timeout_secs = 0\n",
             "[limits]\ndefault_tool_timeout_secs = 999999\n",
             "[limits]\nmax_screenshot_bytes = 512\n",

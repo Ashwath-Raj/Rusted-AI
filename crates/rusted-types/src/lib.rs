@@ -6,7 +6,11 @@
 pub mod agent_hierarchy;
 pub mod inference;
 pub mod learning;
+pub mod personal;
+pub mod privacy;
+pub mod project;
 pub mod task;
+pub mod web;
 
 pub use agent_hierarchy::{
     AgentConversationMessage, ConversationRole, GuiActionAuditRecord, MAX_SUBTASK_ID_LEN,

@@ -13,14 +13,20 @@ workspace = true
 [features]
 default = []
 cuda = ["mistralrs/cuda"]
+speech = ["dep:hound", "dep:sherpa-onnx"]
 
 [dependencies]
+# Model::tokenize takes either::Either. Use the same crate already linked by the pinned SDK.
+either = "=1.19.0"
 futures = { workspace = true }
 image = { workspace = true }
 mistralrs = { workspace = true }
 rusted-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+hound = { version = "=3.5.1", optional = true }
+sherpa-onnx = { version = "=2.0.4", optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }

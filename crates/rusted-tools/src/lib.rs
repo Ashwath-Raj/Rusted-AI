@@ -9,6 +9,7 @@ pub mod backend;
 pub mod browser;
 pub mod error;
 pub mod executor;
+pub mod project;
 pub mod schema;
 pub mod vm_backend;
 pub mod workbook;

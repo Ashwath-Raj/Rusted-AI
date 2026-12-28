@@ -16,14 +16,14 @@ These are binding unless a new ADR explicitly supersedes the relevant decision a
 
 - Product name and repository identity: **RUSTED AI**.
 - All first-party application logic is Rust. Do not add Python, JavaScript, TypeScript, Node.js, or a Python/JavaScript agent backend.
-- One neural model only: `HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced`, with its matching vision projector. The same model performs reasoning and visual perception.
-- The inference runtime is embedded **mistral.rs** through its Rust SDK. Do not use an inference HTTP server as the application runtime.
+- Per ADR-0008, `google/gemma-4-E2B-it` with its matching projector remains the baseline for reasoning and vision. ChatGPT assistance is opt-in through the visible guest browser. Additional local models require sequential benchmarks and resource checks before adoption.
+- The inference runtime is embedded **mistral.rs** through its Rust SDK. ADR-0009 permits an optional embedded CPU speech adapter only. Do not use an inference HTTP server as the application runtime.
 - **Ollama is excluded**. Do not add Ollama dependencies, APIs, configuration, process management, or documentation as a RUSTED AI component.
 - System One is deterministic Rust policy/state logic, not a second neural model.
 - Host OS: Ubuntu Linux. Agent operations run in an Ubuntu Desktop guest managed by QEMU/KVM.
 - QMP is the VM control interface. Guest shell and task file transfer use controlled guest communication over a private management network.
 - No live host-home/shared-folder mount. Host workspace access is mediated by a Rust workspace broker using task-scoped staging and reviewed copy-back.
-- Guest network egress is disabled by default and enabled only through an explicit task capability/approval. No bridged networking or inbound port forwarding in the baseline design.
+- Guest network egress is disabled by default. An operator can approve an individual task or an interactive VM internet session under FR-016. A session grant never authorizes an AI action. Keep host files and private networks isolated, with no bridged networking or inbound port forwarding.
 - Local Control Room: Leptos UI served by Axum, bound to loopback only. It is not a public or LAN service.
 - Persistence: SQLite through SQLx. Async orchestration: Tokio. Serialization: Serde. Diagnostics: `tracing`. Domain errors: `thiserror`.
 

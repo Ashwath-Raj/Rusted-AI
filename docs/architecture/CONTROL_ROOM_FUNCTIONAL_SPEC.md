@@ -15,7 +15,7 @@
 
 ## 1. Functional Capability to `rusted-api` Contract Mapping
 
-All Control Room operations flow through `rusted_api::ControlRoomService` (and its HTTP/SSE transport wrapper `ControlRoomApiHandler`). `rusted-ui` consumes only these typed, versioned JSON/SSE contracts and never accesses `rusted-agent`, `rusted-vm`, `rusted-storage`, or `rusted-workspace` internals directly.
+Console operations use `rusted_api::ControlRoomService` and its HTTP/SSE transport. Projects use `rusted_api::ProjectService`. The Leptos renderer consumes typed views and sends form actions through the local Axum server. It has no direct database, inference or guest access.
 
 | Functional Capability | Requirement IDs | `ControlRoomService` / Endpoint | Request / Query Contract | Response / Event Contract | Functional Semantics & Bounds |
 |---|---|---|---|---|---|
@@ -75,3 +75,35 @@ Per [`.agents/rules/02-control-room-owner-input-gate.md`](../../.agents/rules/02
 - [ ] **Responsive behavior & information density:** What viewport sizes/window layouts are primary, and what visual density (compact operator console vs. spacious review) is preferred?
 - [ ] **Visual direction:** What aesthetic tone, typography, and color/contrast direction does the owner want?
 - [ ] **Owner synthesis & spec sign-off:** Present a concise synthesis for owner correction, produce `docs/architecture/CONTROL_ROOM_UX_SPEC.md`, and obtain explicit owner approval before `crates/rusted-ui` implementation begins.
+
+## Project screens and API
+
+The native app starts in the Console by default. Set `start_in_projects = true` under `[control_room]` to start in Projects. The desktop worker binds and retains the configured loopback listener before navigation. A port conflict leaves the app on its startup error screen. The native entry at `GET /projects/start` sends an empty redirect with a Strict, HttpOnly session cookie. Its only destination is `/projects`. The detached VM window keeps its fixed path. A browser with no valid local cookie receives a static entry page and a Strict, HttpOnly cookie before it can read any project data.
+
+See the [operator walkthrough](../../PROJECTS.md) and the [project state machine](PROJECT_WORKFLOW.md). Console and Projects share the session, focus styling and loopback origin. The project list and selected project title remain visible on wide screens. Small screens keep navigation and review actions reachable with keyboard and touch. Overview, Files, Changes, Checks, Handoff, History, Delivery and Private are server-rendered tabs. The active tab determines which evidence, private fields or file preview the service needs to load.
+
+| Request | Purpose |
+| --- | --- |
+| `GET /projects` and `GET /projects/{id}` | List, create or inspect a project. State changes use POST with the same-origin browser session and form token. |
+| `GET /projects?tab=internet` | Display the shared VM permission and how to enable or disconnect it. Console and Projects link to the same page. No probe or grant on GET. |
+| `POST /projects/vm/internet` | Accept only `csrf_token`, `revision` and `action=connect` or `action=disconnect` from the local operator form. Reject stale decisions and unknown fields. Redirect to status after a verified transition. |
+| `GET /projects?tab=all&search=…&page=N` | List up to 20 summaries per page in descending activity order, with the project ID as the tie breaker. Optional literal name or ID search spans all projects. The regular page sidebar reads up to eight summaries, including the active project. |
+| `POST /projects/intake` and `POST /projects/{id}/intake` | Multipart local brief, optional references or editable speech transcript. Transcription cannot implicitly create or approve work. |
+| `POST /projects/{id}/upload` | Local reference, single file, ZIP or diff. A candidate requires separate review. |
+| `GET /projects/{id}/screen/{item}` | A saved, project-scoped preview PNG with browser session and content checks. The thumbnail and keyboard-accessible full-size view use the same evidence. This route does not capture the current screen. |
+| `POST /projects/{id}/play` | Synthesize the current summary after checking the session, form token and project revision. The browser form uses `display=inline` to keep the player and transcript on Checks. Other calls receive WAV. |
+| `GET /api/v1/projects` and `GET /api/v1/projects/{id}` | Project summaries or a typed `ProjectView`. The API includes the complete journal and check reports. |
+| `GET /projects/{id}?tab=files&search=term&file=path` | Filter by a literal, case-insensitive path fragment. A selected preview must belong to the current snapshot. |
+| `GET /projects/{id}?tab=changes&change=N` | Display the comparison at zero-based index N. The first item is labelled #1. In a pending review, display only its scoped comparison. Diff previews stop after 1,500 lines or 192 KiB. |
+| `GET /projects/{id}?tab=history&through=N` | Up to 40 events through the indicated revision. |
+| `GET /projects/{id}?tab=handoff&advice_through=A&turns_through=B` | Show up to five local suggestions through A and five guest browser events through B. Both positions start at one and default to the latest entry. Paging one retains the selected endpoint of the other. |
+| `GET /projects/{id}?tab=checks&run=N` | Display one report with its bounded command logs and screenshot. Run numbers start at one. Default to matching evidence for the current objective, otherwise show the latest report as historical. |
+| `POST /api/v1/projects` | Accept `NewProject` and return the new ID. |
+| `POST /api/v1/projects/{id}` | Accept `revision` and the typed `command`. A 202 means the request was accepted. Check the latest state and evidence for the actual result. |
+| `GET /projects/{id}/download/{item}` and the corresponding `/api/v1/projects` route | Project-scoped source, summary, report, export or a reachable file. Untrusted content is served as an attachment. |
+
+Project intake keeps required checks beside the brief. Examples opens a keyboard-accessible explanation of the four supported check formats. Saved dossier text automatically expands the context section on a returned draft. Local inference failures show specific recovery advice for memory, file integrity and incompatible CUDA builds. Raw SDK messages stay out of project history. Local mode ignores submitted web fields. Returning to local work preserves the linked conversation for a future connected objective.
+
+The browser may retain the bundled stylesheet, script and logo in its private cache. On each visit it must revalidate them against the server's content hashes. Project pages, downloads, reports and generated audio use `no-store`.
+
+Reviews display the specific action, its destination, applicable time and byte limits, material to share and scope of changes. The optional five-second progress refresh is limited to active work. A decision made from a stale revision is rejected. After takeover or cancellation, keep command inspection and recovery visible until the operation can be resolved. During a private session, suppress automatic desktop captures. The operator closes private windows before releasing the desktop.

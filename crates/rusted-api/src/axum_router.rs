@@ -13,6 +13,8 @@ use crate::service::ControlRoomApiHandler;
 use axum::body::Body;
 #[path = "memory_graph.rs"]
 mod memory_graph;
+#[path = "project_routes.rs"]
+mod project_routes;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -48,6 +50,7 @@ pub struct AppState {
     pub brand_mark_svg: &'static str,
     browser_session_token: Option<String>,
     browser_csrf_token: Option<String>,
+    projects: Option<project_routes::Projects>,
 }
 
 impl AppState {
@@ -65,6 +68,7 @@ impl AppState {
             brand_mark_svg: "",
             browser_session_token: None,
             browser_csrf_token: None,
+            projects: None,
         }
     }
 
@@ -126,6 +130,7 @@ impl IntoResponse for ApiRejection {
 pub fn build_router(state: AppState) -> Router {
     let max_body_bytes = state.guard.max_body_bytes();
     let api_routes = Router::new()
+        .merge(project_routes::api())
         .route("/api/v1/health", get(health_handler))
         .route(
             "/api/v1/tasks",
@@ -185,6 +190,7 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     let ui_routes = Router::new()
+        .merge(project_routes::pages())
         .route("/", get(control_room_shell_handler))
         .route("/vm-window", get(vm_window_shell_handler))
         .route("/health", get(health_handler))
@@ -195,9 +201,21 @@ pub fn build_router(state: AppState) -> Router {
             "/ui/tasks/{id}/approvals",
             post(resolve_approval_form_handler),
         )
-        .route("/assets/control_room.css", get(control_room_css_handler))
-        .route("/assets/control_room.js", get(control_room_js_handler))
-        .route("/assets/rusted-ai-mark.svg", get(brand_mark_svg_handler))
+        .route(
+            "/assets/control_room.css",
+            static_asset("text/css; charset=utf-8", state.control_room_css),
+        )
+        .route(
+            "/assets/control_room.js",
+            static_asset(
+                "application/javascript; charset=utf-8",
+                state.control_room_js,
+            ),
+        )
+        .route(
+            "/assets/rusted-ai-mark.svg",
+            static_asset("image/svg+xml; charset=utf-8", state.brand_mark_svg),
+        )
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/ui/api/health", get(ui_api_health_handler))
         .route(
@@ -284,14 +302,8 @@ async fn host_only_middleware(
 }
 
 async fn control_room_shell_handler(State(state): State<AppState>) -> Response {
-    let query = TaskListQuery {
-        states: None,
-        limit: Some(50),
-        offset: Some(0),
-    };
-    let tasks = state.handler.service().list_tasks(query).await;
     let health = state.handler.service().health().await;
-    let html = render_control_room_page(&state, tasks, health);
+    let html = render_control_room_page(&state, health);
     html_response(&state, html)
 }
 
@@ -309,14 +321,15 @@ async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
   <script src="/assets/control_room.js" defer></script>
 </head>
 <body data-vm-window="true">
+  <a class="pr-skip" href="#vm-center-pane">Skip to VM display</a>
   <div class="cr-app cr-app-vm-only">
     <header class="cr-header">
       <div class="cr-brand">
-        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="RUSTED AI mark">
-        <div class="cr-brand-title">
+        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="">
+        <h1 class="cr-brand-title">
           <strong>RUSTED AI</strong>
           <span>Detached VM Display</span>
-        </div>
+        </h1>
       </div>
       <div class="cr-header-chips">
         <span id="vm-env-badge" class="cr-badge cr-badge-muted">Checking…</span>
@@ -338,7 +351,7 @@ async fn vm_window_shell_handler(State(state): State<AppState>) -> Response {
         <button type="button" id="vm-restore-main-btn" class="cr-btn cr-btn-primary">Restore to Main Console</button>
       </div>
     </header>
-    <main id="vm-center-pane" class="cr-col cr-vm-col cr-vm-detached-main" aria-label="Detached Live VM Display">
+    <main id="vm-center-pane" tabindex="-1" class="cr-col cr-vm-col cr-vm-detached-main" aria-label="Detached Live VM Display">
       <div class="cr-vm-stage">
         <img id="vm-live-img" class="zoom-fit" alt="Isolated guest VM display" hidden>
         <div id="vm-live-empty" class="cr-empty">Checking guest VM display…</div>
@@ -542,18 +555,19 @@ fn see_other_root() -> Response {
     (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response()
 }
 
+const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+
 fn html_response(state: &AppState, html: String) -> Response {
     let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
-            ),
+            (header::CONTENT_SECURITY_POLICY, HTML_CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
-            (axum::http::HeaderName::from_static("referrer-policy"), "no-referrer"),
+            // Chromium sends Origin: null on native form submissions under
+            // no-referrer. Keep the local origin and suppress external referrers.
+            (header::REFERRER_POLICY, "same-origin"),
         ],
         html,
     )
@@ -574,7 +588,6 @@ fn html_response(state: &AppState, html: String) -> Response {
 
 fn render_control_room_page(
     state: &AppState,
-    _tasks_result: Result<Vec<crate::TaskSummary>, ApiError>,
     health_result: Result<crate::HealthReport, ApiError>,
 ) -> String {
     let csrf = escape_html(state.browser_csrf_token.as_deref().unwrap_or_default());
@@ -605,15 +618,19 @@ fn render_control_room_page(
   <script src="/assets/control_room.js" defer></script>
 </head>
 <body>
+  <a class="pr-skip" href="#cr-console-grid">Skip to console</a>
   <div class="cr-app">
     <header class="cr-header">
       <div class="cr-brand">
-        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="RUSTED AI mark">
-        <div class="cr-brand-title">
+        <img class="cr-brand-mark" src="/assets/rusted-ai-mark.svg" alt="">
+        <h1 class="cr-brand-title">
           <strong>RUSTED AI</strong>
-          <span>Autonomous Operations Console</span>
-        </div>
+        </h1>
       </div>
+      <nav class="cr-switch" aria-label="Main">
+        <a href="/" aria-current="page"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16a1 1 0 0 1 1 1v12H3V5a1 1 0 0 1 1-1ZM8 21h8M12 17v4M7 8l2 2-2 2m5 0h4"/></svg> Console</a>
+        <a href="/projects" title="Project workspaces, changes and checks"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></svg> Projects</a>
+      </nav>
       <div class="cr-header-chips" aria-label="System Status">
         <span id="hdr-conn-chip" class="cr-pill cr-pill-warn">Connecting</span>
         <span id="hdr-gpu-chip" class="cr-pill cr-pill-muted">GPU: Polling…</span>
@@ -623,10 +640,10 @@ fn render_control_room_page(
       </div>
       <div class="cr-header-actions">
         <button type="button" id="hdr-pause-btn" class="cr-btn" disabled title="No active task to pause">Pause Task</button>
-        <button type="button" id="hdr-telemetry-btn" class="cr-btn" aria-expanded="false" title="Show or hide System Telemetry drawer">System Telemetry</button>
-        <button type="button" id="hdr-refresh-btn" class="cr-btn" title="Refresh all panels and telemetry">Refresh</button>
-        <button type="button" id="hdr-settings-btn" class="cr-btn" aria-haspopup="true" title="Runtime settings">Settings</button>
-        <button type="button" id="hdr-profile-btn" class="cr-btn" aria-haspopup="true" title="Operator profile">Profile</button>
+        <button type="button" id="hdr-telemetry-btn" class="cr-btn" aria-expanded="false" title="Show or hide System Telemetry drawer"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h5l3-8 4 16 3-8h3"/></svg> Telemetry</button>
+        <button type="button" id="hdr-refresh-btn" class="cr-btn" title="Refresh all panels and telemetry" aria-label="Refresh"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 0 1 15-6l2 3M20 3v5h-5M21 13a9 9 0 0 1-15 6l-2-3M4 21v-5h5"/></svg></button>
+        <button type="button" id="hdr-settings-btn" class="cr-btn" aria-haspopup="true" title="Runtime settings" aria-label="Settings"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h4m4 0h10M7 5h4v4H7zM3 17h10m4 0h4M13 15h4v4h-4z"/></svg></button>
+        <button type="button" id="hdr-profile-btn" class="cr-btn" aria-haspopup="true" title="Operator profile" aria-label="Profile"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg></button>
         <div id="hdr-settings-pop" class="cr-popover" hidden>
           <div class="cr-tcard-head"><span>Runtime Settings</span></div>
           <div class="cr-kv"><span>Bind Address</span><strong>{bind_address}</strong></div>
@@ -651,7 +668,7 @@ fn render_control_room_page(
       <button type="button" class="cr-tab" data-narrow-tab="logs">Logs</button>
     </nav>
 
-    <main id="cr-console-grid" class="cr-grid" data-inspector="activity" data-narrow="vm" data-telemetry="closed">
+    <main id="cr-console-grid" tabindex="-1" class="cr-grid" data-inspector="activity" data-narrow="vm" data-telemetry="closed">
       <!-- Left Column: Tasks, VM Files, Quick Actions, System Health -->
       <aside class="cr-col cr-left-col" aria-label="Tasks and Guest Files">
         <section class="cr-section">
@@ -710,6 +727,7 @@ fn render_control_room_page(
             <span id="vm-capture-countdown" class="cr-badge cr-badge-muted cr-mono" title="Automatic QMP screenshot schedule countdown">VM offline</span>
           </div>
           <div class="cr-btn-row">
+            <a href="/projects?tab=internet" class="cr-btn cr-project-link" title="Manage full internet access for this VM session">VM internet</a>
             <select id="vm-zoom-select" class="cr-select" aria-label="VM zoom level">
               <option value="fit" selected>Auto-fit</option>
               <option value="fill">Fill</option>
@@ -728,6 +746,18 @@ fn render_control_room_page(
         <div class="cr-vm-stage">
           <img id="vm-live-img" class="zoom-fit" alt="Isolated guest VM display" hidden>
           <div id="vm-live-empty" class="cr-empty">Checking guest VM display…</div>
+          <div class="cr-offline-guide">
+            <svg aria-hidden="true" viewBox="0 0 104 78" width="104" height="78" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 11a7 7 0 0 1 7-7h74a7 7 0 0 1 7 7v43H8z" fill="#102131" stroke="#365570" stroke-width="1.6"/>
+              <path d="M8 54h88v2a6 6 0 0 1-6 6H14a6 6 0 0 1-6-6zM44 62v8l-9 3h34l-9-3v-8" fill="#223c51" stroke="#365570" stroke-width="1.6"/>
+              <path d="M20 19l8 7-8 7m13 1h14" stroke="#70caff" stroke-width="2.5"/>
+              <circle cx="86" cy="54" r="13" fill="#132738" stroke="#4d718e" stroke-width="1.6"/>
+              <path d="M80 54h12" stroke="#a8c6da" stroke-width="2"/>
+            </svg>
+            <strong>Guest offline</strong>
+            <p>Start the Ubuntu guest to see the live desktop. You can still review files, prepare a brief and check local changes.</p>
+            <a class="cr-btn cr-project-link" href="/projects?tab=new">Create a project <span aria-hidden="true">→</span></a>
+          </div>
         </div>
 
         <div class="cr-trace-head">
@@ -851,34 +881,22 @@ fn render_control_room_page(
     <footer class="cr-composer-dock">
       <form id="composer-form" class="cr-composer-form">
         <div class="cr-composer-main">
-          <textarea id="composer-input" class="cr-composer-input" maxlength="16384" placeholder="Instruct RUSTED AI (Ctrl+Enter to run inside isolated Ubuntu guest)…"></textarea>
+          <textarea id="composer-input" class="cr-composer-input" maxlength="16384" aria-label="Task objective" placeholder="Describe a task for the Ubuntu guest…"></textarea>
           <div class="cr-btn-row">
-            <label class="cr-btn" title="Attach reference file name">
-              Attach
-              <input id="composer-attach" type="file" multiple hidden>
+            <label class="cr-btn cr-attach-names" title="Attach file names only. Use Projects to add the files themselves.">
+              <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11 11 20a6 6 0 1 1-8-8L14 2a4 4 0 0 1 6 6L9 18a2 2 0 0 1-3-3l10-9"/></svg> File names
+              <input id="composer-attach" type="file" aria-label="Add file names only" multiple class="pr-sr">
             </label>
-            <button type="submit" id="composer-run-btn" class="cr-btn cr-btn-primary">Run</button>
+            <button type="submit" id="composer-run-btn" class="cr-btn cr-btn-primary" title="Run in the guest (Ctrl + Enter)">Run</button>
             <button type="button" id="composer-stop-btn" class="cr-btn cr-btn-danger" disabled>Stop</button>
           </div>
         </div>
         <div class="cr-composer-meta">
           <div id="composer-attachments" class="cr-btn-row"></div>
-          <div class="cr-composer-controls">
-            <label>Mode
-              <select id="composer-mode" class="cr-select" aria-label="Execution mode">
-                <option value="guest_supervised" selected>Isolated Guest (Policy-Gated)</option>
-              </select>
-            </label>
-            <label>Policy
-              <select id="composer-policy" class="cr-select" aria-label="Approval policy" disabled title="Enforced deterministically by rusted-policy">
-                <option value="deterministic" selected>Rust Policy Engine (Enforced)</option>
-              </select>
-            </label>
-            <label>Model
-              <select id="composer-model" class="cr-select" aria-label="Local model">
-                <option value="gemma4-e2b" selected>Gemma 4 E2B-it Q4_K_M (Local)</option>
-              </select>
-            </label>
+          <div class="cr-composer-controls" aria-label="Current task settings" role="group">
+            <span id="composer-mode" title="Execution mode"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v13H4zM8 21h8M12 17v4"/></svg> Isolated guest</span>
+            <span id="composer-policy" title="Approval policy enforced by Rust"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 5 8 8 9 3-1 8-4 8-9V6zM9 12l2 2 4-5"/></svg> Rust policy</span>
+            <span id="composer-model" title="Gemma 4 E2B-it Q4_K_M · Local"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6h12v12H6zM10 10h4v4h-4zM9 3v3m6-3v3M3 9h3m-3 6h3M18 9h3m-3 6h3M9 18v3m6-3v3"/></svg> Gemma 4 E2B</span>
           </div>
         </div>
       </form>
@@ -1071,43 +1089,40 @@ fn escape_html(input: &str) -> String {
     output
 }
 
-async fn control_room_css_handler(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        state.control_room_css,
+// Only compile-time assets are eligible. Compute each identity once, when
+// the router is built. Revalidate on every reuse, including after an update
+// or restart on the same port. Never cache a session or dynamic response.
+fn static_asset(
+    media_type: &'static str,
+    contents: &'static str,
+) -> axum::routing::MethodRouter<AppState> {
+    let etag: Arc<str> = format!(
+        "\"{}\"",
+        rusted_workspace::project::digest(contents.as_bytes())
     )
-        .into_response()
-}
-
-async fn control_room_js_handler(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        state.control_room_js,
-    )
-        .into_response()
-}
-
-async fn brand_mark_svg_handler(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        state.brand_mark_svg,
-    )
-        .into_response()
+    .into();
+    get(move |headers: HeaderMap| {
+        let etag = etag.clone();
+        async move {
+            let matches = headers
+                .get_all(header::IF_NONE_MATCH)
+                .iter()
+                .filter_map(|h| h.to_str().ok())
+                .flat_map(|list| list.split(','))
+                .map(str::trim)
+                .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag.as_ref());
+            let metadata = [
+                (header::ETAG, etag.as_ref()),
+                (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ];
+            if matches {
+                (StatusCode::NOT_MODIFIED, metadata).into_response()
+            } else {
+                (metadata, [(header::CONTENT_TYPE, media_type)], contents).into_response()
+            }
+        }
+    })
 }
 
 fn validate_browser_json_post(state: &AppState, headers: &HeaderMap) -> Result<(), ApiRejection> {
@@ -1607,7 +1622,12 @@ async fn security_middleware(
             .validate_csrf(header_str_by_name(headers, "x-csrf-token"))?;
     }
 
-    Ok(next.run(req).await)
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 fn map_http_method(method: &Method) -> Result<HttpMethod, ApiError> {
@@ -2569,6 +2589,42 @@ mod tests {
                 .body(Body::empty())?;
             let r = app.clone().oneshot(req).await?;
             assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(
+                r.headers()[header::CACHE_CONTROL],
+                "private, no-cache, must-revalidate"
+            );
+            assert!(!r.headers().contains_key(header::SET_COOKIE));
+            let tag = r.headers()[header::ETAG].to_str()?;
+            for value in [tag.to_owned(), format!("\"old\", W/{tag}"), "*".to_owned()] {
+                let cached = app
+                    .clone()
+                    .oneshot(
+                        Request::get(asset)
+                            .header(header::HOST, "127.0.0.1:8484")
+                            .header(header::IF_NONE_MATCH, value)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(cached.headers()[header::ETAG], tag);
+                assert!(!cached.headers().contains_key(header::SET_COOKIE));
+                assert!(
+                    axum::body::to_bytes(cached.into_body(), 0)
+                        .await?
+                        .is_empty()
+                );
+            }
+            let changed = app
+                .clone()
+                .oneshot(
+                    Request::get(asset)
+                        .header(header::HOST, "127.0.0.1:8484")
+                        .header(header::IF_NONE_MATCH, "\"old\"")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(changed.status(), StatusCode::OK);
+            assert_eq!(changed.headers()[header::ETAG], tag);
         }
         Ok(())
     }

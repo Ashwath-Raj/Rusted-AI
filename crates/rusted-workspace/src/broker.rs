@@ -620,7 +620,7 @@ fn ensure_host_ancestors_safe(
 /// Opens a regular file under `root` by verifying every intermediate directory component
 /// and the leaf file with `O_NOFOLLOW` and `symlink_metadata`, preventing parent-directory
 /// symlink escapes.
-fn open_regular_file_confined(
+pub(crate) fn open_regular_file_confined(
     root: &Path,
     rel_path: &WorkspaceRelativePath,
     reject_hard_links: bool,
@@ -807,7 +807,7 @@ fn open_regular_file_nofollow(
     Ok(file)
 }
 
-fn scan_workspace_manifest(
+pub(crate) fn scan_workspace_manifest(
     grant: &WorkspaceGrant,
     root: &Path,
 ) -> Result<WorkspaceManifest, WorkspaceError> {
@@ -887,6 +887,16 @@ fn scan_dir_recursive(
         let rel_path = WorkspaceRelativePath::from_relative_os_path(rel_os)?;
 
         if meta.file_type().is_dir() {
+            // A whole subtree exclusion is a traversal boundary too. Avoid
+            // walking Git objects and potentially huge generated dependency trees.
+            if grant
+                .exclude_globs
+                .iter()
+                .any(|p| p.strip_suffix("/**") == Some(rel_path.as_str()))
+            {
+                continue;
+            }
+            let descend = grant.may_include_descendants(&rel_path);
             if grant.is_path_included(&rel_path) {
                 entries.insert(
                     rel_path.clone(),
@@ -899,7 +909,9 @@ fn scan_dir_recursive(
                     },
                 );
             }
-            scan_dir_recursive(grant, root, &child_path, entries, file_count, total_bytes)?;
+            if descend {
+                scan_dir_recursive(grant, root, &child_path, entries, file_count, total_bytes)?;
+            }
         } else if meta.file_type().is_file() {
             if !grant.is_path_included(&rel_path) {
                 continue;

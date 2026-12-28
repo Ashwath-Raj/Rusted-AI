@@ -138,6 +138,59 @@ pub enum NetworkEgressState {
 ///
 /// Implementations own QMP and private guest-channel transport details internally.
 pub trait GuestRuntimeClient: Send + Sync {
+    /// Verify the project helper and an unprivileged guest login with no
+    /// project contents, profile names, commands or destination in the probe.
+    /// For a network capability also confirm timed access is supported.
+    fn check_project_account(
+        &self,
+        _timeout: Duration,
+        _requires_lease: bool,
+    ) -> VmFuture<'_, Result<(), VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Enable a project lease with independent, crash-safe expiry.
+    fn begin_project_lease(&self, _id: &str, _seconds: u64) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+    /// Start a scoped, interactive operator session. This is not a project run.
+    fn begin_manual_lease(&self, _owner: &str, _seconds: u64) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+    /// Extend an active, matching operator scope. Never restore an expired lease.
+    fn renew_manual_lease(&self, _id: &str, _seconds: u64) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+    /// Bind a separately approved web operation without changing the firewall.
+    fn bind_session_web(&self, _owner: &str, _run: &str, _seconds: u64) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+    /// Withdraw only the matching browser operation's authority.
+    fn unbind_session_web(&self, _owner: &str, _run: &str) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+    /// Issue one typed, visible guest browser interaction.
+    fn website(
+        &self,
+        _request: rusted_types::web::BrowserStep,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::web::PageState, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+    /// Run or reconcile a bounded project process through the guest agent.
+    fn project_process(
+        &self,
+        _request: rusted_types::project::GuestProcess,
+        _timeout: Duration,
+    ) -> VmFuture<'_, Result<rusted_types::project::ProcessState, VmError>> {
+        Box::pin(async { Err(VmError::NotImplemented) })
+    }
+
+    /// Probe the actual host firewall separately from the cached guest state.
+    fn verify_project_egress(&self, _enabled: bool) -> Result<(), VmError> {
+        Err(VmError::NotImplemented)
+    }
+
     /// Captures a bounded guest screenshot as a typed [`ImageInput`].
     fn capture_screenshot(
         &self,

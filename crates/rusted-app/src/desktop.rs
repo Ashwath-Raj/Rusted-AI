@@ -22,16 +22,24 @@ use wry::{WebContext, WebView, WebViewBuilder};
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
 use crate::splash::render_splash_html;
-use crate::{ApplicationRuntime, StartupEvent, StartupEventStatus, StartupStage};
+use crate::{ApplicationRuntime, GuestStartup, StartupEvent, StartupEventStatus, StartupStage};
 
 enum DesktopEvent {
+    SplashLoaded,
     StartupProgress(StartupEvent),
-    RuntimeReady { control_room_url: String },
+    RuntimeReady {
+        address: SocketAddr,
+        start_in_projects: bool,
+    },
     RetryStartup,
+    OpenLocalProjects,
     QuitApp,
     OpenDetachedVm,
     CloseDetachedVm,
-    SetFullscreen { target: String, fullscreen: bool },
+    SetFullscreen {
+        target: String,
+        fullscreen: bool,
+    },
     ScreenshotCaptured(String),
     RunMainScript(String),
     ResizeDetachedVm(f64, f64),
@@ -55,24 +63,21 @@ enum IpcMessage {
     },
 }
 
-/// Waits until the loopback Control Room TCP listener accepts connections.
-pub fn wait_for_loopback_ready(addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    anyhow::bail!("timed out waiting for Control Room loopback listener on {addr}")
-}
-
 /// Launches the native Tao + Wry window immediately with the startup splash,
 /// initializes [`ApplicationRuntime`] asynchronously on `tokio_rt`, and transitions
 /// the same window into the Control Room once ready.
 pub fn run_desktop_with_splash(
     config_path: Option<PathBuf>,
     tokio_rt: tokio::runtime::Runtime,
+) -> anyhow::Result<()> {
+    run_desktop_with_guest(config_path, tokio_rt, GuestStartup::Configured)
+}
+
+/// Launch the native window with the operator's session-scoped VM choice.
+pub fn run_desktop_with_guest(
+    config_path: Option<PathBuf>,
+    tokio_rt: tokio::runtime::Runtime,
+    mut guest: GuestStartup,
 ) -> anyhow::Result<()> {
     let app_t0 = Instant::now();
     info!("native desktop startup began");
@@ -102,9 +107,23 @@ pub fn run_desktop_with_splash(
 
     let splash_html = render_splash_html(rusted_ui::RUSTED_AI_MARK_SVG);
     let main_proxy = proxy.clone();
+    let splash_proxy = proxy.clone();
+    let local_proxy = proxy.clone();
     let main_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((11, 17, 24, 255))
         .with_html(splash_html)
+        .with_navigation_handler(move |url| {
+            if url == crate::splash::LOCAL_PROJECTS {
+                let _ = local_proxy.send_event(DesktopEvent::OpenLocalProjects);
+                return false;
+            }
+            true
+        })
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let _ = splash_proxy.send_event(DesktopEvent::SplashLoaded);
+            }
+        })
         .with_ipc_handler(move |req| {
             handle_ipc(&main_proxy, req.body());
         });
@@ -122,34 +141,53 @@ pub fn run_desktop_with_splash(
         &tokio_rt,
         &proxy,
         app_t0,
+        guest,
+        None,
     ));
+    let mut failed_stage = None;
 
     let mut detached_vm: Option<(Window, WebView)> = None;
     let mut main_window_opt: Option<Window> = Some(main_window);
     let mut main_webview_opt: Option<WebView> = Some(main_webview);
     let mut vm_window_url: Option<String> = None;
+    // The runtime and WebKit initialize concurrently. Keep early events,
+    // especially failures, until the splash document can display them.
+    let mut early_progress = Some(Vec::new());
 
     event_loop.run(move |event, event_loop_target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
-            Event::UserEvent(DesktopEvent::StartupProgress(ev)) => {
-                if let Some(ref view) = main_webview_opt
-                    && let Ok(json) = serde_json::to_string(&ev)
+            Event::UserEvent(DesktopEvent::SplashLoaded) => {
+                if let Some(progress) = early_progress.take()
+                    && let Some(ref view) = main_webview_opt
                 {
-                    let script = format!(
-                        "window.__rustedSplashUpdate && window.__rustedSplashUpdate({json});"
-                    );
-                    let _ = view.evaluate_script(&script);
+                    for ev in progress {
+                        show_progress(view, &ev);
+                    }
+                }
+            }
+            Event::UserEvent(DesktopEvent::StartupProgress(ev)) => {
+                if ev.status == StartupEventStatus::Failed {
+                    failed_stage = Some(ev.stage_index);
+                }
+                if let Some(events) = &mut early_progress {
+                    events.push(ev);
+                } else if vm_window_url.is_none() && let Some(ref view) = main_webview_opt {
+                    show_progress(view, &ev);
                 }
             }
             Event::UserEvent(DesktopEvent::RuntimeReady {
-                control_room_url,
+                address,
+                start_in_projects,
             }) => {
-                vm_window_url = Some(format!("{control_room_url}vm-window"));
+                early_progress = None;
+                failed_stage = None;
+                vm_window_url = Some(format!("http://{address}/vm-window"));
                 if let Some(ref view) = main_webview_opt {
-                    info!(url = %control_room_url, "transitioning native WebView from splash to Control Room");
-                    if let Err(err) = view.load_url(&control_room_url) {
+                    info!(%address, start_in_projects, "transitioning native WebView from splash to Control Room");
+                    let route = if start_in_projects { "projects/start" } else { "" };
+                    if let Err(err) = view.load_url(&format!("http://{address}/{route}")) {
                         error!(error = %err, "failed navigating WebView to Control Room");
                     }
                 }
@@ -157,13 +195,27 @@ pub fn run_desktop_with_splash(
                     spawn_native_smoke_driver(&tokio_rt, &proxy);
                 }
             }
-            Event::UserEvent(DesktopEvent::RetryStartup) => {
-                if worker.as_ref().is_some_and(|w| w.task.is_finished()) {
-                    info!("operator requested startup retry");
-                    worker = Some(spawn_background_startup(
-                        config_path.clone(), &tokio_rt, &proxy, Instant::now(),
-                    ));
+            Event::UserEvent(action @ (DesktopEvent::RetryStartup | DesktopEvent::OpenLocalProjects)) => {
+                let Some(stage) = failed_stage else { return };
+                if vm_window_url.is_some() {
+                    return;
                 }
+                if matches!(action, DesktopEvent::OpenLocalProjects) {
+                    if !(StartupStage::StartingQemu.index()..=StartupStage::WaitingGuestSsh.index()).contains(&stage) {
+                        return;
+                    }
+                    guest = GuestStartup::Skip;
+                }
+                failed_stage = None;
+                info!(?guest, "operator requested startup retry");
+                if let Some(ref view) = main_webview_opt
+                    && view.load_html(&render_splash_html(rusted_ui::RUSTED_AI_MARK_SVG)).is_ok()
+                {
+                    early_progress = Some(Vec::new());
+                }
+                worker = Some(spawn_background_startup(
+                    config_path.clone(), &tokio_rt, &proxy, Instant::now(), guest, worker.take(),
+                ));
             }
             Event::UserEvent(DesktopEvent::QuitApp)
             | Event::UserEvent(DesktopEvent::ShutdownRequested) => {
@@ -290,6 +342,13 @@ pub fn run_desktop_with_splash(
     });
 }
 
+fn show_progress(view: &WebView, ev: &StartupEvent) {
+    if let Ok(json) = serde_json::to_string(ev) {
+        let script = format!("window.__rustedSplashUpdate && window.__rustedSplashUpdate({json});");
+        let _ = view.evaluate_script(&script);
+    }
+}
+
 // The worker owns the runtime until the event loop has requested shutdown.
 // A queued RuntimeReady notification must never be the sole owner of a VM.
 struct DesktopWorker {
@@ -302,16 +361,24 @@ fn spawn_background_startup(
     tokio_rt: &tokio::runtime::Runtime,
     proxy: &EventLoopProxy<DesktopEvent>,
     t0: Instant,
+    guest: GuestStartup,
+    previous: Option<DesktopWorker>,
 ) -> DesktopWorker {
     let tx_proxy = proxy.clone();
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
     let task = tokio_rt.spawn(async move {
+        // The failure may reach the splash before a failed boot has released
+        // the VM or instance lock. Never run the next startup concurrently.
+        if let Some(previous) = previous {
+            let _ = previous.stop.send(());
+            let _ = previous.task.await;
+        }
         let observer = |ev: StartupEvent| {
             let _ = tx_proxy.send_event(DesktopEvent::StartupProgress(ev));
         };
         let mut shutdown = std::pin::pin!(async { let _ = stop_rx.await; });
-        let runtime = match ApplicationRuntime::start_interruptible(
-            config_path.as_deref(), &observer, &mut shutdown,
+        let runtime = match ApplicationRuntime::start_with_guest(
+            config_path.as_deref(), &observer, &mut shutdown, guest,
         ).await {
             Ok(Some(runtime)) => runtime,
             Ok(None) => return,
@@ -320,45 +387,40 @@ fn spawn_background_startup(
                 return;
             }
         };
-        let bind_addr = runtime.api_handler().bind_config().socket_addr();
-        let state = runtime.control_room_app_state();
-        let server = tokio::spawn(async move {
-            if let Err(err) = rusted_api::serve_control_room(state).await {
-                error!(error = %err, "Control Room Axum server exited with error");
-            }
-        });
-
-        let ready = tokio::task::spawn_blocking(move || {
-            wait_for_loopback_ready(bind_addr, Duration::from_secs(10))
-        });
-        tokio::select! {
-            () = &mut shutdown => {}
-            result = ready => {
-                match result.context("readiness check task failed").and_then(|result| result) {
-                    Ok(()) => {
-                        let total_ms = t0.elapsed().as_millis() as u64;
-                        for status in [StartupEventStatus::Started, StartupEventStatus::Completed] {
-                            let mut ev = StartupEvent::new(StartupStage::Ready, status);
-                            ev.elapsed_ms = Some(total_ms);
-                            observer(ev);
+        let api = runtime.api_handler();
+        let bind_addr = api.bind_config().socket_addr();
+        // A TCP probe would also succeed against an unrelated process on this
+        // port. Own the listener before allowing the WebView to navigate.
+        match rusted_api::bind_loopback_listener(api.bind_config()).await {
+            Ok(listener) => {
+                let total_ms = t0.elapsed().as_millis() as u64;
+                for status in [StartupEventStatus::Started, StartupEventStatus::Completed] {
+                    let mut ev = StartupEvent::new(StartupStage::Ready, status);
+                    ev.elapsed_ms = Some(total_ms);
+                    observer(ev);
+                }
+                info!(total_startup_ms = total_ms, %bind_addr, "time_to_control_room_ms recorded; Control Room ready");
+                if tx_proxy.send_event(DesktopEvent::RuntimeReady {
+                    address: bind_addr,
+                    start_in_projects: runtime.config().control_room.start_in_projects,
+                }).is_ok() {
+                    tokio::select! {
+                        () = &mut shutdown => {}
+                        result = rusted_api::serve_on_listener(listener, runtime.control_room_app_state()) => {
+                            if let Err(err) = result {
+                                error!(error = %err, "Control Room Axum server exited with error");
+                            }
                         }
-                        info!(total_startup_ms = total_ms, %bind_addr, "time_to_control_room_ms recorded; Control Room ready");
-                        if tx_proxy.send_event(DesktopEvent::RuntimeReady {
-                            control_room_url: format!("http://{bind_addr}/"),
-                        }).is_ok() {
-                            shutdown.await;
-                        }
-                    }
-                    Err(err) => {
-                        let mut fail = StartupEvent::new(StartupStage::InitializingControlRoom, StartupEventStatus::Failed);
-                        fail.error = Some(err.to_string());
-                        observer(fail);
                     }
                 }
             }
+            Err(err) => {
+                error!(error = %err, %bind_addr, "could not bind Control Room listener");
+                let mut fail = StartupEvent::new(StartupStage::InitializingControlRoom, StartupEventStatus::Failed);
+                fail.error = Some(format!("Could not open {bind_addr}. Close any other app using this port or change control_room.port in the profile."));
+                observer(fail);
+            }
         }
-        server.abort();
-        let _ = server.await;
         if let Err(err) = runtime.shutdown().await {
             error!(error = %err, "error during desktop runtime shutdown");
         }
@@ -397,6 +459,22 @@ fn spawn_native_smoke_driver(
         tokio::time::sleep(Duration::from_secs(1)).await;
         let _ = smoke_proxy.send_event(DesktopEvent::ShutdownRequested);
     });
+}
+
+#[cfg(target_os = "linux")]
+fn is_project_download(uri: &str) -> bool {
+    let Some((origin, path)) = uri.strip_prefix("http://").and_then(|u| u.split_once('/')) else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    origin
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+        && parts.next() == Some("projects")
+        && parts.next().is_some_and(|id| id.starts_with("p-"))
+        && parts.next() == Some("download")
+        && parts.next().is_some_and(|item| !item.is_empty())
+        && parts.next().is_none()
 }
 
 fn build_webview(
@@ -442,7 +520,7 @@ fn build_webview(
 
         let size_label = label.to_string();
         gtk_view.connect_size_allocate(move |w, rect| {
-            info!(
+            tracing::debug!(
                 window = %size_label,
                 alloc_width = rect.width(),
                 alloc_height = rect.height(),
@@ -453,23 +531,32 @@ fn build_webview(
         });
 
         let load_label = label.to_string();
-        gtk_view.connect_load_changed(move |w, event| {
-            info!(
+        // Project URLs can contain file names and other private selections.
+        gtk_view.connect_load_changed(move |_w, event| {
+            tracing::debug!(
                 window = %load_label,
                 event = ?event,
-                uri = ?w.uri(),
                 "WebKitGTK load-changed"
             );
         });
 
         let err_label = label.to_string();
         gtk_view.connect_load_failed(move |_w, _event, uri, err| {
-            error!(
-                window = %err_label,
-                uri = uri,
-                error = %err,
-                "WebKitGTK load-failed"
-            );
+            if is_project_download(uri)
+                && err.matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
+            {
+                // A download replaces a navigation. This event alone says
+                // nothing about whether the file was saved successfully.
+                tracing::debug!(window = %err_label, "WebKitGTK switched to a download");
+            } else {
+                error!(
+                    window = %err_label,
+                    domain = ?err.domain(),
+                    policy = ?err.kind::<webkit2gtk::PolicyError>(),
+                    network = ?err.kind::<webkit2gtk::NetworkError>(),
+                    "WebKitGTK load-failed"
+                );
+            }
             false
         });
 
@@ -508,5 +595,26 @@ fn handle_ipc(proxy: &EventLoopProxy<DesktopEvent>, body: &str) {
         Err(err) => {
             warn!(error = %err, "ignored malformed desktop IPC message");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn only_local_project_downloads_receive_special_navigation_logging() {
+    assert!(is_project_download(
+        "http://127.0.0.1:8484/projects/p-abc/download/source"
+    ));
+    assert!(is_project_download(
+        "http://[::1]:8484/projects/p-abc/download/report"
+    ));
+    for uri in [
+        "https://example.org/projects/p-abc/download/source",
+        "http://192.0.2.1:8484/projects/p-abc/download/source",
+        "http://127.0.0.1:8484/projects/p-abc/screen/snapshot",
+        "http://127.0.0.1:8484/projects/p-abc/download/",
+        "http://127.0.0.1:8484/projects/p-abc/download/source/other",
+        "http://127.0.0.1:8484/?selected=/projects/p-abc/download/source",
+    ] {
+        assert!(!is_project_download(uri));
     }
 }

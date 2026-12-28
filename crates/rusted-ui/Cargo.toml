@@ -12,11 +12,13 @@ workspace = true
 
 [features]
 default = ["leptos-ui"]
-leptos-ui = ["dep:leptos"]
+leptos-ui = ["dep:leptos", "dep:chrono", "dep:base64"]
 csr = ["leptos-ui", "leptos/csr"]
 ssr = ["leptos-ui", "leptos/ssr"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 leptos = { workspace = true, optional = true }
 rusted-types = { workspace = true }
 serde = { workspace = true }

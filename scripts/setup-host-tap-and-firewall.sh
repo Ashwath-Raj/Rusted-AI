@@ -21,13 +21,14 @@ else
 fi
 rule=$(mktemp /etc/sudoers.d/.rusted-XXXXXXXX)
 trap 'rm -f -- "$rule"' EXIT
-printf '%s ALL=(root) NOPASSWD: %s deny, %s allow, %s status\n' \
-    "$SUDO_USER" "$helper" "$helper" "$helper" >"$rule"
+printf '%s ALL=(root) NOPASSWD: %s deny, %s allow, %s status, %s lease, %s project-status\n' \
+    "$SUDO_USER" "$helper" "$helper" "$helper" "$helper" "$helper" >"$rule"
 chmod 0440 "$rule"
 visudo -cf "$rule"
 install -o root -g root -m0755 "$src/rusted-ai-egress-ctl" "$helper"
 "$helper" deny
 ip addr replace 169.254.42.1/30 dev "$tap"
 ip link set "$tap" up
+[[ $("$helper" project-status) == timed-deny ]] || die 'Unable to verify the timed firewall'
 mv -T -- "$rule" /etc/sudoers.d/rusted-ai-egress
 echo "Private TAP ready for $SUDO_USER. Guest forwarding is denied."

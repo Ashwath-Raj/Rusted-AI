@@ -8,6 +8,8 @@
 pub mod error;
 pub mod memory;
 pub mod models;
+pub mod projects;
+pub use projects::ProjectRepository;
 pub mod sqlite;
 #[cfg(feature = "sqlite-sqlx")]
 pub mod sqlite_sqlx;

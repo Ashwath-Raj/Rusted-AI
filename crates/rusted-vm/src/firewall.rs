@@ -5,8 +5,13 @@
 //! invocations of the privileged `rusted-ai-egress-ctl` helper are permitted.
 
 use crate::error::VmError;
+use std::io::{Read, Write};
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Default path to the narrow, least-privilege host nftables helper script.
 pub const DEFAULT_HOST_EGRESS_HELPER: &str = "/usr/local/sbin/rusted-ai-egress-ctl";
@@ -18,8 +23,12 @@ pub enum HostEgressCommand {
     Deny,
     /// Permit task-scoped outbound NAT forwarding for the guest TAP interface.
     Allow,
+    /// A short-lived approval with a kernel-enforced expiry.
+    Lease(u64),
     /// Query current host firewall/TAP readiness without changing rules.
     Status,
+    /// Only a helper with kernel-enforced deadlines can answer this query.
+    ProjectStatus,
 }
 
 impl HostEgressCommand {
@@ -29,7 +38,9 @@ impl HostEgressCommand {
         match self {
             Self::Deny => "deny",
             Self::Allow => "allow",
+            Self::Lease(_) => "lease",
             Self::Status => "status",
+            Self::ProjectStatus => "project-status",
         }
     }
 }
@@ -42,11 +53,23 @@ pub trait HostEgressFirewall: Send + Sync {
     /// Enables task-scoped guest outbound forwarding via the host firewall.
     fn enable_task_egress(&self, task_id: &str) -> Result<(), VmError>;
 
+    /// A project requires a firewall-enforced deadline even on process loss.
+    fn enable_project_lease(&self, _task_id: &str, _seconds: u64) -> Result<(), VmError> {
+        Err(VmError::PolicyViolation {
+            message: "Timed project network access is unavailable.".into(),
+        })
+    }
+
     /// Immediately revokes guest outbound forwarding on completion, failure, or cancellation.
     fn revoke_egress(&self, reason: &str) -> Result<(), VmError>;
 
     /// Queries the host firewall status string (`deny`/`allow`).
     fn probe_status(&self) -> Result<String, VmError>;
+
+    /// Distinguish a timed lease from the legacy, unbounded allow rule.
+    fn probe_project_status(&self) -> Result<String, VmError> {
+        Err(VmError::ProjectEgressUnavailable)
+    }
 
     /// Returns `true` when backed by a real host-level firewall (`nftables`).
     fn is_host_enforced(&self) -> bool {
@@ -54,7 +77,7 @@ pub trait HostEgressFirewall: Send + Sync {
     }
 }
 
-/// Linux `nftables` host egress controller invoking `sudo -n <helper> <allow|deny|status>`.
+/// Linux `nftables` host egress controller invoking `sudo -n` with a fixed helper and verb.
 ///
 /// Fails closed if `sudo -n` or the helper binary is missing, unexecutable, or exits non-zero.
 #[derive(Debug, Clone)]
@@ -110,11 +133,27 @@ impl NftablesHostFirewall {
             });
         }
 
-        let output = Command::new("sudo")
+        if matches!(cmd,HostEgressCommand::Lease(s) if !(1..=600).contains(&s)) {
+            return Err(VmError::PolicyViolation {
+                message: "Invalid network deadline".into(),
+            });
+        }
+        // A descendant may retain stdout after the foreground process exits.
+        // Never block on EOF, inherit a terminal, or collect arbitrary stderr.
+        let (reply, writer) = UnixStream::pair().map_err(|_| unavailable(cmd))?;
+        reply.set_nonblocking(true).map_err(|_| unavailable(cmd))?;
+        let mut child = Command::new("/usr/bin/sudo")
             .arg("-n")
             .arg(&self.helper_path)
             .arg(cmd.as_arg())
-            .output()
+            .stdin(if matches!(cmd, HostEgressCommand::Lease(_)) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|err| VmError::PolicyViolation {
                 message: format!(
                     "failed invoking host egress firewall helper '{}': {err}",
@@ -122,20 +161,71 @@ impl NftablesHostFirewall {
                 ),
             })?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if !output.status.success() {
-            let detail = if stderr.is_empty() { stdout } else { stderr };
+        if let HostEgressCommand::Lease(seconds) = cmd
+            && !child
+                .stdin
+                .take()
+                .is_some_and(|mut pipe| writeln!(pipe, "{seconds}").is_ok())
+        {
+            stop_helper(child);
             return Err(VmError::PolicyViolation {
-                message: format!(
-                    "host egress firewall command '{}' failed ({}): {detail}",
-                    cmd.as_arg(),
-                    output.status
-                ),
+                message: "Unable to specify the network deadline.".into(),
             });
         }
-        Ok(stdout)
+        confirmation(child, reply, cmd, HELPER_TIMEOUT)
     }
+}
+
+fn unavailable(cmd: HostEgressCommand) -> VmError {
+    VmError::PolicyViolation {
+        message: format!(
+            "Cannot confirm guest firewall '{}'. Check the TAP and updated host helper.",
+            cmd.as_arg()
+        ),
+    }
+}
+
+fn stop_helper(mut child: Child) {
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    } else {
+        let _ = child.try_wait();
+    }
+}
+
+fn confirmation(
+    mut child: Child,
+    reply: UnixStream,
+    cmd: HostEgressCommand,
+    timeout: Duration,
+) -> Result<String, VmError> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(unavailable(cmd)),
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                stop_helper(child);
+                return Err(unavailable(cmd));
+            }
+        }
+    }
+    let mut text = String::new();
+    let size = reply
+        .take(65)
+        .read_to_string(&mut text)
+        .map_err(|_| unavailable(cmd))?;
+    let value = text.trim();
+    let expected = match cmd {
+        HostEgressCommand::Status => matches!(value, "deny" | "allow"),
+        HostEgressCommand::ProjectStatus => matches!(value, "timed-deny" | "timed-allow"),
+        _ => value == cmd.as_arg(),
+    };
+    if size > 64 || !expected {
+        return Err(unavailable(cmd));
+    }
+    Ok(value.strip_prefix("timed-").unwrap_or(value).to_owned())
 }
 
 impl HostEgressFirewall for NftablesHostFirewall {
@@ -147,6 +237,11 @@ impl HostEgressFirewall for NftablesHostFirewall {
         self.run_helper(HostEgressCommand::Allow).map(|_| ())
     }
 
+    fn enable_project_lease(&self, _task_id: &str, seconds: u64) -> Result<(), VmError> {
+        self.run_helper(HostEgressCommand::Lease(seconds))
+            .map(|_| ())
+    }
+
     fn revoke_egress(&self, _reason: &str) -> Result<(), VmError> {
         self.run_helper(HostEgressCommand::Deny).map(|_| ())
     }
@@ -154,11 +249,54 @@ impl HostEgressFirewall for NftablesHostFirewall {
     fn probe_status(&self) -> Result<String, VmError> {
         self.run_helper(HostEgressCommand::Status)
     }
+
+    fn probe_project_status(&self) -> Result<String, VmError> {
+        self.run_helper(HostEgressCommand::ProjectStatus)
+            .map_err(|_| VmError::ProjectEgressUnavailable)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sys_009_helper_requires_timely_exact_acknowledgement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = |text: &str, cmd| -> Result<_, Box<dyn std::error::Error>> {
+            let (reader, writer) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            let child = Command::new("/usr/bin/printf")
+                .args(["%s", text])
+                .stdout(Stdio::from(OwnedFd::from(writer)))
+                .spawn()?;
+            Ok(confirmation(child, reader, cmd, HELPER_TIMEOUT))
+        };
+        use HostEgressCommand::*;
+        assert_eq!(response("deny\n", Status)??, "deny");
+        assert_eq!(response("allow\n", Status)??, "allow");
+        assert_eq!(response("timed-deny\n", ProjectStatus)??, "deny");
+        assert_eq!(response("timed-allow\n", ProjectStatus)??, "allow");
+        assert!(response("deny\n", ProjectStatus)?.is_err());
+        assert!(response("allow\n", ProjectStatus)?.is_err());
+        assert!(response("timed-allow\n", Status)?.is_err());
+        assert_eq!(response("lease\n", Lease(10))??, "lease");
+        assert!(response("allow", Deny)?.is_err());
+        assert!(response("lease", Status)?.is_err());
+        assert!(response("allow\ndeny", Status)?.is_err());
+        assert!(response(&format!("{}allow", " ".repeat(64)), Status)?.is_err());
+        let (reader, _held) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let child = Command::new("/usr/bin/true").spawn()?;
+        assert!(confirmation(child, reader, Status, HELPER_TIMEOUT).is_err());
+        let (reader, _held) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let child = Command::new("/usr/bin/sleep").arg("10").spawn()?;
+        let started = Instant::now();
+        assert!(confirmation(child, reader, Status, Duration::from_millis(50)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        Ok(())
+    }
 
     #[test]
     fn nftables_firewall_rejects_relative_or_unsafe_helper_paths() {

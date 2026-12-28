@@ -41,6 +41,10 @@ pub enum VmError {
     #[error("rusted-vm operation is not implemented")]
     NotImplemented,
 
+    /// Project work needs a compatible, independently verifiable timed lease.
+    #[error("host firewall could not confirm timed guest access")]
+    ProjectEgressUnavailable,
+
     /// VM configuration failed validation.
     #[error("invalid VM configuration: {message}")]
     InvalidConfig {
@@ -176,7 +180,7 @@ impl VmError {
             Self::InvalidConfig { .. } | Self::InvalidStateTransition { .. } => {
                 ErrorCategory::Invalid
             }
-            Self::PolicyViolation { .. } => ErrorCategory::Denied,
+            Self::PolicyViolation { .. } | Self::ProjectEgressUnavailable => ErrorCategory::Denied,
             Self::StartupTimeout { .. }
             | Self::ShutdownTimeout { .. }
             | Self::QmpTimeout { .. }

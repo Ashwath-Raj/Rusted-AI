@@ -8,8 +8,12 @@ pub mod assets;
 pub mod client;
 #[cfg(feature = "leptos-ui")]
 pub mod components;
+#[cfg(feature = "ssr")]
+mod projects;
 pub mod state;
 pub mod styles;
+#[cfg(feature = "ssr")]
+pub use projects::{format_project_time, render_project};
 
 pub use assets::{CONTROL_ROOM_JS, RUSTED_AI_MARK_SVG};
 

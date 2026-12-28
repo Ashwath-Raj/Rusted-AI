@@ -19,11 +19,19 @@ name = "rusted-display-observer"
 path = "src/bin/rusted_display_observer.rs"
 
 [dependencies]
+# Already locked through GTK. Reuse its bounded D-Bus client for the guest
+# accessibility tree instead of launching busctl once per browser node.
+gio = "=0.18.4"
 image = { workspace = true }
 rusted-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 tracing = { workspace = true }
-x11rb = { workspace = true }
+x11rb = { workspace = true, features = ["image"] }
+
+[dev-dependencies]
+# Reuse the workspace archive implementation for the offline website fixture.
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

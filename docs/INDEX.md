@@ -10,6 +10,8 @@ For the Linux package, start with the [setup guide](../setup.md), [release notes
 
 See the [v1.0.0 CPU acceptance report](CPU_RELEASE_ACCEPTANCE_2026-12-21.md) for the live guest file task, independent read-back, restart checks and interrupted trial.
 
+For the current source build, start with the [Projects walkthrough](../PROJECTS.md), [engineering workflow](architecture/PROJECT_WORKFLOW.md), [V2 verification matrix](V2_ACCEPTANCE.md) and [local model trials](V2_MODEL_TRIALS.md).
+
 ## Read in this order
 
 | Order | Document | Canonical responsibility |
@@ -32,12 +34,14 @@ ADRs record *why* fixed decisions were made. They do not replace the detailed ar
 | ADR | Decision | Status |
 |---|---|---|
 | [ADR-0001](decisions/ADR-0001-RUST-ONLY-APPLICATION.md) | First-party application code is Rust. | Accepted |
-| [ADR-0002](decisions/ADR-0002-SINGLE-GEMMA4-MODEL.md) | One Gemma 4 model handles reasoning and vision. | Accepted |
+| [ADR-0002](decisions/ADR-0002-SINGLE-GEMMA4-MODEL.md) | Gemma 4 E2B handles baseline reasoning and vision. | Single-model restriction superseded by ADR-0008 |
 | [ADR-0003](decisions/ADR-0003-MISTRALRS-NO-OLLAMA.md) | Embedded mistral.rs is the inference runtime; Ollama is excluded. | Accepted |
 | [ADR-0004](decisions/ADR-0004-QEMU-ISOLATED-GUEST.md) | QEMU/KVM Ubuntu guest is the execution boundary. | Accepted |
 | [ADR-0005](decisions/ADR-0005-LEPTOS-AXUM-CONTROL-ROOM.md) | Leptos + Axum local-only Control Room. | Accepted |
 | [ADR-0006](decisions/ADR-0006-WORKSPACE-BROKER.md) | No live host-folder mount; task-scoped workspace broker. | Accepted |
 | [ADR-0007](decisions/ADR-0007-SQLITE-PERSISTENCE.md) | SQLite/SQLx for local persistent state. | Accepted |
+| [ADR-0008](decisions/ADR-0008-OPT-IN-REASONING-CHANNELS.md) | Opt-in visible guest browser assistance and benchmark-gated local candidates. | Accepted |
+| [ADR-0009](decisions/ADR-0009-OFFLINE-SPEECH-IO.md) | Optional offline CPU speech input and output. | Accepted |
 
 ## Single-source-of-truth rules
 

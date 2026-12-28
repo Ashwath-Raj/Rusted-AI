@@ -15,7 +15,7 @@ default = ["axum-server"]
 axum-server = ["dep:axum", "dep:tower"]
 
 [dependencies]
-axum = { workspace = true, optional = true }
+axum = { workspace = true, optional = true, features = ["multipart"] }
 futures = { workspace = true }
 rusted-agent = { workspace = true }
 rusted-storage = { workspace = true }

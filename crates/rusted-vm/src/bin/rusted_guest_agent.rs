@@ -14,6 +14,42 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "guest/project.rs"]
+mod project;
+#[path = "guest/website.rs"]
+mod website;
+
+fn require_unprivileged_user() -> Result<(), String> {
+    let groups = Command::new("/usr/bin/id")
+        .arg("-Gn")
+        .env_clear()
+        .output()
+        .map_err(|_| "Cannot check guest account")?;
+    let privileged = String::from_utf8_lossy(&groups.stdout)
+        .split_whitespace()
+        .any(|name| {
+            matches!(
+                name,
+                "root" | "sudo" | "admin" | "lxd" | "disk" | "docker" | "libvirt" | "incus-admin"
+            )
+        });
+    if !groups.status.success()
+        || privileged
+        || groups.stdout.is_empty()
+        || std::fs::metadata("/proc/self")
+            .ok()
+            .is_none_or(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+        || Command::new("/usr/bin/sudo")
+            .args(["-n", "-l"])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return Err("Use a dedicated guest account without administrator privileges.".into());
+    }
+    Ok(())
+}
+
 const DEFAULT_WORKSPACE_ROOT: &str = "/home/rusted/workspace";
 const MAX_EXEC_DURATION: Duration = Duration::from_secs(60);
 const DISALLOWED_PROGRAMS: &[&str] = &[
@@ -338,6 +374,16 @@ fn collect_guest_files(
 
 fn handle_operation(root: &Path, op: GuestManagementOp) -> Result<GuestChannelResult, String> {
     match op {
+        GuestManagementOp::ProjectAccount => {
+            require_unprivileged_user()?;
+            Ok(GuestChannelResult::ProjectAccount)
+        }
+        GuestManagementOp::Website(request) => {
+            website::run(root, request).map(GuestChannelResult::Website)
+        }
+        GuestManagementOp::ProjectProcess(request) => {
+            project::run(root, request).map(GuestChannelResult::ProjectProcess)
+        }
         GuestManagementOp::Exec(req) => {
             if req.program == "rusted-gui-input" {
                 return handle_gui_input(&req.args);

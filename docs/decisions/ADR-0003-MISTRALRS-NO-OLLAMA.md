@@ -1,6 +1,7 @@
 # ADR-0003: Embedded mistral.rs Inference; Ollama Excluded
 
 - **Status:** Accepted
+- **Amendment** [ADR-0009](ADR-0009-OFFLINE-SPEECH-IO.md) permits an optional offline adapter for speech conversion only.
 - **Date:** 2026-11-24
 
 ## Context

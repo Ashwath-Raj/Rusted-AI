@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::debug;
 
+mod projects;
+
 /// Production SQLite-backed repository implementation using `sqlx::SqlitePool`.
 #[derive(Debug, Clone)]
 pub struct SqliteTaskStore {
@@ -965,10 +967,10 @@ impl ApprovalRepository for SqliteTaskStore {
                 "resolved_at_epoch_secs",
             )?;
 
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE approvals
                  SET decision = ?, reviewer_note = ?, resolved_at_epoch_secs = ?
-                 WHERE approval_id = ?",
+                 WHERE approval_id = ? AND decision IS NULL",
             )
             .bind(decision_label)
             .bind(&record.reviewer_note)
@@ -977,6 +979,12 @@ impl ApprovalRepository for SqliteTaskStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
+
+            if updated.rows_affected() != 1 {
+                return Err(StorageError::Conflict {
+                    message: format!("approval '{approval_id}' already consumed"),
+                });
+            }
 
             let new_state_label = serialize_enum_label(&new_state, "tasks.state")?;
             sqlx::query(
@@ -1696,6 +1704,56 @@ mod tests {
     async fn connect_memory_store() -> Result<SqliteTaskStore, StorageError> {
         let cfg = SqliteStorageConfig::new(":memory:", PathBuf::from("/tmp/rusted-artifacts"));
         SqliteTaskStore::connect(cfg).await
+    }
+
+    #[tokio::test]
+    async fn recovery_lookup_includes_private_reviews_claims_and_legacy_rows()
+    -> Result<(), StorageError> {
+        use crate::projects::ProjectRepository;
+        let store = connect_memory_store().await?;
+        let idle = r#"{"private_session":false,"pending":null,"in_flight":null}"#;
+        let fixtures = [
+            ("idle", idle),
+            ("legacy", r#"{"pending":null,"in_flight":null}"#),
+            (
+                "review",
+                r#"{"private_session":false,"pending":{},"in_flight":null}"#,
+            ),
+            (
+                "claim",
+                r#"{"private_session":false,"pending":null,"in_flight":{}}"#,
+            ),
+            (
+                "private",
+                r#"{"private_session":true,"pending":null,"in_flight":null}"#,
+            ),
+            (
+                "ambiguous",
+                r#"{"private_session":0,"pending":null,"in_flight":null}"#,
+            ),
+        ];
+        for (id, state) in fixtures {
+            sqlx::query(
+                "INSERT INTO engineering_projects(project_id, revision, updated_at, summary_json, state_json)
+                 VALUES(?, 1, 1, '{}', ?)",
+            )
+            .bind(id)
+            .bind(state)
+            .execute(&store.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        assert_eq!(
+            store.recovery_ids().await?,
+            ["ambiguous", "claim", "legacy", "private", "review"]
+        );
+        sqlx::query("UPDATE engineering_projects SET state_json = ?")
+            .bind(idle)
+            .execute(&store.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        assert!(store.recovery_ids().await?.is_empty());
+        Ok(())
     }
 
     fn sample_task(
